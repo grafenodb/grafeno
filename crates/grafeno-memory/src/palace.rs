@@ -626,11 +626,16 @@ pub fn room_ref(
     }
     if let Some(palace) = palace {
         let palace = palace_ref(read, ns, palace)?;
-        return find_room(read, ns, palace, given)?.ok_or_else(|| {
-            Error::Invalid(format!(
-                "no room named {given:?} in that palace; palace_create_room makes one"
-            ))
-        });
+        if let Some(room) = find_room(read, ns, palace, given)? {
+            return Ok(room);
+        }
+        let name = read
+            .node(ns, palace)?
+            .map(|node| name_of(&node))
+            .unwrap_or_default();
+        return Err(Error::Invalid(format!(
+            "no room named {given:?} in {name}; palace_create_room makes one"
+        )));
     }
     // `palace/room`, when such a palace has such a room.
     if let Some((palace, room)) = given.split_once('/')

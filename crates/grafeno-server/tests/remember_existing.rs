@@ -92,13 +92,7 @@ async fn a_second_agent_reuses_a_node_it_may_not_change() {
         Some(1),
         "{reused}"
     );
-    let (ok, node) = post(
-        &app,
-        OWNER,
-        &format!("/v1/team/tools/get_node"),
-        json!({ "id": id }),
-    )
-    .await;
+    let (ok, node) = post(&app, OWNER, "/v1/team/tools/get_node", json!({ "id": id })).await;
     assert!(ok, "{node}");
     let text = node["content"][0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("The graph engine."), "{text}");
