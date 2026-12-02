@@ -473,11 +473,21 @@ impl McpServer {
             origin: Option<String>,
             #[serde(default)]
             method: Option<String>,
+            /// What to do when a node of that name exists: `update` it
+            /// (the default), `reuse` it as it is, or `fail`.
+            #[serde(default)]
+            on_existing: Option<String>,
             #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
+        let on_existing = args.on_existing.as_deref().unwrap_or("update");
+        if !matches!(on_existing, "update" | "reuse" | "fail") {
+            return Err(format!(
+                "unknown on_existing {on_existing:?}: update, reuse or fail"
+            ));
+        }
         let mut known = grafeno_memory::knowledge::stated(args.origin.as_deref(), args.certainty)
             .map_err(describe)?;
         known.extend(grafeno_memory::knowledge::method(args.method.as_deref()).map_err(describe)?);
@@ -528,6 +538,16 @@ impl McpServer {
                     }
                 }
                 let (id, reused) = match existing {
+                    Some(node) if on_existing == "fail" => {
+                        return Err(Error::Conflict(format!(
+                            "{:?} exists ({}): on_existing \"reuse\" gives its id, \"update\" adds to it",
+                            node.display_name(),
+                            node.id
+                        )));
+                    }
+                    // As it is: nothing of it changes, so a key that may
+                    // only change what it recorded can still use it.
+                    Some(node) if on_existing == "reuse" => (node.id, true),
                     Some(node) => {
                         let id = node.id;
                         let text = new.text.take().unwrap_or_default();
@@ -559,7 +579,9 @@ impl McpServer {
                     }
                     None => (tx.create_node(ns, new)?, false),
                 };
-                if let Some(importance) = args.importance {
+                if let Some(importance) = args.importance
+                    && !(reused && on_existing == "reuse")
+                {
                     tx.set_importance(ns, id, importance)?;
                 }
                 let mut edges = Vec::new();
@@ -3210,6 +3232,7 @@ fn tools() -> Value {
                     "certainty": certainty.clone(),
                     "origin": origin.clone(),
                     "method": { "type": "string", "description": "How it was obtained: agent (your own reading), rule, stated, imported, or a word of your own." },
+                    "on_existing": { "type": "string", "enum": ["update", "reuse", "fail"], "description": "When a node of that `name` exists: update it (default), reuse it as it is (its id back, nothing of it changed, `links` still made), or fail." },
                     "links": {
                         "type": "array",
                         "description": "Facts from the new node to existing nodes.",
