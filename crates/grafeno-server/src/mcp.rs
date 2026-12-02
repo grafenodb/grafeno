@@ -584,8 +584,9 @@ impl McpServer {
     fn recall(&self, arguments: Value) -> ToolResult {
         let args: QueryArgs = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
-        let query = args.query(10)?;
+        let mut query = args.query(10)?;
         let read = self.db.begin_read().map_err(describe)?;
+        query.within = args.within(&read, ns)?;
         let results: Vec<_> = recall(&read, ns, &query)
             .map_err(describe)?
             .into_iter()
@@ -667,7 +668,7 @@ impl McpServer {
     fn context(&self, arguments: Value) -> ToolResult {
         let args: QueryArgs = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
-        let query = args.query(20)?;
+        let mut query = args.query(20)?;
         let mut options = ContextOptions::with_budget(args.budget.unwrap_or(1_500));
         // Community summaries that match go first, as an overview.
         options.communities = 3;
@@ -677,6 +678,7 @@ impl McpServer {
         options.group = true;
         options.skip = args.skip;
         let read = self.db.begin_read().map_err(describe)?;
+        query.within = args.within(&read, ns)?;
         let context = context_for(&read, ns, &query, &options).map_err(describe)?;
         drop(read);
         let ids: Vec<NodeId> = context.items.iter().map(|item| item.node).collect();
@@ -2478,61 +2480,21 @@ impl McpServer {
 
     /// A palace, by its id or its name.
     fn palace_ref(&self, read: &ReadTx, ns: &str, given: &str) -> Result<NodeId, String> {
-        if let Ok(id) = parse_id(given) {
-            return Ok(id);
-        }
-        grafeno_memory::find_palace(read, ns, given)
-            .map_err(describe)?
-            .ok_or_else(|| format!("no palace named {given:?}; palace_map lists the palaces"))
+        grafeno_memory::palace_ref(read, ns, given).map_err(describe)
     }
 
-    /// A room, by its id, or by its name in the palace given; without a
-    /// palace, by its name when one palace has a room of that name.
+    /// A room, by its id, by its name in the palace given, as
+    /// `palace/room`, or by its name alone; when several palaces have it,
+    /// the one `memory` is anchored in decides.
     fn room_ref(
         &self,
         read: &ReadTx,
         ns: &str,
         palace: Option<&str>,
         given: &str,
+        memory: Option<NodeId>,
     ) -> Result<NodeId, String> {
-        if let Ok(id) = parse_id(given) {
-            return Ok(id);
-        }
-        if let Some(palace) = palace {
-            let palace = self.palace_ref(read, ns, palace)?;
-            return grafeno_memory::find_room(read, ns, palace, given)
-                .map_err(describe)?
-                .ok_or_else(|| {
-                    format!(
-                        "no room named {given:?} in {}; palace_create_room makes one",
-                        name_of(read, ns, palace)
-                    )
-                });
-        }
-        let key = grafeno::normalize_name(given);
-        let mut found: Vec<(NodeId, String)> = Vec::new();
-        let options = grafeno_memory::MapOptions::default();
-        for palace in grafeno_memory::palaces(read, ns, &options).map_err(describe)? {
-            for room in palace.rooms {
-                if grafeno::normalize_name(&room.name) == key {
-                    found.push((room.id, palace.name.clone()));
-                }
-            }
-        }
-        match found.as_slice() {
-            [] => Err(format!(
-                "no room named {given:?}; palace_map lists the rooms"
-            )),
-            [(id, _)] => Ok(*id),
-            several => Err(format!(
-                "several palaces have a room named {given:?} ({}): say which with `palace`",
-                several
-                    .iter()
-                    .map(|(_, palace)| palace.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        }
+        grafeno_memory::room_ref(read, ns, palace, given, memory).map_err(describe)
     }
 
     fn palace_create(&self, arguments: Value) -> ToolResult {
@@ -2626,7 +2588,7 @@ impl McpServer {
             .as_deref()
             .unwrap_or(grafeno_memory::palace::ENTRANCE);
         let read = self.db.begin_read().map_err(describe)?;
-        let room = self.room_ref(&read, ns, args.palace.as_deref(), &args.room)?;
+        let room = self.room_ref(&read, ns, args.palace.as_deref(), &args.room, Some(memory))?;
         let existing = grafeno_memory::find_locus(&read, ns, room, locus_name);
         drop(read);
         let result = if args.remove {
@@ -2703,7 +2665,7 @@ impl McpServer {
             limit: args.limit.unwrap_or(20).clamp(1, 200),
         };
         if let Some(room) = &args.room {
-            let room = self.room_ref(&read, ns, args.palace.as_deref(), room)?;
+            let room = self.room_ref(&read, ns, args.palace.as_deref(), room, None)?;
             let map = grafeno_memory::map_room(&read, ns, room, &options).map_err(describe)?;
             return Ok(ToolOutput::Json(json!({ "room": map })));
         }
@@ -2943,7 +2905,13 @@ impl McpServer {
         let scope = if let Some(topic) = args.topic.filter(|t| !t.trim().is_empty()) {
             grafeno_memory::Scope::Topic(topic)
         } else if let Some(room) = &args.room {
-            grafeno_memory::Scope::Room(self.room_ref(&read, ns, args.palace.as_deref(), room)?)
+            grafeno_memory::Scope::Room(self.room_ref(
+                &read,
+                ns,
+                args.palace.as_deref(),
+                room,
+                None,
+            )?)
         } else if let Some(node) = &args.node {
             grafeno_memory::Scope::Node(parse_id(node).map_err(describe)?)
         } else {
@@ -2981,7 +2949,7 @@ impl McpServer {
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
         let read = self.db.begin_read().map_err(describe)?;
-        let room = self.room_ref(&read, ns, args.palace.as_deref(), &args.room)?;
+        let room = self.room_ref(&read, ns, args.palace.as_deref(), &args.room, None)?;
         let mut options = grafeno_memory::EnterOptions::with_budget(
             args.budget.unwrap_or(1_500).clamp(50, 20_000),
         );
@@ -3050,11 +3018,38 @@ struct QueryArgs {
     /// to 0..1, the default) or `rank` (by rank alone).
     #[serde(default)]
     fusion: Option<String>,
+    /// Only the memories anchored in this palace (by name or id) and what
+    /// is `around` them.
+    #[serde(default)]
+    palace: Option<String>,
+    /// Only the memories anchored in this room: its id, its name with
+    /// `palace`, or `palace/room`.
+    #[serde(default)]
+    room: Option<String>,
+    /// Relations from the palace's memories that still count as in it.
+    #[serde(default)]
+    around: Option<usize>,
     #[serde(default)]
     namespace: Option<String>,
 }
 
 impl QueryArgs {
+    /// The nodes the palace or room given keeps the search to, if any.
+    fn within(
+        &self,
+        read: &ReadTx,
+        ns: &str,
+    ) -> Result<Option<std::sync::Arc<std::collections::HashSet<NodeId>>>, String> {
+        grafeno_memory::within(
+            read,
+            ns,
+            self.palace.as_deref(),
+            self.room.as_deref(),
+            self.around.unwrap_or(1),
+        )
+        .map_err(describe)
+    }
+
     /// Scaled scores by default: rank fusion gives the 50th match almost
     /// the score of the first, so what the best match is related to never
     /// outranks weak matches (measured in `docs/benchmarks.md`).
@@ -3094,6 +3089,7 @@ impl QueryArgs {
             vector_index: None,
             mode: self.mode,
             fusion: self.fusion()?,
+            within: None,
         })
     }
 }
@@ -3251,6 +3247,9 @@ fn tools() -> Value {
                     "include_archived": include_archived.clone(),
                     "skip": { "type": "integer", "minimum": 0, "description": "Leave out the first this many results: the next part." },
                     "fusion": { "type": "string", "enum": ["scores", "rank"], "description": "scores: each search's scores scaled to 0..1, so what the best matches are related to can outrank weak matches (default). rank: by rank alone." },
+                    "palace": { "type": "string", "description": "Stay in this palace (its name or id): only the memories anchored in it, and what is `around` them. Meaning (`embedding`) still counts." },
+                    "room": { "type": "string", "description": "Stay in this room: its id, its name with `palace`, or \"palace/room\"." },
+                    "around": { "type": "integer", "minimum": 0, "description": "Relations from the palace's memories that still count as in it (1 by default, 0 for the anchored memories alone)." },
                     "namespace": namespace
                 },
                 "required": ["query"]
@@ -3273,6 +3272,9 @@ fn tools() -> Value {
                     "include_archived": include_archived,
                     "skip": { "type": "integer", "minimum": 0, "description": "Leave out the first this many results: the next part." },
                     "fusion": { "type": "string", "enum": ["scores", "rank"], "description": "scores: each search's scores scaled to 0..1, so what the best matches are related to can outrank weak matches (default). rank: by rank alone." },
+                    "palace": { "type": "string", "description": "Stay in this palace (its name or id): only the memories anchored in it, and what is `around` them. Meaning (`embedding`) still counts." },
+                    "room": { "type": "string", "description": "Stay in this room: its id, its name with `palace`, or \"palace/room\"." },
+                    "around": { "type": "integer", "minimum": 0, "description": "Relations from the palace's memories that still count as in it (1 by default, 0 for the anchored memories alone)." },
                     "namespace": namespace
                 },
                 "required": ["query"]

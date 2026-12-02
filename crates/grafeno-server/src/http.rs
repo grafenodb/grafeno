@@ -2717,8 +2717,18 @@ async fn recall_handler(
         require_all(&ns, &[grafeno::Act::Update])?;
     }
     let read_ns = ns.clone();
+    let (palace, room, around) = (input.palace.clone(), input.room.clone(), input.around);
     let results = blocking(&state, move |db| {
-        recall(&db.begin_read()?, &read_ns, &query)
+        let read = db.begin_read()?;
+        let mut query = query;
+        query.within = grafeno_memory::within(
+            &read,
+            &read_ns,
+            palace.as_deref(),
+            room.as_deref(),
+            around.unwrap_or(1),
+        )?;
+        recall(&read, &read_ns, &query)
     })
     .await?;
     if touch {
@@ -2739,8 +2749,22 @@ async fn context_handler(
         require_all(&ns, &[grafeno::Act::Update])?;
     }
     let read_ns = ns.clone();
+    let (palace, room, around) = (
+        input.query.palace.clone(),
+        input.query.room.clone(),
+        input.query.around,
+    );
     let context = blocking(&state, move |db| {
-        context_for(&db.begin_read()?, &read_ns, &query, &options)
+        let read = db.begin_read()?;
+        let mut query = query;
+        query.within = grafeno_memory::within(
+            &read,
+            &read_ns,
+            palace.as_deref(),
+            room.as_deref(),
+            around.unwrap_or(1),
+        )?;
+        context_for(&read, &read_ns, &query, &options)
     })
     .await?;
     if touch {

@@ -164,7 +164,12 @@ pub fn config_dir() -> PathBuf {
     }
     #[cfg(not(unix))]
     {
-        resolve_config_dir(std::env::var_os("GRAFENO_CONFIG_DIR"), true, default_dir, None)
+        resolve_config_dir(
+            std::env::var_os("GRAFENO_CONFIG_DIR"),
+            true,
+            default_dir,
+            None,
+        )
     }
 }
 

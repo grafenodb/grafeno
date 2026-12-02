@@ -216,6 +216,18 @@ pub struct RecallInput {
     /// Also return archived memories.
     #[serde(default)]
     pub include_archived: bool,
+    /// Only the memories anchored in this palace (its name or id), and
+    /// what is `around` them.
+    #[serde(default)]
+    pub palace: Option<String>,
+    /// Only the memories anchored in this room: its id, its name with
+    /// `palace`, or `palace/room`.
+    #[serde(default)]
+    pub room: Option<String>,
+    /// Relations from the palace's memories that still count as in it (1
+    /// by default).
+    #[serde(default)]
+    pub around: Option<usize>,
     /// What a replaced memory's score is multiplied by (`supersedes`):
     /// 0.2 by default, 1 to leave it as it is.
     #[serde(default)]
@@ -352,6 +364,7 @@ impl RecallInput {
             vector_index: self.vector_index.clone(),
             mode: self.mode,
             fusion: fusion_of(self.fusion.as_deref(), self.k, self.text_weight)?,
+            within: None,
         })
     }
 }

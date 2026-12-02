@@ -71,7 +71,8 @@ pub use palace::{
     LocusMap, MapOptions, NewRoom, PALACE, PalaceMap, Place, Proposal, ROOM, Reached, Removal,
     Review, ReviewOptions, RoomMap, Walk, WalkOrder, WalkPlace, WalkQuery, anchor, anchors_of,
     create_locus, create_palace, create_room, enter, find_locus, find_palace, find_room,
-    map_palace, map_room, palaces, remove, review, unanchor, walk,
+    map_palace, map_room, palace_ref, palaces, reach, remove, review, room_ref, unanchor, walk,
+    within,
 };
 pub use recall::{
     ARCHIVED, Expansion, Ranking, RecallQuery, Recalled, SUPERSEDED_WEIGHT, Signal, recall,

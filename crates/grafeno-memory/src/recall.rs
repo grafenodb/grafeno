@@ -102,6 +102,10 @@ pub struct RecallQuery {
     /// How the text and vector lists are put together: rank fusion with
     /// k = 60 by default.
     pub fusion: Fusion,
+    /// Only these nodes (a palace's memories and what is around them,
+    /// [`crate::reach`]): candidates are found among them, not taken from
+    /// the whole namespace and filtered. `None`: the whole namespace.
+    pub within: Option<std::sync::Arc<HashSet<NodeId>>>,
 }
 
 impl Default for RecallQuery {
@@ -120,6 +124,7 @@ impl Default for RecallQuery {
             vector_index: None,
             mode: None,
             fusion: Fusion::default(),
+            within: None,
         }
     }
 }
@@ -254,6 +259,32 @@ pub fn recall(read: &ReadTx, ns: &str, query: &RecallQuery) -> Result<Vec<Recall
             );
         }
     }
+    // Kept to some nodes: their own best candidates, from all the text's
+    // matches and the nearest of their vectors.
+    if let Some(within) = &query.within {
+        if let Some(text) = query.text.as_ref().filter(|_| use_text) {
+            let all: Vec<(NodeId, f32)> = match &query.index {
+                Some(index) => read
+                    .fulltext_search(ns, index, text, usize::MAX, false)?
+                    .into_iter()
+                    .map(|hit| (hit.node, hit.score))
+                    .collect(),
+                None => read
+                    .search_text(ns, text, usize::MAX)?
+                    .into_iter()
+                    .map(|hit| (hit.node, hit.score))
+                    .collect(),
+            };
+            text_hits = all
+                .into_iter()
+                .filter(|(node, _)| within.contains(node))
+                .take(query.candidates)
+                .collect();
+        }
+        if let Some(embedding) = query.embedding.as_ref().filter(|_| use_vector) {
+            vector_hits = nearest_within(read, ns, embedding, within, query)?;
+        }
+    }
     for (index, (node, score)) in text_hits.iter().enumerate() {
         scores.entry(*node).or_default().1.push(Signal::Text {
             rank: index + 1,
@@ -353,6 +384,13 @@ pub fn recall(read: &ReadTx, ns: &str, query: &RecallQuery) -> Result<Vec<Recall
         // Community summaries answer broad questions (`overview`); recall
         // returns them only when asked for by label.
         if query.labels.is_empty() && node.has_label(crate::communities::COMMUNITY) {
+            continue;
+        }
+        if query
+            .within
+            .as_ref()
+            .is_some_and(|within| !within.contains(&id))
+        {
             continue;
         }
         if !query.include_archived && node.has_label(ARCHIVED) {
@@ -460,6 +498,61 @@ fn spread(
         }
     }
     Ok(out)
+}
+
+/// Nodes kept to at most this many are compared with the question's vector
+/// one by one, exactly; more go through the vector index.
+const EXACT_WITHIN: usize = 20_000;
+
+/// The nearest of `within` to `embedding`, best first, as many as the
+/// query's candidates.
+fn nearest_within(
+    read: &ReadTx,
+    ns: &str,
+    embedding: &[f32],
+    within: &HashSet<NodeId>,
+    query: &RecallQuery,
+) -> Result<Vec<(NodeId, f32)>> {
+    if within.len() > EXACT_WITHIN || query.vector_index.is_some() {
+        let ask = query.candidates.saturating_mul(20).max(1_000);
+        let found = match &query.vector_index {
+            None => read.search_vector(ns, embedding, ask)?,
+            Some(index) => read.vector_search(
+                ns,
+                embedding,
+                &grafeno::VectorSearch {
+                    index: Some(index.clone()),
+                    limit: ask,
+                    ..grafeno::VectorSearch::default()
+                },
+            )?,
+        };
+        return Ok(found
+            .into_iter()
+            .filter(|hit| within.contains(&hit.node))
+            .take(query.candidates)
+            .map(|hit| (hit.node, hit.score))
+            .collect());
+    }
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let query_norm = norm(embedding);
+    let mut scored = Vec::new();
+    for id in within {
+        let Some(vector) = read.embedding(ns, *id)? else {
+            continue;
+        };
+        if vector.len() != embedding.len() {
+            continue;
+        }
+        let dot: f32 = vector.iter().zip(embedding).map(|(a, b)| a * b).sum();
+        let denominator = norm(&vector) * query_norm;
+        if denominator > 0.0 {
+            scored.push((*id, dot / denominator));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.truncate(query.candidates);
+    Ok(scored)
 }
 
 /// Adds to `list` the hits it does not have yet, after its own.

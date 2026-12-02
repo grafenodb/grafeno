@@ -591,6 +591,193 @@ fn note_of(read: &ReadTx, ns: &str, edge: EdgeId) -> Result<Option<String>> {
     }))
 }
 
+/// A node id written as text (a UUID).
+fn id_in(text: &str) -> Option<NodeId> {
+    uuid::Uuid::parse_str(text.trim()).ok().map(NodeId::from)
+}
+
+/// A palace by its id or its name.
+pub fn palace_ref(read: &ReadTx, ns: &str, given: &str) -> Result<NodeId> {
+    if let Some(id) = id_in(given) {
+        expect(read, ns, id, PALACE)?;
+        return Ok(id);
+    }
+    find_palace(read, ns, given)?.ok_or_else(|| {
+        Error::Invalid(format!(
+            "no palace named {given:?}; palace_map lists the palaces"
+        ))
+    })
+}
+
+/// A room by its id; by its name in `palace`; as `"palace/room"`; or by its
+/// name alone. When several palaces have a room of that name, the one
+/// `memory` is anchored in decides, if it is anchored in exactly one of
+/// them; otherwise the answer names the palaces.
+pub fn room_ref(
+    read: &ReadTx,
+    ns: &str,
+    palace: Option<&str>,
+    given: &str,
+    memory: Option<NodeId>,
+) -> Result<NodeId> {
+    if let Some(id) = id_in(given) {
+        expect(read, ns, id, ROOM)?;
+        return Ok(id);
+    }
+    if let Some(palace) = palace {
+        let palace = palace_ref(read, ns, palace)?;
+        return find_room(read, ns, palace, given)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "no room named {given:?} in that palace; palace_create_room makes one"
+            ))
+        });
+    }
+    // `palace/room`, when such a palace has such a room.
+    if let Some((palace, room)) = given.split_once('/')
+        && let Some(palace) = find_palace(read, ns, palace.trim())?
+        && let Some(room) = find_room(read, ns, palace, room.trim())?
+    {
+        return Ok(room);
+    }
+    let key = normalize_name(given);
+    let mut found: Vec<(NodeId, String)> = Vec::new();
+    for palace in palaces(read, ns, &MapOptions::default())? {
+        for room in palace.rooms {
+            if normalize_name(&room.name) == key {
+                found.push((room.id, palace.name.clone()));
+            }
+        }
+    }
+    if found.len() > 1
+        && let Some(memory) = memory
+    {
+        let anchored: HashSet<NodeId> = anchors_of(read, ns, memory)?
+            .into_iter()
+            .filter_map(|place| place.room)
+            .collect();
+        let rooms_of_palaces: Vec<(NodeId, String)> = found
+            .iter()
+            .filter(|(room, _)| {
+                // A room of a palace the memory is anchored in, through any
+                // of that palace's rooms.
+                anchored.contains(room)
+            })
+            .cloned()
+            .collect();
+        let palaces_anchored: HashSet<NodeId> = anchors_of(read, ns, memory)?
+            .into_iter()
+            .filter_map(|place| place.palace)
+            .collect();
+        let in_those: Vec<(NodeId, String)> = found
+            .iter()
+            .filter(|(room, _)| {
+                parent(read, ns, *room, HAS_ROOM, PALACE)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|palace| palaces_anchored.contains(&palace.id))
+            })
+            .cloned()
+            .collect();
+        for candidates in [rooms_of_palaces, in_those] {
+            if let [(room, _)] = candidates.as_slice() {
+                return Ok(*room);
+            }
+        }
+    }
+    match found.as_slice() {
+        [] => Err(Error::Invalid(format!(
+            "no room named {given:?}; palace_map lists the rooms"
+        ))),
+        [(room, _)] => Ok(*room),
+        several => {
+            let names: Vec<&str> = several.iter().map(|(_, p)| p.as_str()).collect();
+            Err(Error::Invalid(format!(
+                "several palaces have a room named {given:?} ({}): say which with `palace`, or as \"{}/{given}\"",
+                names.join(", "),
+                names[0]
+            )))
+        }
+    }
+}
+
+/// What a recall or a context kept to a palace or a room looks among, from
+/// their names or ids as a client gives them ([`palace_ref`],
+/// [`room_ref`]); `None` when neither is given.
+pub fn within(
+    read: &ReadTx,
+    ns: &str,
+    palace: Option<&str>,
+    room: Option<&str>,
+    around: usize,
+) -> Result<Option<std::sync::Arc<HashSet<NodeId>>>> {
+    let room = match room {
+        Some(room) => Some(room_ref(read, ns, palace, room, None)?),
+        None => None,
+    };
+    let palace = match (palace, room) {
+        (Some(palace), None) => Some(palace_ref(read, ns, palace)?),
+        (None, None) => return Ok(None),
+        _ => None,
+    };
+    Ok(Some(std::sync::Arc::new(reach(
+        read, ns, palace, room, around,
+    )?)))
+}
+
+/// The memories anchored in `palace` (in `room` only, when given), and the
+/// nodes up to `around` relations from them, palaces' own rooms and loci
+/// aside: what a recall or a context kept to a palace looks among
+/// ([`crate::RecallQuery::within`]).
+pub fn reach(
+    read: &ReadTx,
+    ns: &str,
+    palace: Option<NodeId>,
+    room: Option<NodeId>,
+    around: usize,
+) -> Result<HashSet<NodeId>> {
+    let rooms: Vec<NodeId> = match (room, palace) {
+        (Some(room), _) => {
+            expect(read, ns, room, ROOM)?;
+            vec![room]
+        }
+        (None, Some(palace)) => {
+            expect(read, ns, palace, PALACE)?;
+            read.edges_of(ns, palace, Direction::Out, HAS_ROOM)?
+                .into_iter()
+                .map(|(_, room)| room)
+                .collect()
+        }
+        (None, None) => return Err(Error::Invalid("a reach needs a palace or a room".into())),
+    };
+    let mut reached = HashSet::new();
+    let mut frontier = Vec::new();
+    for room in rooms {
+        for (_, locus) in read.edges_of(ns, room, Direction::Out, HAS_LOCUS)? {
+            for (_, memory) in anchored(read, ns, locus)? {
+                if reached.insert(memory.id) {
+                    frontier.push(memory.id);
+                }
+            }
+        }
+    }
+    let hidden = structure(read, ns)?;
+    for _ in 0..around {
+        let mut next = Vec::new();
+        for node in frontier {
+            for (_, other) in read.neighbor_ids(ns, node, Direction::Both, &EdgeFilter::any())? {
+                if !hidden.contains(&other) && reached.insert(other) {
+                    next.push(other);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(reached)
+}
+
 /// The memories anchored at `locus`, newest first, with their anchors.
 fn anchored(read: &ReadTx, ns: &str, locus: NodeId) -> Result<Vec<(EdgeId, Node)>> {
     let mut out = Vec::new();
