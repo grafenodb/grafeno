@@ -13,7 +13,13 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.7.1 (2026-12-02)
+
+An agent's memory kept to one project: recall and context stay in a
+palace or a room, a room shared by name across palaces is told apart, and
+`remember` can use a node another agent made without changing it. Nothing
+changes in the file layout or the HTTP API (still 1): new parameters are
+added beside the old ones, and clients of 0.7.0 keep working.
 
 - **Added**: `recall` and `context` keep to a palace or a room. Over
   HTTP and as MCP tools they take `palace` (a name or an id), `room` and
