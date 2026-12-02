@@ -135,11 +135,14 @@ What these tools do not do, because a tool already does:
 | Rename or describe a palace, room or locus | `update` |
 | Delete one, with what is under it | `forget` (`dry_run: true` first) |
 | Search every memory, anchored or not | `recall`, `context` |
+| Search one palace or room, by words and meaning | `recall`, `context` with `palace` or `room` (and `around`) |
 | See a memory with its relations | `get_node` |
 
 Errors come back as tool errors with a sentence that says what to do: an
 unknown room names the tool that lists or makes rooms; a room name that
-two palaces share asks for the palace.
+two palaces share asks for the palace. A room can be named as
+`palace/room`, and `palace_anchor` takes, among the rooms of that name,
+the one in the palace the memory is already anchored in.
 
 ## An example
 

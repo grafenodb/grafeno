@@ -569,7 +569,7 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 - **filtro** (`filter`): `{labels?, valid_at?, known_at?}`. Sin `known_at`,
   las aristas retractadas se omiten.
 - **consulta de recall**: `{text?, embedding?, limit?, labels?, candidates?,
-  expand?, ranking?, include_archived?, superseded_weight?, touch?}`, donde `expand` es `true`
+  expand?, ranking?, include_archived?, superseded_weight?, palace?, room?, around?, touch?}`, donde `expand` es `true`
   (por defecto), `false`, o `{depth, direction, filter, decay, seeds, hubs,
   fanout}`, donde `hubs` (1 por defecto, 0 lo desactiva) atenúa los nodos
   según su número de aristas y `fanout` (100 por defecto, 0 para todos)
@@ -585,7 +585,11 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
   fijado en `/v1/namespaces/{ns}`), las palabras de los textos y de la
   pregunta se reducen a su raíz, también los verbos: «decidimos» encuentra
   «decidir», «revisiones» encuentra «revisión». Sin él, las palabras
-  coinciden enteras (sin importar acentos ni mayúsculas).
+  coinciden enteras (sin importar acentos ni mayúsculas). `palace` (un
+  nombre o un id) o `room` (un id, un nombre con `palace`, o
+  `palacio/sala`) dejan el recall y el contexto en los recuerdos anclados
+  ahí y en lo que está a `around` (1 por defecto) relaciones de ellos; los
+  candidatos se buscan entre esos, por palabras y por significado.
 - **memory** (en las respuestas de nodos): `{importance, accesses,
   last_access}`.
 
@@ -767,7 +771,7 @@ herramientas:
 
 | Herramienta | Qué hace                                                                       |
 | ----------- | ------------------------------------------------------------------------------ |
-| `remember` | Guarda un recuerdo (texto, nombre opcional, etiquetas, importancia y enlaces). Un `name` conocido actualiza esa entidad. |
+| `remember` | Guarda un recuerdo (texto, nombre opcional, etiquetas, importancia y enlaces). Un `name` conocido actualiza esa entidad; `on_existing` `reuse` da su id sin cambiarla (sus enlaces se crean igual), `fail` lo rechaza. |
 | `recall`   | Búsqueda híbrida; devuelve ids, nombres, fragmentos, por qué coincidió cada resultado y, aparte, qué lo respalda o lo pone en duda (`justification`). `skip` da la parte siguiente. Registra accesos. |
 | `context`  | Recuerdos y hechos relevantes como texto compacto dentro de un presupuesto de tokens, después de los resúmenes de comunidades que coinciden; los recuerdos relacionados van juntos y la cuenta de tokens se declara estimada. `skip` da la parte siguiente. |
 | `relate_group` | Registra un hecho que relaciona dos o más nodos, cada uno en un rol (una hiperarista): una decisión con quién la propuso, implementó y revisó, su tarea y su evidencia. |

@@ -13,6 +13,24 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+- **Added**: `recall` and `context` keep to a palace or a room. Over
+  HTTP and as MCP tools they take `palace` (a name or an id), `room` and
+  `around` (1 by default): only the memories anchored there and what is
+  that many relations from them, found among those by words and by
+  meaning, not taken from the whole namespace and filtered. An agent
+  keeping several projects in one namespace, a palace each, gets one
+  project's memories.
+- **Added**: a room as `palace/room` wherever a room is named; and when
+  several palaces have a room of the name given, `palace_anchor` takes
+  the one in the palace the memory is already anchored in. Otherwise the
+  answer names the palaces and the form.
+- **Added**: `remember` takes `on_existing`: `update` (the default, as
+  before), `reuse` (the node's id back, nothing of it changed, the call's
+  links still made) or `fail`. An agent whose key may change only what it
+  recorded can name a node another agent made.
+
 ## 0.7.0 (2026-11-29)
 
 Loads that finish by themselves, settings by command and by GQ, and

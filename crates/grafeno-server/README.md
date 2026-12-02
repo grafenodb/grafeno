@@ -555,7 +555,7 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 - **filter**: `{labels?, valid_at?, known_at?}`. Without `known_at`, retracted
   edges are left out.
 - **recall query**: `{text?, embedding?, limit?, labels?, candidates?,
-  expand?, ranking?, include_archived?, superseded_weight?, touch?}`, where `expand` is `true`
+  expand?, ranking?, include_archived?, superseded_weight?, palace?, room?, around?, touch?}`, where `expand` is `true`
   (default), `false`, or `{depth, direction, filter, decay, seeds, hubs,
   fanout}`, where `hubs` (default 1, 0 to turn it off) damps nodes by
   their number of edges and `fanout` (default 100, 0 for all) caps the
@@ -570,7 +570,11 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
   `language` (`en` or `es`, set on `/v1/namespaces/{ns}`), the words of
   node texts and of the question are reduced to their stem, verbs too:
   "decidimos" finds "decidir", "revisiones" finds "revisión". Without one,
-  words match whole (accents and case aside).
+  words match whole (accents and case aside). `palace` (a name or an id)
+  or `room` (an id, a name with `palace`, or `palace/room`) keeps recall
+  and context to the memories anchored there and what is `around` (1 by
+  default) relations from them; candidates are found among those, by
+  words and by meaning.
 - **memory** (in node responses): `{importance, accesses, last_access}`.
 
 ### Batches
@@ -745,7 +749,7 @@ another group's file. See [docs/cluster-runbooks.md](../../docs/cluster-runbooks
 
 | Tool       | What it does                                                                   |
 | ---------- | ------------------------------------------------------------------------------ |
-| `remember` | Stores a memory (text, optional name, labels, importance and links). A known `name` updates that entity instead. |
+| `remember` | Stores a memory (text, optional name, labels, importance and links). A known `name` updates that entity instead; `on_existing` `reuse` gives its id without changing it (its links still made), `fail` refuses. |
 | `recall`   | Hybrid search; returns ids, names, snippets, why each result matched and, apart, what supports it or puts it in doubt (`justification`). `skip` gives the next part. Records accesses. |
 | `context`  | Relevant memories and facts as compact text within a token budget, after the community summaries that match; related memories packed together, the token count said to be an estimate. `skip` gives the next part. |
 | `relate_group` | Records one fact relating two or more nodes, each in a role (a hyperedge): a decision with who proposed, implemented and reviewed it, its task and evidence. |
