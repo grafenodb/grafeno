@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02; Phase 6 (collective working memory) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory) on 2026-12-03; Phase 7 (MCP and tokens) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -859,7 +859,7 @@ only); per-reader views of events (the reader's view already hides
 records it may not see, 14.4). The collaboration profile is 12 156
 bytes (~3 040 tokens).
 
-### Phase 6 — Collective working memory
+### Phase 6 — Collective working memory — **done 2026-12-03**
 
 Tasks: extended checkpoints (task, lease, session, room, commit, tests,
 blockers, next), checkpoint lookup by index (F4), `task_resume`,
@@ -867,6 +867,61 @@ differential context with `known`, palace sections in `palace_enter`,
 maintenance protection (F6).
 Acceptance: another agent continues a task from a checkpoint alone;
 `known` versions are not sent again; tests and token measurements.
+
+What was built:
+
+- **Extended checkpoints**: a checkpoint can say which task of
+  collaborative memory it is (`work`), the lease and session it was
+  saved under, the room of the palace, the commit, how the tests stood
+  and what blocks the work, besides summary, done, next, decisions and
+  files. All optional: a checkpoint without them is written as before.
+- **Checkpoint lookup by index (F4)**: two `state` indexes, by task and
+  by what a checkpoint is about (or its room), newest first. Finding a
+  task's latest checkpoint reads its entries, not every checkpoint:
+  about 0.04 ms at 1 000 or 50 000 checkpoints, against 1.7 to 96 ms
+  reading them all (§13). Saving one no longer reads them all either.
+  A namespace's checkpoints saved before are indexed by the first save
+  after (once); until then lookups read them all, as before. An entry
+  whose checkpoint was deleted or changed is passed over. Checkpoints
+  written by other means (a GQ `CREATE`) are not indexed: the tools
+  write them.
+- **`task_checkpoint` and `task_resume`**: the holder of a task's lease
+  saves a checkpoint of it (refused to anyone else; the lease, session,
+  agent and room are filled in; the task points at it; `checkpointed`
+  in its history and on the change log). `task_resume` gives any agent
+  what it needs to go on from the task's key alone: the task (status,
+  version, reason, last holder, resources, room), its latest checkpoint
+  and the end of its history; with `known_checkpoint`, a checkpoint the
+  agent holds is not sent again (202 → 66 tokens).
+- **Differential context (`known`)**: `context` and `palace_enter` take
+  `versions` (each memory's version: its place in its line of
+  `supersedes` facts, D7) and answer with a `cursor` (the change log's
+  position the context was read at); given `known` (id → version) and
+  `known_cursor`, a memory is left out while it is that version, the
+  current one, and nothing changed it after the cursor (its text, its
+  record, a fact at it), and so is what repeats it. A new version, an
+  edit in place, a pruned log or more than 10 000 entries since the
+  cursor: it is sent again. Without `known_cursor` nothing is taken as
+  held: a version number alone cannot tell an edit in place.
+- **Palace sections**: tasks may belong to a room (`room`, checked to be
+  one, indexed in `collab.task.room`); `palace_enter` lists the room's
+  open tasks (holder, version) and the contradictions still open among
+  the memories it packed, beside the latest checkpoint about the room
+  (a task's checkpoint counts for its room).
+- **Maintenance protection (F6)**: `Coordination` keeps out of every
+  maintenance proposal (weak memories, consolidation groups, duplicates,
+  superseded pairs) the records kept by collaborative memory, the
+  checkpoints in use (the latest of each task) and memories with an open
+  contradiction (archiving one would settle it silently). `archive` of
+  ids an agent names explicitly is unchanged.
+
+Not done in Phase 6, on purpose: a `known` for recall and `knowledge_get`
+(they return ids and versions already, compactly); checkpoints shared by
+a team as such (any agent reads any checkpoint of the namespace); an
+index for GQ-written checkpoints. Exposure grew: `context`,
+`palace_enter` and `checkpoint` take new arguments (memory profile 42 822
+→ 43 893 bytes, +2.5 %), and the collaboration profile has 22 tools,
+13 538 bytes (~3 380 tokens): Phase 7 is about exactly this.
 
 ### Phase 7 — MCP and tokens
 
@@ -1111,6 +1166,36 @@ Exactly what was missed, in order, once, at every scale. The cost of
 the annotations on the transitions themselves was not measured apart
 (they add a few dozen bytes to an entry the transition already wrote).
 
+### Phase 6 (`examples/collab_bench.rs -- 100 6`, 2026-12-03)
+
+Same setup. Exposure: memory 39 tools, 43 893 bytes (~10 973 tokens,
+was 42 822); collaboration 22 tools, 13 538 bytes (~3 384 tokens).
+
+A task's latest checkpoint against the number of checkpoints in the
+namespace (ten a task), through the index and by reading them all (what
+`resume` did before), and saving one:
+
+| Checkpoints | Indexed p50 ms | Reading them all p50 ms | Saving one p50 ms |
+| ---: | ---: | ---: | ---: |
+| 1 000 | 0.037 | 1.69 | 1.55 |
+| 10 000 | 0.044 | 18.02 | 1.69 |
+| 50 000 | 0.041 | 95.74 | 1.93 |
+
+Flat through the index; saving costs a durable write whatever the count.
+
+Tokens (bytes / 4) of answers, first, then again with what the agent
+holds (`known` and `known_cursor`, `known_checkpoint`): nothing changed,
+then one memory edited in place:
+
+| Answer | First | Again, nothing changed | Again, one memory changed |
+| --- | ---: | ---: | ---: |
+| `palace_enter` (30 memories, budget 6 000) | 2 542 (30 sent) | 201 (0 sent, 30 held) | 263 (1 sent, 29 held) |
+| `context` (budget 1 500) | 921 (20 sent) | 13 (0 sent, 20 held) | 60 (1 sent, 19 held) |
+| `task_resume` | 202 | 66 | – |
+
+What is held is not sent again; what changed is, alone. What remains of
+`palace_enter` is the room's map and the answer's frame (Phase 7).
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -1155,3 +1240,6 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 5: MCP `events_sync`; `events` filter on `/changes` (JSON and stream) and webhooks; periodic expiry sweep on the leader; integration test of a reconnecting agent (claims, completions and an expired lease, then nothing new); whole workspace passes (154 suites) | `30f1f3e` |
 | 2026-12-02 | Phase 5 measured (§13): 0 missing, 0 duplicated, 0 out of order with up to 100 agents and a reader coming and going; catching up costs what is read (0.15 ms for 100 events at 500 000 entries) | `bfda4b7` |
 | 2026-12-02 | **Phase 5 done**; pushed (Phase 4 CI and Installers green on `a263c72`) | `bfda4b7` |
+| 2026-12-03 | Phase 6: extended checkpoints with indexes by task and by what they are about (F4); `collab::tasks::checkpoint` and `resume`; tasks in rooms; `palace_enter` open tasks and contradictions; differential context (`versions`, `known`, `known_cursor`); maintenance leaves coordination state alone (F6); 5 tests | `dc269c0` |
+| 2026-12-03 | Phase 6: MCP `task_checkpoint`, `task_resume`; `known` on `context` and `palace_enter`; `checkpoint` takes room, commit, tests, blockers; integration tests of a task taken up from its checkpoint and of a differential context; whole workspace passes (155 suites) | `68c08ea` |
+| 2026-12-03 | Phase 6 measured (§13): checkpoint lookup flat at 0.04 ms up to 50 000 (96 ms reading them all); `palace_enter` 2 542 → 201 tokens when nothing changed | _this commit_ |

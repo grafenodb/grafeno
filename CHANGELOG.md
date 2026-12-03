@@ -64,6 +64,16 @@ agents, of any provider, on one memory.
   log left behind gets the open tasks instead. `/changes?events=` and a
   webhook's `events` keep only changes of those types. Leases past their
   time end on their own (`task.expired`).
+- Collective working memory: `checkpoint` also records the room, commit,
+  test results and blockers, and checkpoints are found by index (a
+  task's latest no longer reads them all). `task_checkpoint` saves one
+  under a task's lease and `task_resume` gives another agent the task,
+  its checkpoint and its last events. Tasks can belong to a palace room;
+  `palace_enter` lists the room's open tasks and open contradictions.
+  `context` and `palace_enter` take `versions`, `known` and
+  `known_cursor` and leave out what the agent already holds unchanged.
+  Maintenance no longer proposes collaboration records, checkpoints in
+  use or memories with an open contradiction.
 - Records kept by collaborative memory (the `:Agent` and `:Task` nodes it
   projects into the graph) can no longer be changed or deleted with GQ,
   the REST API or a batch; they are changed with their tools. A user's own

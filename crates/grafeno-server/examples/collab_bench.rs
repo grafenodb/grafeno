@@ -2,7 +2,7 @@
 //! `collab_baseline.rs` and `docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md`).
 //!
 //! `cargo run --release -p grafeno-server --example collab_bench -- [max agents] [3]`
-//! (a second argument `3`, `4` or `5` runs only that phase's measurements)
+//! (a second argument `3` to `6` runs only that phase's measurements)
 //!
 //! Phase 1 (identity and presence), through the MCP tools in process, on a
 //! database file with immediate durability:
@@ -43,6 +43,12 @@
 //!   going away and coming back with the cursor kept on the server: what
 //!   it received against the log (missing, duplicated, out of order: all
 //!   must be 0).
+//!
+//! Phase 6 (collective working memory), same setup:
+//! - finding a task's latest checkpoint against the number of checkpoints,
+//!   through the index and by reading them all (as before), and saving one;
+//! - tokens (bytes / 4) of `palace_enter`, `context` and `task_resume`
+//!   answers, first and again with what the agent holds (`known`).
 
 #![allow(clippy::type_complexity)]
 
@@ -746,6 +752,295 @@ fn main() {
     if only.is_none() || only.as_deref() == Some("5") {
         phase_five(max);
     }
+    if only.is_none() || only.as_deref() == Some("6") {
+        phase_six();
+    }
+}
+
+fn checkpoint_lookup(total: usize) {
+    use grafeno_memory::checkpoint::{self, NewCheckpoint, ResumeQuery};
+    let (db, path) = temp_db(&format!("checkpoints-{total}"));
+    // Ten checkpoints a task.
+    for batch in 0..total.div_ceil(1_000) {
+        db.write(|tx| {
+            for i in batch * 1_000..((batch + 1) * 1_000).min(total) {
+                checkpoint::save_checkpoint(
+                    tx,
+                    NS,
+                    NewCheckpoint {
+                        task: format!("task {}", i % (total / 10)),
+                        summary: format!("Step {i}"),
+                        ..NewCheckpoint::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let query = |i: usize| ResumeQuery {
+        task: Some(format!("task {}", i % (total / 10))),
+        ..ResumeQuery::default()
+    };
+    let mut indexed = Vec::new();
+    {
+        let read = db.begin_read().unwrap();
+        for i in 0..200 {
+            let (found, ms) = timed(|| checkpoint::resume(&read, NS, &query(i * 7)).unwrap());
+            assert!(found.is_some());
+            indexed.push(ms);
+        }
+    }
+    let mut saving = Vec::new();
+    for i in 0..50 {
+        let (_, ms) = timed(|| {
+            db.write(|tx| {
+                checkpoint::save_checkpoint(
+                    tx,
+                    NS,
+                    NewCheckpoint {
+                        task: format!("task {}", i * 3),
+                        summary: "More".into(),
+                        ..NewCheckpoint::default()
+                    },
+                )
+            })
+            .unwrap()
+        });
+        saving.push(ms);
+    }
+    // As before the index: every checkpoint read.
+    db.write(|tx| tx.delete_state(NS, "checkpoint.indexed", ""))
+        .unwrap();
+    let mut scanned = Vec::new();
+    {
+        let read = db.begin_read().unwrap();
+        for i in 0..10 {
+            let (found, ms) = timed(|| checkpoint::resume(&read, NS, &query(i * 7)).unwrap());
+            assert!(found.is_some());
+            scanned.push(ms);
+        }
+    }
+    for list in [&mut indexed, &mut saving, &mut scanned] {
+        list.sort_by(f64::total_cmp);
+    }
+    println!(
+        "| {total} | {:.3} | {:.2} | {:.2} |",
+        percentile(&indexed, 0.50),
+        percentile(&scanned, 0.50),
+        percentile(&saving, 0.50),
+    );
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+/// The text a tool answers, and its tokens (bytes / 4).
+fn answered(
+    server: &McpServer,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> (serde_json::Value, usize) {
+    let out = server.call(tool, arguments).unwrap();
+    assert_ne!(out["isError"], json!(true), "{tool}: {out}");
+    let text = out["content"][0]["text"].as_str().unwrap().to_owned();
+    (out["structuredContent"].clone(), text.len() / 4)
+}
+
+/// A memory of its own words, so that none repeats another.
+fn varied(i: usize) -> String {
+    const WORDS: [&str; 40] = [
+        "parser",
+        "cache",
+        "billing",
+        "tokens",
+        "deploy",
+        "schema",
+        "index",
+        "replica",
+        "backup",
+        "quota",
+        "latency",
+        "session",
+        "webhook",
+        "export",
+        "import",
+        "search",
+        "vector",
+        "ledger",
+        "invoice",
+        "refund",
+        "audit",
+        "metrics",
+        "alerts",
+        "storage",
+        "network",
+        "proxy",
+        "router",
+        "queue",
+        "worker",
+        "scheduler",
+        "timeout",
+        "retry",
+        "budget",
+        "release",
+        "rollback",
+        "flag",
+        "review",
+        "license",
+        "cluster",
+        "leader",
+    ];
+    let pick = |k: usize| WORDS[(i * 7 + k * 13 + i / 3) % WORDS.len()];
+    format!(
+        "Decision {i} on the {} and the {}: keep the {} apart from the {}, measure the {} weekly, owner team {}.",
+        pick(0),
+        pick(1),
+        pick(2),
+        pick(3),
+        pick(4),
+        i % 5
+    )
+}
+
+fn differential() {
+    let (db, path) = temp_db("differential");
+    let collab = Arc::new(Collaboration::default());
+    let agent = server(&db, &collab, "builder");
+    answered(&agent, "palace_create", json!({ "name": "Grafeno" }));
+    let (room, _) = answered(
+        &agent,
+        "palace_create_room",
+        json!({ "palace": "Grafeno", "name": "Release", "loci": ["decisions"] }),
+    );
+    let room = room["id"].as_str().unwrap().to_owned();
+    for i in 0..30 {
+        let (memory, _) = answered(&agent, "remember", json!({ "text": varied(i) }));
+        answered(
+            &agent,
+            "palace_anchor",
+            json!({ "memory": memory["id"], "room": room, "locus": "decisions" }),
+        );
+    }
+    println!("\n## Tokens of answers, first and again with what is held (bytes / 4)");
+    println!("| Answer | First | Again, nothing changed | Again, one memory changed |");
+    println!("| --- | ---: | ---: | ---: |");
+    // Sent and held: memories in the answer, memories left out as held.
+    let counted = |value: &serde_json::Value, tokens: usize, list: &str| {
+        let sent = match list {
+            "memories" => value["memories"].as_array().map_or(0, Vec::len),
+            _ => value["v"].as_object().map_or(0, |v| v.len()),
+        };
+        format!(
+            "{tokens} ({sent} sent, {} held)",
+            value["known"].as_u64().unwrap_or(0)
+        )
+    };
+    let (first, first_tokens) = answered(
+        &agent,
+        "palace_enter",
+        json!({ "room": room, "versions": true, "budget": 6_000 }),
+    );
+    let held: serde_json::Map<String, serde_json::Value> = first["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["id"].as_str().unwrap().to_owned(), m["v"].clone()))
+        .collect();
+    let (again_value, again) = answered(
+        &agent,
+        "palace_enter",
+        json!({ "room": room, "known": held, "known_cursor": first["cursor"], "budget": 6_000 }),
+    );
+    let one = held.keys().next().unwrap().clone();
+    answered(
+        &agent,
+        "update",
+        json!({ "id": one, "text": "Release decision changed: the parser ships now" }),
+    );
+    let (changed_value, changed) = answered(
+        &agent,
+        "palace_enter",
+        json!({ "room": room, "known": held, "known_cursor": first["cursor"], "budget": 6_000 }),
+    );
+    println!(
+        "| palace_enter (30 memories, budget 6 000) | {} | {} | {} |",
+        counted(&first, first_tokens, "memories"),
+        counted(&again_value, again, "memories"),
+        counted(&changed_value, changed, "memories"),
+    );
+
+    let query = "which decision keeps what apart and who owns it";
+    let (first, first_tokens) = answered(
+        &agent,
+        "context",
+        json!({ "query": query, "versions": true }),
+    );
+    let held = first["v"].clone();
+    let (again_value, again) = answered(
+        &agent,
+        "context",
+        json!({ "query": query, "known": held, "known_cursor": first["cursor"] }),
+    );
+    let some = held.as_object().unwrap().keys().next().unwrap().clone();
+    answered(
+        &agent,
+        "update",
+        json!({ "id": some, "text": "Release decision changed again: the parser flag stays" }),
+    );
+    let (changed_value, changed) = answered(
+        &agent,
+        "context",
+        json!({ "query": query, "known": held, "known_cursor": first["cursor"] }),
+    );
+    println!(
+        "| context (budget 1 500) | {} | {} | {} |",
+        counted(&first, first_tokens, "v"),
+        counted(&again_value, again, "v"),
+        counted(&changed_value, changed, "v"),
+    );
+
+    let session =
+        answered(&agent, "agent_register", json!({ "agent_id": "builder" })).0["session"].clone();
+    answered(
+        &agent,
+        "task_create",
+        json!({ "id": "parser", "title": "Rewrite the parser", "room": room }),
+    );
+    let (claimed, _) = answered(
+        &agent,
+        "task_claim",
+        json!({ "id": "parser", "session": session }),
+    );
+    let (saved, _) = answered(
+        &agent,
+        "task_checkpoint",
+        json!({
+        "id": "parser", "lease": claimed["lease"], "fence": claimed["fence"],
+        "summary": "Tokenizer done, grammar half way, fuzzing not started",
+        "done": ["tokenizer", "error recovery"], "next": ["finish the grammar", "fuzz for an hour", "measure"],
+        "decisions": ["keep the old AST", "no new dependency"], "files": ["src/parser.rs", "src/lexer.rs"],
+        "commit": "abc1234", "tests": ["unit: 41 passed"], "blockers": [] }),
+    );
+    let (_, first_tokens) = answered(&agent, "task_resume", json!({ "id": "parser" }));
+    let (_, again) = answered(
+        &agent,
+        "task_resume",
+        json!({ "id": "parser", "known_checkpoint": saved["checkpoint"], "history": 0 }),
+    );
+    println!("| task_resume | {first_tokens} | {again} | - |");
+    drop(agent);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn phase_six() {
+    println!("\n## A task's latest checkpoint against the number of checkpoints (10 a task)");
+    println!("| Checkpoints | Indexed p50 ms | Reading them all p50 ms | Saving one p50 ms |");
+    println!("| ---: | ---: | ---: | ---: |");
+    for total in [1_000, 10_000, 50_000] {
+        checkpoint_lookup(total);
+    }
+    differential();
 }
 
 fn timed<T>(work: impl FnOnce() -> T) -> (T, f64) {
