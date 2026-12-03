@@ -908,6 +908,14 @@ impl DbArgs {
     }
 }
 
+/// Whether `path` is a cluster member's database file: its Raft state
+/// (`<file>.raft`) is beside it.
+fn cluster_member_file(path: &std::path::Path) -> bool {
+    let mut raft = path.as_os_str().to_owned();
+    raft.push(".raft");
+    std::path::Path::new(&raft).exists()
+}
+
 /// An error opening a database file, saying what to do when another
 /// process holds it.
 fn held_elsewhere(path: &std::path::Path, error: grafeno::Error) -> Box<dyn std::error::Error> {
@@ -1560,6 +1568,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 mcp::run_remote(&url, token, namespace, access, profiles)?;
                 return Ok(());
+            }
+            // A cluster member's file written by another process would
+            // differ from the other members' for good: its writes never go
+            // through the cluster's log.
+            if !db.memory && !access.read_only && cluster_member_file(&db.db) {
+                return Err(format!(
+                    "{} is a cluster member's database file (its Raft state is beside it):                      writes to it here would not reach the other members. Connect to the                      cluster instead (grafeno mcp --url http://<member>), or add --read-only",
+                    db.db.display()
+                )
+                .into());
             }
             let db = std::sync::Arc::new(db.open()?);
             if let Some(addr) = listen {

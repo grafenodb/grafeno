@@ -84,6 +84,19 @@ agents, of any provider, on one memory.
   `known_cursor` and leave out what the agent already holds unchanged.
   Maintenance no longer proposes collaboration records, checkpoints in
   use or memories with an open contradiction.
+- On a cluster, the tools (`POST /v1/{ns}/tools/{name}`, and
+  `grafeno mcp --url` pointed at any member) run on the leader: a
+  follower sends the call on. They no longer refuse on a cluster. Claims,
+  fencing tokens and what agents sync are decided in one place and
+  survive a change of leader; presence comes back with an agent's next
+  heartbeat.
+- Replication entry format 9: change log entries with collaboration
+  events. A leader does not write them until every member reads them
+  (upgrade every member first). A transaction that only marks an event
+  on a record now replicates it too.
+- `grafeno mcp --db` refuses a cluster member's database file (its
+  `.raft` is beside it) unless `--read-only`: its writes would not reach
+  the other members.
 - Records kept by collaborative memory (the `:Agent` and `:Task` nodes it
   projects into the graph) can no longer be changed or deleted with GQ,
   the REST API or a batch; they are changed with their tools. A user's own

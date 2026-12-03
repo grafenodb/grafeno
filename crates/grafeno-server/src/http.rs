@@ -6012,11 +6012,22 @@ fn writes_in(caller: &Caller, ns: &str) -> bool {
 /// the agent's rights and records its writes, and many agents share one
 /// memory. Rights by namespace only: a caller with rules on labels,
 /// properties or records uses the API's own routes.
-fn tool_server(state: &AppState, ns: &str) -> ApiResult<crate::mcp::McpServer> {
-    if state.writer.cluster().is_some() {
-        return Err(ApiError::bad_request(
-            "the memory tools do not run on a cluster yet: use the API's routes",
-        ));
+///
+/// On a cluster the leader runs them (`run`): a follower answers "not the
+/// leader", and the cluster's routing sends the call on to the leader, so
+/// a claim, a lease's fencing token and what an agent syncs are decided in
+/// one place whichever member the agent talks to, and writes go through
+/// the cluster's log.
+fn tool_server(state: &AppState, ns: &str, run: bool) -> ApiResult<crate::mcp::McpServer> {
+    if let Some(node) = state.writer.cluster()
+        && run
+    {
+        let status = node.status();
+        if status.role != "leader" {
+            return Err(ApiError::from(crate::cluster::engine_error(
+                grafeno_cluster::Error::NotLeader(status.leader),
+            )));
+        }
     }
     let caller = auth::current();
     if caller.view().is_some_and(|view| view.per_record(ns)) {
@@ -6030,12 +6041,14 @@ fn tool_server(state: &AppState, ns: &str) -> ApiResult<crate::mcp::McpServer> {
         read_only: !writes_in(&caller, ns),
         actor: caller.actor(),
     };
-    Ok(
-        crate::mcp::McpServer::shared(state.db.clone(), ns.to_owned())
-            .with_access(access)
-            .with_collaboration(state.collaboration.clone())
-            .with_profiles(crate::mcp::Profiles::ALL),
-    )
+    let server = crate::mcp::McpServer::shared(state.db.clone(), ns.to_owned())
+        .with_access(access)
+        .with_collaboration(state.collaboration.clone())
+        .with_profiles(crate::mcp::Profiles::ALL);
+    Ok(match state.writer.cluster() {
+        Some(node) => server.with_cluster(node.clone()),
+        None => server,
+    })
 }
 
 #[derive(Deserialize)]
@@ -6055,7 +6068,7 @@ async fn memory_tools(
     let names: Vec<String> = query.profile.into_iter().collect();
     let (profiles, read_only) =
         crate::mcp::Profiles::parse(&names).map_err(ApiError::bad_request)?;
-    let server = tool_server(&state, &ns)?.with_profiles(profiles);
+    let server = tool_server(&state, &ns, false)?.with_profiles(profiles);
     let server = if read_only {
         server.read_only()
     } else {
@@ -6091,7 +6104,7 @@ async fn run_memory_tool(
         ));
     }
     arguments["namespace"] = json!(ns);
-    let server = tool_server(&state, &ns)?;
+    let server = tool_server(&state, &ns, true)?;
     let caller = auth::current();
     let address = auth::ADDRESS.try_with(Clone::clone).ok().flatten();
     let result = tokio::task::spawn_blocking(move || {

@@ -57,6 +57,9 @@ pub struct McpServer {
     /// Collaborative memory's settings and the agents present (the HTTP
     /// API's, when this server runs inside it).
     collab: std::sync::Arc<crate::collaboration::Collaboration>,
+    /// On a cluster, the member whose leader runs the writes: a write goes
+    /// through the cluster's log, so every member applies it.
+    cluster: Option<std::sync::Arc<grafeno_cluster::Node>>,
 }
 
 /// Which groups of tools a server offers, so that an agent is not sent the
@@ -427,6 +430,7 @@ impl McpServer {
             access: McpAccess::default(),
             profiles: Profiles::MEMORY,
             collab: std::sync::Arc::default(),
+            cluster: None,
         }
     }
 
@@ -447,6 +451,7 @@ impl McpServer {
             access: McpAccess::default(),
             profiles: Profiles::MEMORY,
             collab: std::sync::Arc::default(),
+            cluster: None,
         })
     }
 
@@ -487,6 +492,14 @@ impl McpServer {
         self
     }
 
+    /// Writes through a cluster member: on the leader, each write runs once
+    /// and its effect is replicated; elsewhere it is refused, naming the
+    /// leader. The HTTP API sends tool calls to the leader.
+    pub fn with_cluster(mut self, node: std::sync::Arc<grafeno_cluster::Node>) -> Self {
+        self.cluster = Some(node);
+        self
+    }
+
     /// Whether this server offers `name`: `Some(reason)` when it does not.
     fn refused(&self, name: &str) -> Option<String> {
         if !self.profiles.offers(name) {
@@ -506,10 +519,19 @@ impl McpServer {
         &self,
         work: impl FnOnce(&mut grafeno::WriteTx) -> grafeno::Result<T>,
     ) -> grafeno::Result<T> {
-        self.db.write(|tx| {
-            tx.act_as(self.access.actor.clone());
-            work(tx)
-        })
+        let actor = self.access.actor.clone();
+        match &self.cluster {
+            Some(node) => node
+                .write(|tx| {
+                    tx.act_as(actor);
+                    work(tx)
+                })
+                .map_err(crate::cluster::engine_error),
+            None => self.db.write(|tx| {
+                tx.act_as(actor);
+                work(tx)
+            }),
+        }
     }
 
     /// Handles one line of input and returns the response, if any
