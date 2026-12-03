@@ -12,15 +12,22 @@
 //!   principal that registers them.
 //! - [`presence`]: who is connected now, in memory only: a heartbeat
 //!   writes nothing.
+//! - [`tasks`]: tasks reserved by leases with fencing tokens: one holder
+//!   at a time, and nothing done with an old lease counts.
 
 pub mod identity;
 pub mod presence;
+pub mod tasks;
 
 pub use identity::{
     AGENT, Agent, AgentSpec, MARK, Registered, Session, agent, agents, check_session, end_session,
     register, session,
 };
 pub use presence::{Live, Presence, PresenceOptions};
+pub use tasks::{
+    ClaimRequest, Done, End, Holder, Lease, LeasePolicy, NewTask, Outcome, Refusal, Status, TASK,
+    Task,
+};
 
 /// The `state` kinds this module keeps, all prefixed so they never meet a
 /// kind of another feature.
@@ -29,6 +36,15 @@ pub(crate) mod kinds {
     pub const AGENT: &str = "collab.agent";
     /// `session id` → [`super::identity::Session`].
     pub const SESSION: &str = "collab.session";
+    /// `task key` → [`super::tasks::Task`].
+    pub const TASK: &str = "collab.task";
+    /// `task key, 0x1f, sequence` → [`super::tasks::HistoryEntry`].
+    pub const TASK_EVENT: &str = "collab.task.event";
+    /// `expiry (microseconds, offset), 0x1f, task key` → task key: the
+    /// leases by when they run out.
+    pub const EXPIRY: &str = "collab.expiry";
+    /// `""` → the namespace's last fencing token (u64, little-endian).
+    pub const FENCE: &str = "collab.fence";
 }
 
 /// Checks an identifier given by an agent (an agent id, a task key): 1 to

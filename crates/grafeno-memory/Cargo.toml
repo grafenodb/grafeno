@@ -15,3 +15,6 @@ regex = "1"
 aho-corasick = "1"
 uuid.workspace = true
 unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
