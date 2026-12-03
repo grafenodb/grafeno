@@ -13,10 +13,14 @@
 //! - [`presence`]: who is connected now, in memory only: a heartbeat
 //!   writes nothing.
 //! - [`tasks`]: tasks reserved by leases with fencing tokens: one holder
-//!   at a time, and nothing done with an old lease counts.
+//!   at a time, and nothing done with an old lease counts; dependencies,
+//!   the claimable tasks by priority, block, unblock and hand-off.
+//! - [`resources`]: what a task's lease holds, exclusive or shared, taken
+//!   all at once or not at all.
 
 pub mod identity;
 pub mod presence;
+pub mod resources;
 pub mod tasks;
 
 pub use identity::{
@@ -24,9 +28,10 @@ pub use identity::{
     register, session,
 };
 pub use presence::{Live, Presence, PresenceOptions};
+pub use resources::{Conflict, Hold, Mode, Need, Resource};
 pub use tasks::{
-    ClaimRequest, Done, End, Holder, Lease, LeasePolicy, NewTask, Outcome, Refusal, Status, TASK,
-    Task,
+    ClaimRequest, DEPENDS_ON, Dependency, Done, End, Holder, Lease, LeasePolicy, NewTask, Next,
+    Offer, Outcome, Refusal, Status, TASK, Task,
 };
 
 /// The `state` kinds this module keeps, all prefixed so they never meet a
@@ -45,6 +50,13 @@ pub(crate) mod kinds {
     pub const EXPIRY: &str = "collab.expiry";
     /// `""` → the namespace's last fencing token (u64, little-endian).
     pub const FENCE: &str = "collab.fence";
+    /// `rank (priority, inverted), 0x1f, created (offset), 0x1f, task key`
+    /// → task key: the tasks that can be claimed, best first.
+    pub const READY: &str = "collab.ready";
+    /// `dependency key, 0x1f, task key` → empty: who depends on a task.
+    pub const DEPENDENT: &str = "collab.task.dependent";
+    /// `resource key` → [`super::resources::Resource`].
+    pub const RESOURCE: &str = "collab.resource";
 }
 
 /// Checks an identifier given by an agent (an agent id, a task key): 1 to

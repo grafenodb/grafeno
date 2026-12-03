@@ -88,6 +88,23 @@ impl ReadTx {
 }
 
 impl WriteTx {
+    /// [`ReadTx::state_range`] inside a write transaction.
+    pub fn state_range(
+        &self,
+        ns: &str,
+        kind: &str,
+        start: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        range(
+            &self.tx.open_table(STATE).map_err(storage)?,
+            ns,
+            kind,
+            start,
+            limit,
+        )
+    }
+
     pub fn state(&self, ns: &str, kind: &str, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .tx

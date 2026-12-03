@@ -23,16 +23,34 @@
 //! caller) on every claim and every operation: a lease past its time is
 //! worth nothing, whether or not [`expire_due`] has recorded it yet.
 //!
+//! Tasks form a graph: a task may **depend on** others, required (it can
+//! be claimed only once they are completed) or optional (an ordering hint).
+//! A dependency that would close a cycle is refused. Tasks that can be
+//! claimed now (pending, not held, every required dependency completed)
+//! are kept in an index ordered by priority, then age, so
+//! [`claim_next`] finds one without scanning the tasks. A claim also takes
+//! the [resources](super::resources) the task declares, all or none.
+//!
+//! A holder may also block its task (with a reason; it waits for someone
+//! to [`unblock`] it) or [`hand_off`] it to another agent, which keeps it
+//! for that agent for a while.
+//!
 //! Records: the task in `state` (`collab.task`), its history
-//! (`collab.task.event`), the leases by expiry (`collab.expiry`) and the
-//! namespace's fencing counter (`collab.fence`); a `:Task` node, marked
-//! [`grafeno::PROTECTED`], is its projection for GQ, recall and the palace.
+//! (`collab.task.event`), the leases by expiry (`collab.expiry`), the
+//! claimable tasks (`collab.ready`), who depends on a task
+//! (`collab.task.dependent`) and the namespace's fencing counter
+//! (`collab.fence`); a `:Task` node, marked [`grafeno::PROTECTED`], is its
+//! projection for GQ, recall and the palace, with a `depends_on` edge per
+//! dependency.
 
-use grafeno::{Error, NewNode, NodeId, ReadTx, Result, Timestamp, WriteTx};
+use std::collections::{HashMap, HashSet};
+
+use grafeno::{Error, NewEdge, NewNode, NodeId, ReadTx, Result, Timestamp, WriteTx};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::identity::{Agent, StateRead, load, open_session, store};
+use super::identity::{Agent, Session, StateRead, load, open_session, store};
+use super::resources::{self, Conflict, Need};
 use super::{check_key, kinds};
 
 /// The label of tasks' projection nodes.
@@ -43,6 +61,14 @@ const MAX_TITLE: usize = 512;
 const MAX_DESCRIPTION: usize = 8_192;
 const MAX_REASON: usize = 256;
 const MAX_REQUIRES: usize = 32;
+/// Dependencies of one task.
+pub const MAX_DEPENDENCIES: usize = 64;
+/// Tasks visited, at most, to look for a cycle.
+const MAX_WALK: usize = 10_000;
+/// Ready tasks examined, at most, by one [`claim_next`].
+pub const MAX_SCAN: usize = 1_024;
+/// The label of dependency edges between task projections.
+pub const DEPENDS_ON: &str = "depends_on";
 
 /// How long leases may be, set by the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +161,17 @@ pub enum Event {
     Failed,
     Cancelled,
     Expired,
+    Blocked,
+    Unblocked,
+    HandedOff,
+    /// A dependency was added.
+    Depends,
+    /// A required dependency was completed.
+    DependencyMet,
+    /// Resources reserved under the lease.
+    Reserved,
+    /// Resources given back under the lease.
+    Freed,
 }
 
 impl Event {
@@ -148,6 +185,13 @@ impl Event {
             Event::Failed => "failed",
             Event::Cancelled => "cancelled",
             Event::Expired => "expired",
+            Event::Blocked => "blocked",
+            Event::Unblocked => "unblocked",
+            Event::HandedOff => "handed_off",
+            Event::Depends => "depends",
+            Event::DependencyMet => "dependency_met",
+            Event::Reserved => "reserved",
+            Event::Freed => "freed",
         }
     }
 }
@@ -156,6 +200,9 @@ impl Event {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
     pub agent: String,
+    /// The principal that held it.
+    #[serde(default)]
+    pub account: String,
     pub fence: u64,
     pub how: Event,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,12 +245,77 @@ pub struct Task {
     /// Events recorded in its history.
     #[serde(default)]
     pub events: u64,
+    /// The tasks it depends on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Dependency>,
+    /// Required dependencies not completed yet: it can be claimed at 0.
+    #[serde(default)]
+    pub waiting: u32,
+    /// Resources a claim takes with the lease.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Need>,
+    /// Resources held under the current lease.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Need>,
+    /// Handed off: kept for one agent until a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Offer>,
+}
+
+/// A task another depends on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "DependencyForm")]
+pub struct Dependency {
+    pub task: String,
+    /// Optional: an ordering hint, not a condition to claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DependencyForm {
+    Key(String),
+    Full {
+        task: String,
+        #[serde(default)]
+        optional: bool,
+    },
+}
+
+impl From<DependencyForm> for Dependency {
+    fn from(form: DependencyForm) -> Self {
+        match form {
+            DependencyForm::Key(task) => Dependency {
+                task,
+                optional: false,
+            },
+            DependencyForm::Full { task, optional } => Dependency { task, optional },
+        }
+    }
+}
+
+/// A task kept for one agent (handed off to it) until `until`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub agent: String,
+    pub until: Timestamp,
 }
 
 impl Task {
     /// The lease, if it is still worth something at `now`.
     pub fn live_lease(&self, now: Timestamp) -> Option<&Lease> {
         self.lease.as_ref().filter(|lease| lease.expires_at > now)
+    }
+
+    /// Whether it can be claimed (by an agent with what it requires).
+    pub fn is_ready(&self) -> bool {
+        self.status == Status::Pending && self.lease.is_none() && self.waiting == 0
+    }
+
+    /// The agent it is kept for at `now`, if any.
+    pub fn offered_to(&self, now: Timestamp) -> Option<&Offer> {
+        self.offer.as_ref().filter(|offer| offer.until > now)
     }
 
     /// The status at `now`: a leased task whose lease expired is pending.
@@ -228,6 +340,12 @@ pub struct NewTask {
     pub priority: i64,
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Tasks it depends on (they must exist).
+    #[serde(default)]
+    pub depends_on: Vec<Dependency>,
+    /// Resources a claim takes with the lease.
+    #[serde(default)]
+    pub resources: Vec<Need>,
 }
 
 /// One entry of a task's history.
@@ -244,6 +362,10 @@ pub struct HistoryEntry {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
+    /// What else the event names: the dependency, the agent handed off to,
+    /// the resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
     /// The version the task reached.
     pub version: u64,
 }
@@ -251,10 +373,12 @@ pub struct HistoryEntry {
 /// Why a transition was not made. Nothing was written.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Refusal {
-    /// `unavailable` (another agent holds it, or its status does not allow
-    /// it), `version` (not the expected version), `capabilities` (the
-    /// agent lacks some), `stale` (an older lease or token), `expired` (the
-    /// lease ran out), `not_holder` (someone else's lease).
+    /// `unavailable` (another agent holds it or it is kept for one, or its
+    /// status does not allow it), `version` (not the expected version),
+    /// `capabilities` (the agent lacks some), `waiting` (required
+    /// dependencies not completed), `resources` (another task holds one),
+    /// `stale` (an older lease or token), `expired` (the lease ran out),
+    /// `not_holder` (someone else's lease).
     pub code: &'static str,
     pub status: Status,
     pub version: u64,
@@ -266,6 +390,12 @@ pub struct Refusal {
     pub fence: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// The required dependencies not completed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<String>,
+    /// Who holds the resources asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Conflict>,
 }
 
 /// A transition made, or found already made (`again`: the same request
@@ -291,6 +421,8 @@ fn refusal(task: &Task, code: &'static str, now: Timestamp) -> Refusal {
         expires_at: lease.map(|lease| lease.expires_at),
         fence: None,
         missing: Vec::new(),
+        waiting_on: Vec::new(),
+        conflicts: Vec::new(),
     }
 }
 
@@ -339,6 +471,8 @@ fn projection(task: &Task) -> serde_json::Map<String, Value> {
     props.insert("priority".into(), json!(task.priority));
     props.insert("requires".into(), json!(task.requires));
     props.insert("version".into(), json!(task.version));
+    props.insert("waiting".into(), json!(task.waiting));
+    props.insert("ready".into(), json!(task.is_ready()));
     let lease = task.lease.as_ref();
     props.insert(
         "owner".into(),
@@ -348,19 +482,55 @@ fn projection(task: &Task) -> serde_json::Map<String, Value> {
         "fence".into(),
         lease.map_or(Value::Null, |lease| json!(lease.fence)),
     );
+    props.insert(
+        "resources".into(),
+        json!(task.held.iter().map(|need| &need.key).collect::<Vec<_>>()),
+    );
+    props.insert(
+        "offered_to".into(),
+        task.offer
+            .as_ref()
+            .map_or(Value::Null, |offer| json!(offer.agent)),
+    );
     props
 }
 
-/// Writes the task, its projection and an event of its history.
+/// The key of a claimable task in the ready index: higher priority first,
+/// then older first.
+fn ready_key(task: &Task) -> String {
+    let rank = (i64::MAX as i128 - task.priority as i128) as u128;
+    let created = (task.created_at.as_micros() as i128 - i64::MIN as i128) as u128;
+    format!("{rank:020}{SEP}{created:020}{SEP}{}", task.key)
+}
+
+/// What an event of the history records besides the task.
+#[derive(Clone, Copy, Debug, Default)]
+struct Step<'a> {
+    agent: Option<&'a str>,
+    fence: Option<u64>,
+    checkpoint: Option<&'a str>,
+    other: Option<&'a str>,
+}
+
+impl<'a> Step<'a> {
+    fn by(agent: &'a str, fence: u64) -> Self {
+        Step {
+            agent: Some(agent),
+            fence: Some(fence),
+            ..Step::default()
+        }
+    }
+}
+
+/// Writes the task, its projection, its place in the ready index and an
+/// event of its history.
 fn save(
     tx: &mut WriteTx,
     ns: &str,
     task: &mut Task,
     event: Event,
     now: Timestamp,
-    agent: Option<&str>,
-    fence: Option<u64>,
-    checkpoint: Option<&str>,
+    step: Step,
 ) -> Result<()> {
     task.updated_at = now;
     task.events += 1;
@@ -368,10 +538,11 @@ fn save(
         seq: task.events,
         event,
         at: now,
-        agent: agent.map(str::to_owned),
-        fence,
+        agent: step.agent.map(str::to_owned),
+        fence: step.fence,
         reason: task.reason.clone(),
-        checkpoint: checkpoint.map(str::to_owned),
+        checkpoint: step.checkpoint.map(str::to_owned),
+        other: step.other.map(str::to_owned),
         version: task.version,
     };
     store(
@@ -392,6 +563,12 @@ fn save(
             Ok(())
         }
     })?;
+    let ready = ready_key(task);
+    if task.is_ready() {
+        tx.put_state(ns, kinds::READY, &ready, task.key.as_bytes())?;
+    } else {
+        tx.delete_state(ns, kinds::READY, &ready)?;
+    }
     store(tx, ns, kinds::TASK, &task.key, task)
 }
 
@@ -418,7 +595,8 @@ fn load_task(read: &impl StateRead, ns: &str, key: &str) -> Result<Task> {
     load(read, ns, kinds::TASK, key)?.ok_or_else(|| Error::Invalid(format!("no task {key:?}")))
 }
 
-/// Creates a task, pending.
+/// Creates a task, pending. Its dependencies must exist; its resources are
+/// taken when it is claimed.
 pub fn create(tx: &mut WriteTx, ns: &str, account: &str, new: &NewTask) -> Result<Task> {
     check_key("task", &new.key)?;
     check_text("title", &new.title, MAX_TITLE)?;
@@ -441,8 +619,34 @@ pub fn create(tx: &mut WriteTx, ns: &str, account: &str, new: &NewTask) -> Resul
     }
     requires.sort();
     requires.dedup();
+    if new.depends_on.len() > MAX_DEPENDENCIES {
+        return Err(Error::Invalid(format!(
+            "at most {MAX_DEPENDENCIES} dependencies"
+        )));
+    }
+    let resources = resources::normalize(&new.resources)?;
     if load::<Task>(tx, ns, kinds::TASK, &new.key)?.is_some() {
         return Err(Error::Conflict(format!("task {:?} exists", new.key)));
+    }
+    // The dependencies, checked before anything is written. A new task
+    // cannot close a cycle: nothing depends on it yet.
+    let mut depends_on: Vec<Dependency> = Vec::new();
+    let mut targets = Vec::new();
+    let mut waiting = 0;
+    for dependency in &new.depends_on {
+        check_key("task", &dependency.task)?;
+        if dependency.task == new.key {
+            return Err(Error::Invalid("a task cannot depend on itself".into()));
+        }
+        if depends_on.iter().any(|known| known.task == dependency.task) {
+            continue;
+        }
+        let target = load_task(tx, ns, &dependency.task)?;
+        if !dependency.optional && target.status != Status::Completed {
+            waiting += 1;
+        }
+        targets.push(target.node);
+        depends_on.push(dependency.clone());
     }
     let now = Timestamp::now();
     let mut task = Task {
@@ -462,9 +666,44 @@ pub fn create(tx: &mut WriteTx, ns: &str, account: &str, new: &NewTask) -> Resul
         created_at: now,
         updated_at: now,
         events: 0,
+        depends_on,
+        waiting,
+        resources,
+        held: Vec::new(),
+        offer: None,
     };
-    save(tx, ns, &mut task, Event::Created, now, None, None, None)?;
+    save(tx, ns, &mut task, Event::Created, now, Step::default())?;
+    for (dependency, target) in task.depends_on.clone().iter().zip(targets) {
+        link(tx, ns, &task, dependency, target)?;
+    }
     Ok(task)
+}
+
+/// Records that `task` depends on `dependency` (whose node is `target`):
+/// the reverse index and the projection's edge.
+fn link(
+    tx: &mut WriteTx,
+    ns: &str,
+    task: &Task,
+    dependency: &Dependency,
+    target: NodeId,
+) -> Result<()> {
+    tx.put_state(
+        ns,
+        kinds::DEPENDENT,
+        &format!("{}{SEP}{}", dependency.task, task.key),
+        &[],
+    )?;
+    let from = task.node;
+    tx.collaborative(|tx| {
+        if tx.node(ns, target)?.is_none() {
+            return Ok(());
+        }
+        let edge = NewEdge::new(from, DEPENDS_ON, target)
+            .prop(grafeno::PROTECTED, "depends_on")
+            .prop("optional", dependency.optional);
+        tx.create_edge(ns, edge).map(|_| ())
+    })
 }
 
 /// The task `key`, if it exists.
@@ -508,6 +747,23 @@ pub fn list(
     Ok(out)
 }
 
+/// Up to `limit` claimable tasks, from the ready index: higher priority
+/// first, then older first. Tasks whose lease ran out appear once the
+/// expiry is recorded ([`expire_due`], which [`claim_next`] runs first).
+pub fn ready(read: &ReadTx, ns: &str, limit: usize) -> Result<Vec<Task>> {
+    let mut out = Vec::new();
+    for (entry, key) in read.state_range(ns, kinds::READY, "", limit)? {
+        let key = String::from_utf8_lossy(&key);
+        if let Some(task) = load::<Task>(read, ns, kinds::TASK, &key)?
+            && task.is_ready()
+            && ready_key(&task) == entry
+        {
+            out.push(task);
+        }
+    }
+    Ok(out)
+}
+
 /// The history of the task `key`, oldest first, after the entry `after`.
 pub fn history(
     read: &ReadTx,
@@ -527,27 +783,43 @@ pub fn history(
         .collect()
 }
 
+/// Takes the task's lease away: its expiry entry and its resources go.
+fn close_lease(tx: &mut WriteTx, ns: &str, task: &mut Task) -> Result<Option<Lease>> {
+    let Some(lease) = task.lease.take() else {
+        return Ok(None);
+    };
+    set_expiry(tx, ns, &task.key, Some(lease.expires_at), None)?;
+    let held = std::mem::take(&mut task.held);
+    resources::drop_holds(tx, ns, &task.key, &held)?;
+    Ok(Some(lease))
+}
+
+fn ended(lease: &Lease, how: Event, reason: Option<&str>, at: Timestamp) -> Ended {
+    Ended {
+        agent: lease.agent.clone(),
+        account: lease.account.clone(),
+        fence: lease.fence,
+        how,
+        reason: reason.map(str::to_owned),
+        at,
+    }
+}
+
 /// Ends an expired lease in the record (when nothing else has yet).
 fn settle_expired(tx: &mut WriteTx, ns: &str, task: &mut Task, now: Timestamp) -> Result<()> {
-    let Some(lease) = task.lease.clone() else {
-        return Ok(());
-    };
-    if lease.expires_at > now {
+    if task
+        .lease
+        .as_ref()
+        .is_none_or(|lease| lease.expires_at > now)
+    {
         return Ok(());
     }
-    set_expiry(tx, ns, &task.key, Some(lease.expires_at), None)?;
-    task.lease = None;
+    let lease = close_lease(tx, ns, task)?.expect("checked");
     if task.status.is_leased() {
         task.status = Status::Pending;
     }
     task.reason = Some("expired".into());
-    task.last = Some(Ended {
-        agent: lease.agent.clone(),
-        fence: lease.fence,
-        how: Event::Expired,
-        reason: None,
-        at: lease.expires_at,
-    });
+    task.last = Some(ended(&lease, Event::Expired, None, lease.expires_at));
     task.version += 1;
     save(
         tx,
@@ -555,9 +827,7 @@ fn settle_expired(tx: &mut WriteTx, ns: &str, task: &mut Task, now: Timestamp) -
         task,
         Event::Expired,
         now,
-        Some(&lease.agent),
-        Some(lease.fence),
-        None,
+        Step::by(&lease.agent, lease.fence),
     )
 }
 
@@ -571,22 +841,45 @@ pub struct ClaimRequest<'a> {
     pub expected_version: Option<u64>,
 }
 
-/// Reserves the task `key` for the agent of `request.session` (a session
-/// of `account`, open). Granted when the task is pending (or its lease
-/// expired), the version is the expected one and the agent has the
-/// capabilities it requires. Claiming a task one's own session holds again
-/// returns the same lease (`again`).
-pub fn claim(
+fn capabilities(read: &impl StateRead, ns: &str, session: &Session) -> Result<Vec<String>> {
+    let agent: Option<Agent> = load(read, ns, kinds::AGENT, &session.agent_id)?;
+    Ok(agent.map(|agent| agent.capabilities).unwrap_or_default())
+}
+
+fn missing(task: &Task, has: &[String]) -> Vec<String> {
+    task.requires
+        .iter()
+        .filter(|needed| !has.contains(needed))
+        .cloned()
+        .collect()
+}
+
+/// The required dependencies of `task` not completed.
+fn waiting_on(read: &impl StateRead, ns: &str, task: &Task) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for dependency in task.depends_on.iter().filter(|d| !d.optional) {
+        let done = load::<Task>(read, ns, kinds::TASK, &dependency.task)?
+            .is_some_and(|target| target.status == Status::Completed);
+        if !done {
+            out.push(dependency.task.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Grants `task` to the agent of `session`, after every check.
+#[allow(clippy::too_many_arguments)]
+fn grant(
     tx: &mut WriteTx,
     ns: &str,
     account: &str,
-    key: &str,
+    session: &Session,
+    has: &[String],
+    mut task: Task,
     request: &ClaimRequest,
     policy: &LeasePolicy,
     now: Timestamp,
 ) -> Result<Outcome> {
-    let session = open_session(tx, ns, account, request.session)?;
-    let mut task = load_task(tx, ns, key)?;
     if let Some(lease) = task.live_lease(now)
         && lease.session == session.id
     {
@@ -600,20 +893,30 @@ pub fn claim(
     if task.status_at(now) != Status::Pending {
         return Ok(Err(refusal(&task, "unavailable", now)));
     }
-    if !task.requires.is_empty() {
-        let agent: Option<Agent> = load(tx, ns, kinds::AGENT, &session.agent_id)?;
-        let has = agent.map(|agent| agent.capabilities).unwrap_or_default();
-        let missing: Vec<String> = task
-            .requires
-            .iter()
-            .filter(|needed| !has.contains(needed))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            let mut refused = refusal(&task, "capabilities", now);
-            refused.missing = missing;
-            return Ok(Err(refused));
-        }
+    if let Some(offer) = task.offered_to(now)
+        && offer.agent != session.agent_id
+    {
+        let mut refused = refusal(&task, "unavailable", now);
+        refused.owner = Some(offer.agent.clone());
+        refused.expires_at = Some(offer.until);
+        return Ok(Err(refused));
+    }
+    let lacking = missing(&task, has);
+    if !lacking.is_empty() {
+        let mut refused = refusal(&task, "capabilities", now);
+        refused.missing = lacking;
+        return Ok(Err(refused));
+    }
+    if task.waiting > 0 {
+        let mut refused = refusal(&task, "waiting", now);
+        refused.waiting_on = waiting_on(tx, ns, &task)?;
+        return Ok(Err(refused));
+    }
+    let conflicts = resources::conflicts(tx, ns, &task.key, &task.resources, now)?;
+    if !conflicts.is_empty() {
+        let mut refused = refusal(&task, "resources", now);
+        refused.conflicts = conflicts;
+        return Ok(Err(refused));
     }
     settle_expired(tx, ns, &mut task, now)?;
     let fence = next_fence(tx, ns)?;
@@ -625,10 +928,21 @@ pub fn claim(
         account: account.to_owned(),
         fence,
         granted_at: now,
-        expires_at: Timestamp::from_micros(now.as_micros().saturating_add(secs as i64 * 1_000_000)),
+        expires_at: after_secs(now, secs),
     };
-    set_expiry(tx, ns, key, None, Some(lease.expires_at))?;
+    set_expiry(tx, ns, &task.key, None, Some(lease.expires_at))?;
+    resources::hold(
+        tx,
+        ns,
+        &task.key,
+        fence,
+        &session.agent_id,
+        &task.resources,
+        now,
+    )?;
+    task.held = task.resources.clone();
     task.lease = Some(lease);
+    task.offer = None;
     task.status = Status::Reserved;
     task.reason = None;
     task.version += 1;
@@ -638,11 +952,117 @@ pub fn claim(
         &mut task,
         Event::Claimed,
         now,
-        Some(&session.agent_id),
-        Some(fence),
-        None,
+        Step::by(&session.agent_id, fence),
     )?;
     Ok(Ok(Done { task, again: false }))
+}
+
+fn after_secs(now: Timestamp, secs: u64) -> Timestamp {
+    Timestamp::from_micros(
+        now.as_micros()
+            .saturating_add((secs as i64).saturating_mul(1_000_000)),
+    )
+}
+
+/// Reserves the task `key` for the agent of `request.session` (a session
+/// of `account`, open). Granted when the task is pending (or its lease
+/// expired), not kept for another agent, the version is the expected one,
+/// the agent has the capabilities it requires, its required dependencies
+/// are completed and nobody holds its resources in the way; the lease
+/// takes the resources. Claiming a task one's own session holds again
+/// returns the same lease (`again`).
+pub fn claim(
+    tx: &mut WriteTx,
+    ns: &str,
+    account: &str,
+    key: &str,
+    request: &ClaimRequest,
+    policy: &LeasePolicy,
+    now: Timestamp,
+) -> Result<Outcome> {
+    let session = open_session(tx, ns, account, request.session)?;
+    let task = load_task(tx, ns, key)?;
+    let has = if task.requires.is_empty() {
+        Vec::new()
+    } else {
+        capabilities(tx, ns, &session)?
+    };
+    grant(tx, ns, account, &session, &has, task, request, policy, now)
+}
+
+/// What [`claim_next`] did.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Next {
+    /// The task claimed, if one could be.
+    pub done: Option<Done>,
+    /// Ready tasks looked at.
+    pub examined: usize,
+}
+
+/// Claims the first ready task the agent of `request.session` can take:
+/// highest priority first, then oldest, skipping those it lacks
+/// capabilities for, kept for another agent, or whose resources are held.
+/// It looks at `scan` ready tasks at most (bounded by [`MAX_SCAN`]); it
+/// records expired leases first (a few), so their tasks are found.
+pub fn claim_next(
+    tx: &mut WriteTx,
+    ns: &str,
+    account: &str,
+    request: &ClaimRequest,
+    scan: usize,
+    policy: &LeasePolicy,
+    now: Timestamp,
+) -> Result<Next> {
+    let session = open_session(tx, ns, account, request.session)?;
+    let has = capabilities(tx, ns, &session)?;
+    expire_due(tx, ns, now, 64)?;
+    let scan = scan.clamp(1, MAX_SCAN);
+    let mut examined = 0;
+    let mut from = String::new();
+    while examined < scan {
+        let want = (scan - examined).min(256);
+        let page = tx.state_range(ns, kinds::READY, &from, want)?;
+        let Some((last, _)) = page.last() else { break };
+        from = format!("{last}\u{0}");
+        let full = page.len() == want;
+        for (entry, key) in page {
+            examined += 1;
+            let key = String::from_utf8_lossy(&key).into_owned();
+            let task = match load::<Task>(tx, ns, kinds::TASK, &key)? {
+                Some(task) if task.is_ready() && ready_key(&task) == entry => task,
+                // Left behind: the task moved on.
+                _ => {
+                    tx.delete_state(ns, kinds::READY, &entry)?;
+                    continue;
+                }
+            };
+            if task
+                .offered_to(now)
+                .is_some_and(|offer| offer.agent != session.agent_id)
+                || !missing(&task, &has).is_empty()
+                || !resources::conflicts(tx, ns, &task.key, &task.resources, now)?.is_empty()
+            {
+                continue;
+            }
+            let request = ClaimRequest {
+                expected_version: None,
+                ..request.clone()
+            };
+            if let Ok(done) = grant(tx, ns, account, &session, &has, task, &request, policy, now)? {
+                return Ok(Next {
+                    done: Some(done),
+                    examined,
+                });
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    Ok(Next {
+        done: None,
+        examined,
+    })
 }
 
 /// Who presents a lease.
@@ -703,6 +1123,7 @@ pub fn check_lease(
 /// policy); with `start`, also marks the task in progress. A renewal is not
 /// a transition: no new version, no history entry, no change to the
 /// projection (unless `start` changes the status).
+#[allow(clippy::too_many_arguments)]
 pub fn renew(
     tx: &mut WriteTx,
     ns: &str,
@@ -720,8 +1141,7 @@ pub fn renew(
     let secs = policy.grant(lease_secs);
     let lease = task.lease.as_mut().expect("checked");
     let old = lease.expires_at;
-    lease.expires_at =
-        Timestamp::from_micros(now.as_micros().saturating_add(secs as i64 * 1_000_000));
+    lease.expires_at = after_secs(now, secs);
     let new = lease.expires_at;
     let (agent, fence) = (lease.agent.clone(), lease.fence);
     set_expiry(tx, ns, key, Some(old), Some(new))?;
@@ -734,9 +1154,7 @@ pub fn renew(
             &mut task,
             Event::Started,
             now,
-            Some(&agent),
-            Some(fence),
-            None,
+            Step::by(&agent, fence),
         )?;
     } else {
         store(tx, ns, kinds::TASK, key, &task)?;
@@ -751,8 +1169,11 @@ pub enum End {
     Release,
     /// Done.
     Complete,
-    /// Could not be done: failed, until someone sets it pending again.
+    /// Could not be done: failed, until someone [`unblock`]s it.
     Fail,
+    /// Cannot go on for now (the reason says why): blocked, until someone
+    /// [`unblock`]s it.
+    Block,
 }
 
 impl End {
@@ -761,6 +1182,7 @@ impl End {
             End::Release => Event::Released,
             End::Complete => Event::Completed,
             End::Fail => Event::Failed,
+            End::Block => Event::Blocked,
         }
     }
 
@@ -769,14 +1191,17 @@ impl End {
             End::Release => Status::Pending,
             End::Complete => Status::Completed,
             End::Fail => Status::Failed,
+            End::Block => Status::Blocked,
         }
     }
 }
 
-/// Ends the holder's lease: released, completed or failed, with a reason
-/// and the checkpoint to take the work up from. The same request again
-/// (the lease already ended this way) is `again`, nothing written; an
-/// older lease or token is refused (`stale`) and changes nothing.
+/// Ends the holder's lease: released, completed, failed or blocked, with a
+/// reason and the checkpoint to take the work up from; its resources are
+/// given back. Completing a task counts it done for the tasks that depend
+/// on it. The same request again (the lease already ended this way) is
+/// `again`, nothing written; an older lease or token is refused (`stale`)
+/// and changes nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn end(
     tx: &mut WriteTx,
@@ -788,37 +1213,21 @@ pub fn end(
     checkpoint: Option<&str>,
     now: Timestamp,
 ) -> Result<Outcome> {
-    if let Some(reason) = reason {
-        check_text("reason", reason, MAX_REASON)?;
-    }
-    if let Some(checkpoint) = checkpoint {
-        check_text("checkpoint", checkpoint, MAX_REASON)?;
-    }
+    check_reason(reason, checkpoint)?;
     let mut task = load_task(tx, ns, key)?;
-    if task.lease.is_none()
-        && let Some(last) = &task.last
-        && last.fence == holder.fence
-        && last.how == how.event()
-    {
-        return Ok(Ok(Done { task, again: true }));
+    if let Some(done) = again(&task, holder, how.event()) {
+        return Ok(Ok(Done { task, again: done }));
     }
     if let Some(refused) = check_holder(&task, holder, now) {
         return Ok(Err(refused));
     }
-    let lease = task.lease.take().expect("checked");
-    set_expiry(tx, ns, key, Some(lease.expires_at), None)?;
+    let lease = close_lease(tx, ns, &mut task)?.expect("checked");
     task.status = how.status();
     task.reason = reason.map(str::to_owned);
     if let Some(checkpoint) = checkpoint {
         task.checkpoint = Some(checkpoint.to_owned());
     }
-    task.last = Some(Ended {
-        agent: lease.agent.clone(),
-        fence: lease.fence,
-        how: how.event(),
-        reason: reason.map(str::to_owned),
-        at: now,
-    });
+    task.last = Some(ended(&lease, how.event(), reason, now));
     task.version += 1;
     save(
         tx,
@@ -826,16 +1235,413 @@ pub fn end(
         &mut task,
         how.event(),
         now,
-        Some(&lease.agent),
-        Some(lease.fence),
-        checkpoint,
+        Step {
+            checkpoint,
+            ..Step::by(&lease.agent, lease.fence)
+        },
+    )?;
+    if how == End::Complete {
+        met(tx, ns, &task.key, now)?;
+    }
+    Ok(Ok(Done { task, again: false }))
+}
+
+fn check_reason(reason: Option<&str>, checkpoint: Option<&str>) -> Result<()> {
+    if let Some(reason) = reason {
+        check_text("reason", reason, MAX_REASON)?;
+    }
+    if let Some(checkpoint) = checkpoint {
+        check_text("checkpoint", checkpoint, MAX_REASON)?;
+    }
+    Ok(())
+}
+
+/// Whether the lease already ended this way (the same request again).
+fn again(task: &Task, holder: &Holder, how: Event) -> Option<bool> {
+    let last = task.last.as_ref()?;
+    (task.lease.is_none() && last.fence == holder.fence && last.how == how).then_some(true)
+}
+
+/// `completed` was completed: the tasks that require it wait for one less.
+fn met(tx: &mut WriteTx, ns: &str, completed: &str, now: Timestamp) -> Result<()> {
+    let prefix = format!("{completed}{SEP}");
+    let mut from = prefix.clone();
+    loop {
+        let page = tx.state_range(ns, kinds::DEPENDENT, &from, 256)?;
+        let mine: Vec<String> = page
+            .iter()
+            .take_while(|(entry, _)| entry.starts_with(&prefix))
+            .map(|(entry, _)| entry[prefix.len()..].to_owned())
+            .collect();
+        let more = mine.len() == 256;
+        if let Some(last) = mine.last() {
+            from = format!("{prefix}{last}\u{0}");
+        }
+        for key in mine {
+            let Some(mut task) = load::<Task>(tx, ns, kinds::TASK, &key)? else {
+                continue;
+            };
+            let required = task
+                .depends_on
+                .iter()
+                .any(|d| d.task == completed && !d.optional);
+            if !required || task.waiting == 0 {
+                continue;
+            }
+            task.waiting -= 1;
+            task.version += 1;
+            save(
+                tx,
+                ns,
+                &mut task,
+                Event::DependencyMet,
+                now,
+                Step {
+                    other: Some(completed),
+                    ..Step::default()
+                },
+            )?;
+        }
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
+/// Makes the task `key` depend on `on` (required unless `optional`).
+/// Allowed to the task's creator and to `admin`, while nobody holds it and
+/// it is not ended for good. Refused (`Conflict`) when `on` already depends
+/// on `key`, directly or not: no cycle can be made. Saying it again is
+/// `again`; changing `optional` updates it.
+#[allow(clippy::too_many_arguments)]
+pub fn depend(
+    tx: &mut WriteTx,
+    ns: &str,
+    account: &str,
+    admin: bool,
+    key: &str,
+    on: &str,
+    optional: bool,
+    now: Timestamp,
+) -> Result<Outcome> {
+    check_key("task", on)?;
+    if key == on {
+        return Err(Error::Invalid("a task cannot depend on itself".into()));
+    }
+    let mut task = load_task(tx, ns, key)?;
+    if task.created_by != account && !admin {
+        return Err(Error::Forbidden(format!(
+            "only the task's creator or an administrator may change what {key:?} depends on"
+        )));
+    }
+    let target = load_task(tx, ns, on)?;
+    let counts = |optional: bool| !optional && target.status != Status::Completed;
+    let known = task.depends_on.iter().position(|d| d.task == on);
+    if let Some(at) = known
+        && task.depends_on[at].optional == optional
+    {
+        return Ok(Ok(Done { task, again: true }));
+    }
+    if task.status_at(now).is_leased() || task.status.is_final() {
+        return Ok(Err(refusal(&task, "unavailable", now)));
+    }
+    let dependency = Dependency {
+        task: on.to_owned(),
+        optional,
+    };
+    match known {
+        Some(at) => {
+            match (counts(task.depends_on[at].optional), counts(optional)) {
+                (false, true) => task.waiting += 1,
+                (true, false) => task.waiting = task.waiting.saturating_sub(1),
+                _ => {}
+            }
+            task.depends_on[at].optional = optional;
+        }
+        None => {
+            if task.depends_on.len() >= MAX_DEPENDENCIES {
+                return Err(Error::Invalid(format!(
+                    "at most {MAX_DEPENDENCIES} dependencies"
+                )));
+            }
+            if let Some(path) = path_between(tx, ns, on, key)? {
+                return Err(Error::Conflict(format!(
+                    "{key:?} cannot depend on {on:?}: that would close the cycle {key} → {}",
+                    path.join(" → ")
+                )));
+            }
+            if counts(optional) {
+                task.waiting += 1;
+            }
+            task.depends_on.push(dependency.clone());
+        }
+    }
+    task.version += 1;
+    save(
+        tx,
+        ns,
+        &mut task,
+        Event::Depends,
+        now,
+        Step {
+            other: Some(on),
+            ..Step::default()
+        },
+    )?;
+    if known.is_none() {
+        link(tx, ns, &task, &dependency, target.node)?;
+    }
+    Ok(Ok(Done { task, again: false }))
+}
+
+/// A chain of dependencies from `from` to `to` (both included), if there
+/// is one. Looks at [`MAX_WALK`] tasks at most.
+fn path_between(
+    read: &impl StateRead,
+    ns: &str,
+    from: &str,
+    to: &str,
+) -> Result<Option<Vec<String>>> {
+    // Depth first, remembering how each task was reached.
+    let mut parent: HashMap<String, String> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::from([from.to_owned()]);
+    let mut stack: Vec<String> = vec![from.to_owned()];
+    while let Some(last) = stack.pop() {
+        if last == to {
+            let mut path = vec![last];
+            while let Some(up) = parent.get(path.last().expect("never empty")) {
+                path.push(up.clone());
+            }
+            path.reverse();
+            return Ok(Some(path));
+        }
+        let Some(task) = load::<Task>(read, ns, kinds::TASK, &last)? else {
+            continue;
+        };
+        for dependency in task.depends_on {
+            if seen.insert(dependency.task.clone()) {
+                if seen.len() > MAX_WALK {
+                    return Err(Error::Invalid(format!(
+                        "the dependencies of {from:?} reach more than {MAX_WALK} tasks: too many to check for a cycle"
+                    )));
+                }
+                parent.insert(dependency.task.clone(), last.clone());
+                stack.push(dependency.task);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Hands the holder's task off to the agent `to`: the lease ends (its
+/// resources are given back) and the task is kept for `to` for
+/// `offer_secs`, then for anyone. `to` must be registered and have what
+/// the task requires. The work is taken up from `checkpoint`.
+#[allow(clippy::too_many_arguments)]
+pub fn hand_off(
+    tx: &mut WriteTx,
+    ns: &str,
+    key: &str,
+    holder: &Holder,
+    to: &str,
+    reason: Option<&str>,
+    checkpoint: Option<&str>,
+    offer_secs: u64,
+    now: Timestamp,
+) -> Result<Outcome> {
+    check_reason(reason, checkpoint)?;
+    check_key("agent", to)?;
+    let mut task = load_task(tx, ns, key)?;
+    if let Some(done) = again(&task, holder, Event::HandedOff) {
+        return Ok(Ok(Done { task, again: done }));
+    }
+    if let Some(refused) = check_holder(&task, holder, now) {
+        return Ok(Err(refused));
+    }
+    let Some(agent) = load::<Agent>(tx, ns, kinds::AGENT, to)? else {
+        return Err(Error::Invalid(format!("no agent {to:?}")));
+    };
+    let lacking = missing(&task, &agent.capabilities);
+    if !lacking.is_empty() {
+        let mut refused = refusal(&task, "capabilities", now);
+        refused.missing = lacking;
+        return Ok(Err(refused));
+    }
+    let lease = close_lease(tx, ns, &mut task)?.expect("checked");
+    task.status = Status::Pending;
+    task.reason = reason.map(str::to_owned);
+    if let Some(checkpoint) = checkpoint {
+        task.checkpoint = Some(checkpoint.to_owned());
+    }
+    task.offer = Some(Offer {
+        agent: to.to_owned(),
+        until: after_secs(now, offer_secs.max(1)),
+    });
+    task.last = Some(ended(&lease, Event::HandedOff, reason, now));
+    task.version += 1;
+    save(
+        tx,
+        ns,
+        &mut task,
+        Event::HandedOff,
+        now,
+        Step {
+            checkpoint,
+            other: Some(to),
+            ..Step::by(&lease.agent, lease.fence)
+        },
+    )?;
+    Ok(Ok(Done { task, again: false }))
+}
+
+/// Sets a blocked or failed task pending again. Allowed to its creator, to
+/// `admin` and to the principal whose lease blocked or failed it.
+pub fn unblock(
+    tx: &mut WriteTx,
+    ns: &str,
+    account: &str,
+    admin: bool,
+    key: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+) -> Result<Outcome> {
+    check_reason(reason, None)?;
+    let mut task = load_task(tx, ns, key)?;
+    let last_holder = task
+        .last
+        .as_ref()
+        .is_some_and(|last| last.account == account);
+    if task.created_by != account && !admin && !last_holder {
+        return Err(Error::Forbidden(format!(
+            "only the task's creator, its last holder or an administrator may unblock {key:?}"
+        )));
+    }
+    match task.status_at(now) {
+        Status::Blocked | Status::Failed => {}
+        Status::Pending
+            if task
+                .last
+                .as_ref()
+                .is_some_and(|last| last.how == Event::Blocked || last.how == Event::Failed) =>
+        {
+            return Ok(Ok(Done { task, again: true }));
+        }
+        _ => return Ok(Err(refusal(&task, "unavailable", now))),
+    }
+    task.status = Status::Pending;
+    task.reason = reason.map(str::to_owned);
+    task.version += 1;
+    save(tx, ns, &mut task, Event::Unblocked, now, Step::default())?;
+    Ok(Ok(Done { task, again: false }))
+}
+
+/// Reserves `needs` for the holder's lease, besides what the task holds
+/// already (a shared hold becomes exclusive if asked): all of them, or
+/// none and a `resources` refusal naming who is in the way.
+pub fn reserve(
+    tx: &mut WriteTx,
+    ns: &str,
+    key: &str,
+    holder: &Holder,
+    needs: &[Need],
+    now: Timestamp,
+) -> Result<Outcome> {
+    let needs = resources::normalize(needs)?;
+    let mut task = load_task(tx, ns, key)?;
+    if let Some(refused) = check_holder(&task, holder, now) {
+        return Ok(Err(refused));
+    }
+    let new: Vec<Need> = needs
+        .into_iter()
+        .filter(|need| {
+            !task.held.iter().any(|held| {
+                held.key == need.key
+                    && (held.mode == need.mode || held.mode == resources::Mode::Exclusive)
+            })
+        })
+        .collect();
+    if new.is_empty() {
+        return Ok(Ok(Done { task, again: true }));
+    }
+    let mut all = task.held.clone();
+    all.extend(new.iter().cloned());
+    let all = resources::normalize(&all)?;
+    let conflicts = resources::conflicts(tx, ns, &task.key, &new, now)?;
+    if !conflicts.is_empty() {
+        let mut refused = refusal(&task, "resources", now);
+        refused.conflicts = conflicts;
+        return Ok(Err(refused));
+    }
+    let lease = task.lease.clone().expect("checked");
+    resources::hold(tx, ns, &task.key, lease.fence, &lease.agent, &new, now)?;
+    task.held = all;
+    task.version += 1;
+    let names = new
+        .iter()
+        .map(|need| need.key.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    save(
+        tx,
+        ns,
+        &mut task,
+        Event::Reserved,
+        now,
+        Step {
+            other: Some(&names),
+            ..Step::by(&lease.agent, lease.fence)
+        },
+    )?;
+    Ok(Ok(Done { task, again: false }))
+}
+
+/// Gives back the resources `keys` held under the holder's lease (all of
+/// them when `keys` is empty).
+pub fn free(
+    tx: &mut WriteTx,
+    ns: &str,
+    key: &str,
+    holder: &Holder,
+    keys: &[String],
+    now: Timestamp,
+) -> Result<Outcome> {
+    let mut task = load_task(tx, ns, key)?;
+    if let Some(refused) = check_holder(&task, holder, now) {
+        return Ok(Err(refused));
+    }
+    let (gone, kept): (Vec<Need>, Vec<Need>) = std::mem::take(&mut task.held)
+        .into_iter()
+        .partition(|need| keys.is_empty() || keys.contains(&need.key));
+    task.held = kept;
+    if gone.is_empty() {
+        return Ok(Ok(Done { task, again: true }));
+    }
+    resources::drop_holds(tx, ns, &task.key, &gone)?;
+    let lease = task.lease.clone().expect("checked");
+    task.version += 1;
+    let names = gone
+        .iter()
+        .map(|need| need.key.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    save(
+        tx,
+        ns,
+        &mut task,
+        Event::Freed,
+        now,
+        Step {
+            other: Some(&names),
+            ..Step::by(&lease.agent, lease.fence)
+        },
     )?;
     Ok(Ok(Done { task, again: false }))
 }
 
 /// Cancels the task `key`: allowed to its creator and to `admin`, whoever
 /// holds it (the lease ends, its token is worth nothing after). A
-/// cancelled task stays cancelled; cancelling it again is `again`.
+/// cancelled task stays cancelled; cancelling it again is `again`. Tasks
+/// that require it keep waiting: someone must decide what they do instead.
 pub fn cancel(
     tx: &mut WriteTx,
     ns: &str,
@@ -845,9 +1651,7 @@ pub fn cancel(
     reason: Option<&str>,
     now: Timestamp,
 ) -> Result<Outcome> {
-    if let Some(reason) = reason {
-        check_text("reason", reason, MAX_REASON)?;
-    }
+    check_reason(reason, None)?;
     let mut task = load_task(tx, ns, key)?;
     if task.created_by != account && !admin {
         return Err(Error::Forbidden(format!(
@@ -857,18 +1661,12 @@ pub fn cancel(
     if task.status == Status::Cancelled {
         return Ok(Ok(Done { task, again: true }));
     }
-    let ended = task.lease.take();
-    if let Some(lease) = &ended {
-        set_expiry(tx, ns, key, Some(lease.expires_at), None)?;
-        task.last = Some(Ended {
-            agent: lease.agent.clone(),
-            fence: lease.fence,
-            how: Event::Cancelled,
-            reason: reason.map(str::to_owned),
-            at: now,
-        });
+    let lease = close_lease(tx, ns, &mut task)?;
+    if let Some(lease) = &lease {
+        task.last = Some(ended(lease, Event::Cancelled, reason, now));
     }
     task.status = Status::Cancelled;
+    task.offer = None;
     task.reason = reason.map(str::to_owned);
     task.version += 1;
     save(
@@ -877,17 +1675,19 @@ pub fn cancel(
         &mut task,
         Event::Cancelled,
         now,
-        None,
-        ended.map(|lease| lease.fence),
-        None,
+        Step {
+            fence: lease.map(|lease| lease.fence),
+            ..Step::default()
+        },
     )?;
     Ok(Ok(Done { task, again: false }))
 }
 
 /// Records the leases that ran out by `now` (at most `limit`): their tasks
-/// become pending, with an `expired` history entry. Leases are worth
-/// nothing past their time whether or not this runs; it brings the
-/// records, the projections and the history up to date.
+/// become pending, with an `expired` history entry, and their resources
+/// are given back. Leases are worth nothing past their time whether or not
+/// this runs; it brings the records, the projections and the history up
+/// to date.
 pub fn expire_due(tx: &mut WriteTx, ns: &str, now: Timestamp, limit: usize) -> Result<Vec<String>> {
     let due: Vec<(String, String)> = tx
         .state_entries(ns, kinds::EXPIRY, "", limit)?
