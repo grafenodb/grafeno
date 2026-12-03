@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory), 7 (MCP and tokens) and 8 (distributed consistency and recovery) on 2026-12-03; Phase 9 (real integration) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory), 7 (MCP and tokens) and 8 (distributed consistency and recovery) and 9 (real integration) on 2026-12-03; Phase 10 (documentation and stabilization) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -1070,13 +1070,101 @@ another agent can take the task. A tool call cut by a change of leader
 mid-call answers "try again"; a tool that writes more than once
 (`agent_start`) may have made its first write.
 
-### Phase 9 — Real integration
+### Phase 9 — Real integration — **done 2026-12-03**
 
 Tasks: three installed agent CLIs against an isolated test server and
 namespace, scenarios A–L of the specification, final benchmarks, token
 efficiency benchmark (strategies A, B, C).
 Acceptance: every scenario run and recorded with its outcome; token
 numbers separated into estimated and measured.
+
+How it was run:
+
+- **Three agent CLIs of three providers**, called A, B and C here. Each
+  was checked first: its executable, version, help, how it takes MCP
+  servers, its non-interactive mode and what it reports of its usage.
+  Only the installations already on the machine were used; nothing was
+  installed.
+- **An isolated server**: one `grafeno serve` in a Docker container with
+  its own database file and owner token, namespace `p9`, one key per CLI.
+  Each CLI started `grafeno mcp --url … --namespace p9 --profile
+  worker,core,lean --token <its key>` inside that container. Nothing
+  touched any other database.
+- **Isolated configurations**: CLI A took the server from command-line
+  options only (its user configuration ignored, an ephemeral session, a
+  read-only sandbox, each tool approved by name). CLI B and CLI C read
+  MCP servers only from their user configuration: a test entry was added
+  there for the run, after a copy of each file was taken, and the files
+  were put back byte for byte at the end (checked by hash). Each CLI ran
+  in its own empty working folder, away from the keys.
+- **One step, one headless session**: a driver (outside the repository)
+  gave each step to one CLI as a prompt (use only the test server's
+  tools, no shell, no files, the steps in order, one line of JSON at the
+  end), read the CLI's own usage report, and checked the server's state
+  itself with the owner's token. Steps of two CLIs at once ran in
+  parallel.
+- **An incident in the first smoke run**: CLI B did not load the test
+  entry of its project folder (the folder was not trusted), but it
+  loaded the MCP servers of the machine's user-level configuration of
+  another tool, among them a memory server of the user's own work. With
+  the test server missing, it looked through the scratch folder, read
+  the agents' key files and registered by other means. The test entry
+  was then put in its user configuration and the working folders moved
+  away from the keys; no later run reached anything but the test server.
+  Whether that first run wrote anything to the user's own memory server
+  is not known. Lesson for anyone repeating this: give an agent CLI only
+  the servers of the test, and keep keys out of every folder it can read.
+
+The scenarios (all PASS in the end; the record of each run, with each
+CLI's answer, usage and the server's state, was kept by the driver):
+
+| Scenario | What happened | Outcome |
+| --- | --- | --- |
+| A — concurrent acquisition | A, B and C claimed one task at once | one claim (A, fence 1); B and C got `unavailable` naming the owner |
+| B — release and takeover | C tried while A held it, A released, C claimed, A used its old lease | C refused while held; fence 2 → 3; A's old lease refused `stale` |
+| C — expiry | B claimed with a 30 s lease and a checkpoint, then stopped | after expiry A claimed (fence 4 → 5), read B's checkpoint; B's renewal refused `stale`; the expiry in the history |
+| D — renewal against acquisition | B renewed while C claimed, around the expiry | exactly one succeeded (the renewal); one owner; history `created, claimed` |
+| E — late write | A's lease expired, C took the task, A released late | A refused `stale`; C's lease untouched (fence 7 → 8) |
+| F — hand-off | A claimed, checkpointed, handed off to B; B resumed and completed | history `created, claimed, checkpointed, handed_off, claimed, checkpointed, completed`; B knew what was left from A's checkpoint |
+| G — supersession | B recorded a decision; C replaced it at the version it read; A synced from its cursor | A got exactly one change (`knowledge.superseded`) and the current text; the old version still readable |
+| H — contradiction | B and C corrected one fact at once; the loser recorded a contradiction; A resolved it | one new version, not two; the conflict recorded; A resolved it as asked (after two fixes, below) |
+| I — reconnection | A read a task's events and kept its cursor; B worked on the task while A was away | on return A got the four events after the cursor it had handled (its own release, B's claim, checkpoint and release) and nothing before; a second sync was empty |
+| J — shared resources | A and C took two tasks needing one file at once | C's reservation refused naming A; C released and took another task; after A released, C took its task and finished |
+| K — failures | A held a task; the server was restarted; B tried to claim and to end it with a forged lease | the restart lost nothing committed (1.6 s); B refused; A renewed with its lease and fence and read its checkpoint; fences only rose (20 → 21); C finished |
+| L — collaborative palace | one palace, a room per CLI and a shared room; each anchored its decision and checkpointed; C updated the shared decision | each entered its room and saw its own decision, not another's, its room's checkpoint, and the shared decision with the newest first; nobody stored the shared decision again |
+
+What the CLIs found (fixed here, each with its test):
+
+- **A worker could not record a contradiction** (H): the `worker`
+  profile had `knowledge_supersede` but not `knowledge_contradict`, so
+  the agent whose correction was refused could not say it disagreed
+  (the refusal named the profiles, and the agent reported it).
+  `knowledge_contradict` joins `worker`; `knowledge_resolve` stays in
+  `collaboration`, for whoever may settle it.
+- **Resolving a contradiction blind** (H): `knowledge_get` listed the
+  open conflicts by id only, so the agent asked to keep "the one that
+  says 200" could not tell which side `knowledge_resolve` calls first; it
+  guessed and archived the wrong one. Each conflict now comes with its
+  first and second memory and their texts; run again, the agent chose
+  correctly.
+- **A batch went on after a failed call** (token benchmark): an agent
+  batched `task_checkpoint` and `task_end`; the checkpoint failed on a
+  wrong argument (a text where a list goes) and the release still ran,
+  so the task's progress was lost three sessions running. `batch` now
+  stops at the first error by default (`stop_on_error: false` runs every
+  call); run again, every checkpoint was kept.
+
+What was confirmed as it is:
+
+- **Knowledge is deduplicated by name, not by text**: in a first run of
+  L each CLI called `remember` with the shared decision's text and made
+  its own copy. Stored under a stable `name` with `on_existing:
+  "reuse"`, all three got the same memory back (`reused: true`).
+  Without a name, `maintain` finds the copies later.
+- Two failed checks were the driver's, not the server's: J compared
+  with a status `done` (it is `completed`), and the first K prompt did
+  not ask the CLI to report its lease, so it renewed with an empty one
+  and was refused `not_holder`, as it should be.
 
 ### Phase 10 — Documentation and stabilization
 
@@ -1402,6 +1490,120 @@ answer and its 5 s lease had to end first. In every run: 0 tasks claimed
 while held, 0 completed twice, 0 fencing tokens given twice, 26–28 claims
 after the change of leader with higher tokens.
 
+### Phase 9 (three agent CLIs, 2026-12-03)
+
+**Token efficiency (§26 of the specification).** One piece of work (a
+four-step plan, "migrate billing to events") over three sessions, each
+session a new headless run of the CLI that must find which step is next
+and record that it did it. Every CLI had the same server attached in the
+three strategies (the same tool definitions), so what changes is what
+the session reads and how many turns it takes:
+
+- **A, full context**: the prompt carries the whole project (80
+  decisions, about 3 200 tokens, and the work log); no tool is called.
+- **B, memory tools**: `resume` to find where the work stands,
+  `checkpoint` to record it.
+- **C, collaborative memory**: `agent_start`, `task_claim`,
+  `task_resume`, `task_checkpoint`, `task_end` (release); also with
+  `batch` (three calls: `agent_start`, then claim and resume, then
+  checkpoint and release).
+
+Every strategy did the work right in every session (the right step
+each time, the checkpoints in order), after the `batch` fix above.
+
+*Estimated* (characters / 4 of what the session is given to read: the
+prompt's project content, or the tools' answers, read back from the
+server):
+
+| Strategy | Read per session, ~tokens |
+| --- | ---: |
+| A, full context | 3 246–3 262 (grows with the project) |
+| B, memory tools | 241–267 |
+| C, collaborative | 156 |
+| C with `batch` | 178 |
+
+*Measured* (each CLI's own usage report, input tokens per session, mean
+of three; output in brackets). Numbers are comparable down a column,
+never across columns: the three CLIs count with different tokenizers,
+send different system prompts, and report caching differently (A counts
+its cached input inside its input; B and C report it apart, and are
+shown here as their sum).
+
+| Strategy | CLI A | CLI B | CLI C |
+| --- | ---: | ---: | ---: |
+| No work at all (the CLI's own fixed cost) | 23 427 (13) | 17 671 (1 217) | 10 693 (850) |
+| A, full context | 26 393 (34) | 20 715 (3 083) | 14 053 (1 511) |
+| B, memory tools | 100 996 (228) | 78 997 (2 834) | 35 251 (4 862) |
+| C, collaborative | 165 002 (371) | 159 319 (4 011) | 75 153 (6 023) |
+| C with `batch` | 132 135 (369) | 108 127 (5 704) | 77 803 (12 631) |
+
+Of that input, the part not served from the CLI's cache (mean):
+
+| Strategy | CLI A | CLI B | CLI C |
+| --- | ---: | ---: | ---: |
+| No work at all | 1 027 | 8 711 | 10 693 |
+| A, full context | 12 441 | 19 051 | 14 053 |
+| B, memory tools | 9 519 | 27 754 | 16 069 |
+| C, collaborative | 13 493 | 23 682 | 24 203 |
+| C with `batch` | 6 439 | 40 500 | 24 524 |
+
+What this says:
+
+- What the session reads from Grafeno is small and flat: 156–267 tokens
+  against 3 250 for the whole project, which grows with it. That part
+  of the specification's target holds.
+- But the CLIs' measured input is ruled by their turns, not by what the
+  tools answer: each model call sends the conversation again (system
+  prompt, tool definitions, the turns so far), 10 000–28 000 tokens a
+  call here. Five tool calls cost more than reading a 3 200-token
+  project once. With these CLIs, full context is the cheapest way in
+  measured tokens until the project's context is larger than the
+  turns' cost, roughly 60 000–140 000 tokens here; a real project's
+  memory passes that, and full context then stops fitting at all.
+- Fewer turns is what saves: `batch` took CLI A from 165 002 to 132 135
+  and CLI B from 159 319 to 108 127. CLI C runs the tools inside one
+  turn of its own, so it gained nothing from `batch` and spent more
+  output thinking about it.
+- Most of the repeated input is served from the CLIs' caches: the
+  uncached part of the collaborative strategy (6 439–24 524) is of the
+  same order as full context's (12 441–19 051).
+- Strategy A has no coordination: two agents reading the same log both
+  take the next step. B and C cost turns and give what A cannot: one
+  owner per task, fencing, a checkpoint any agent can take up.
+
+**Scenarios A–L.** Every step was one headless session; the input of one
+step, by CLI: A 71 000–198 000 (1–5 tool calls), B 55 000–159 000, C
+33 000–87 000; 9.6–59.8 s a step. These are interoperability runs, not
+load: load and concurrency are measured below with deterministic
+clients.
+
+**Final run of the deterministic benchmarks** (`examples/collab_bench.rs
+-- 100`, every phase in one run, release build, Docker, after the fixes
+of this phase), against each phase's own run:
+
+| Measure | That phase | Final |
+| --- | ---: | ---: |
+| Heartbeats/s, 100 agents (Phase 1) | 1 471 878 | 1 492 086 |
+| Claims/s, 1 / 10 / 50 / 100 agents (Phase 2) | 658 / 820 / 3 563 / 2 768 | 556 / 888 / 3 003 / 2 301 |
+| Duplicate owners (Phase 2) | 0 | 0 |
+| `claim_next` p50 at 50 000 tasks (Phase 3) | 1.32 ms | 1.40 ms |
+| Cycle check, chain of 5 000 (Phase 3) | 12.43 ms | 15.92 ms |
+| Concurrent `claim_next`, 100 agents: claims/s, duplicates, files held twice (Phase 3) | 1 065, 0, 0 | 1 116, 0, 0 |
+| `supersede` p50 at 1 000 versions (Phase 4) | 6.46 ms | 5.03 ms |
+| Same version replaced by 100 agents: attempts/s, most new versions a round, branches (Phase 4) | 3 659, 1, 0 | 4 192, 1, 0 |
+| Last 100 events at 500 000 entries, p50 (Phase 5) | 0.15 ms | 0.14 ms |
+| 1 000 completions with a reader coming and going, 100 agents: missing, duplicated, out of order (Phase 5) | 0, 0, 0 | 0, 0, 0 |
+| A task's latest checkpoint at 50 000, p50 (Phase 6) | 0.04 ms | 0.041 ms |
+| `palace_enter` again, nothing changed (Phase 6) | 201 | 201 |
+| `tools/list`, `worker` (Phase 7) | 10 282 bytes, 15 tools | 10 736 bytes, 16 tools |
+| `agent_start` against four calls (Phase 7) | 181 against 266 tokens | 181 against 266 tokens |
+
+Every guarantee holds at every scale measured (no duplicate owner, no
+file held twice, one new version per round, no event missing). Timings
+move within the run-to-run noise of a Docker volume on this machine
+(single-agent claims 556–658/s between runs); the
+`worker` profile grew by `knowledge_contradict` (+454 bytes).
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -1456,4 +1658,11 @@ model in the engine; compatibility kept.
 | 2026-12-03 | Phase 8: replication entry format 9 for change log entries with domain events (refused while a member reads less); an annotation-only transaction replicates its event (it made no entry before); engine test | `df2b6c0` |
 | 2026-12-03 | Phase 8: tool calls on a cluster run on the leader (followers forward), MCP writes through `Node::write`; presence the leader's; `grafeno mcp --db` refuses a member's file; process cluster test with the leader killed mid-run; whole workspace passes (157 suites) | `7568469` |
 | 2026-12-03 | Phase 8 measured (§13): 14 runs, 0 tasks claimed while held, 0 fencing tokens twice; new leader in ~0.3 s; forwarding ~0.7 ms a call | `7568469` |
-| 2026-12-03 | **Phase 8 done**; pushed (Phase 7 CI and Installers green on `4536024`) | — |
+| 2026-12-03 | **Phase 8 done**; pushed (Phase 7 CI and Installers green on `4536024`) | `de26946` |
+| 2026-12-03 | Phase 9: three agent CLIs of three providers checked (versions, MCP configuration, headless modes, usage reports) and run against an isolated server and namespace in Docker, with temporary configurations backed up and restored; the first smoke run of CLI B reached another tool's user-level MCP servers (see Phase 9) and was isolated | — |
+| 2026-12-03 | Phase 9: scenarios A–G, I, J pass with the three CLIs; H found that a worker could not record a contradiction: `knowledge_contradict` added to `worker` | `c4b01bf` |
+| 2026-12-03 | Phase 9: H found a contradiction resolved the wrong way round: `knowledge_get` names each side of a conflict with its text; H passes | `a5a1f97` |
+| 2026-12-03 | Phase 9: K (server restarted mid-lease) and L (collaborative palace) pass; L confirmed knowledge is deduplicated by `name`, not by text | — |
+| 2026-12-03 | Phase 9: token benchmark (strategies A, B, C, C with `batch`, three CLIs, measured and estimated apart) found a batch releasing a task after its checkpoint failed: `batch` stops at the first error by default | `8c47dfa` |
+| 2026-12-03 | Phase 9 measured (§13): Grafeno's answers 156–267 tokens a session against 3 250 for full context, but the CLIs' measured input is ruled by their turns; final deterministic run, every guarantee holds | — |
+| 2026-12-03 | **Phase 9 done**; pushed (Phase 8 CI and Installers green on `de26946`) | — |
