@@ -1,7 +1,8 @@
 //! Collaborative memory benchmarks, phase by phase (compare with
 //! `collab_baseline.rs` and `docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md`).
 //!
-//! `cargo run --release -p grafeno-server --example collab_bench -- [max agents]`
+//! `cargo run --release -p grafeno-server --example collab_bench -- [max agents] [3]`
+//! (a second argument `3` runs only the phase 3 measurements)
 //!
 //! Phase 1 (identity and presence), through the MCP tools in process, on a
 //! database file with immediate durability:
@@ -17,6 +18,18 @@
 //! - claims a second, latency per attempt (p50, p95, p99), owners
 //!   recorded and duplicate owners (must be 0);
 //! - renewals a second by the holders, and releases.
+//!
+//! Phase 3 (task graph and resources), same setup:
+//! - `claim_next` against the number of tasks (90 % waiting on one of 100
+//!   gates, a third of the rest needing a capability the agent lacks):
+//!   latency and tasks examined, beside listing the pending tasks and
+//!   filtering them (what an agent does without the index);
+//! - completing a gate (its dependents become ready in the same write);
+//! - a dependency added at the end of a chain (the cycle check walks it);
+//! - concurrent `claim_next` with exclusive resources: claims a second,
+//!   duplicate owners and resources held twice (both must be 0).
+
+#![allow(clippy::type_complexity)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -379,12 +392,340 @@ fn leasing(agents: usize) {
     let _ = std::fs::remove_file(path);
 }
 
+fn make_agent(db: &Grafeno, i: usize, capabilities: &[&str]) -> (String, String) {
+    let account = format!("account-{i}");
+    let registered = db
+        .write(|tx| {
+            collab::register(
+                tx,
+                NS,
+                &account,
+                None,
+                &collab::AgentSpec {
+                    agent_id: format!("agent-{i}"),
+                    capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+                    ..collab::AgentSpec::default()
+                },
+                16,
+            )
+        })
+        .unwrap();
+    (account, registered.session.id)
+}
+
+fn temp_db(name: &str) -> (Arc<Grafeno>, std::path::PathBuf) {
+    let path =
+        std::env::temp_dir().join(format!("grafeno-collab-{name}-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    (Arc::new(Grafeno::open(&path).unwrap()), path)
+}
+
+fn graph(total: usize) {
+    let (db, path) = temp_db(&format!("graph-{total}"));
+    let gates = 100;
+    db.write(|tx| {
+        for g in 0..gates {
+            tasks::create(
+                tx,
+                NS,
+                "lead",
+                &tasks::NewTask {
+                    key: format!("gate-{g:03}"),
+                    title: format!("Gate {g}"),
+                    priority: -1,
+                    ..tasks::NewTask::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut created = gates;
+    while created < total {
+        db.write(|tx| {
+            for i in created..(created + 1_000).min(total) {
+                let waits = i % 10 != 0;
+                tasks::create(
+                    tx,
+                    NS,
+                    "lead",
+                    &tasks::NewTask {
+                        key: format!("task-{i:06}"),
+                        title: format!("Task {i}"),
+                        priority: (i % 5) as i64,
+                        requires: if !waits && i % 3 == 0 {
+                            vec!["gpu".into()]
+                        } else {
+                            vec![]
+                        },
+                        depends_on: if waits {
+                            vec![tasks::Dependency {
+                                task: format!("gate-{:03}", i % gates),
+                                optional: false,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        ..tasks::NewTask::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        created = (created + 1_000).min(total);
+    }
+    let (account, session) = make_agent(&db, 0, &[]);
+    let policy = tasks::LeasePolicy::default();
+    let request = tasks::ClaimRequest {
+        session: &session,
+        lease_secs: Some(600),
+        expected_version: None,
+    };
+    let mut latencies = Vec::new();
+    let mut examined = 0;
+    let rounds = 100;
+    for _ in 0..rounds {
+        let begun = Instant::now();
+        let next = db
+            .write(|tx| {
+                tasks::claim_next(tx, NS, &account, &request, 64, &policy, Timestamp::now())
+            })
+            .unwrap();
+        latencies.push(begun.elapsed().as_secs_f64() * 1e3);
+        examined += next.examined;
+        assert!(next.done.is_some());
+    }
+    latencies.sort_by(f64::total_cmp);
+    // Without the index: list the pending tasks and pick one.
+    let mut scans = Vec::new();
+    for _ in 0..5 {
+        let begun = Instant::now();
+        let read = db.begin_read().unwrap();
+        let pending = tasks::list(
+            &read,
+            NS,
+            &[tasks::Status::Pending],
+            None,
+            usize::MAX,
+            Timestamp::now(),
+        )
+        .unwrap();
+        let best = pending
+            .iter()
+            .filter(|t| t.waiting == 0 && t.requires.is_empty())
+            .max_by_key(|t| t.priority);
+        assert!(best.is_some());
+        scans.push(begun.elapsed().as_secs_f64() * 1e3);
+    }
+    scans.sort_by(f64::total_cmp);
+    // A gate completed: its dependents become ready.
+    let gate = db
+        .write(|tx| {
+            tasks::claim(
+                tx,
+                NS,
+                &account,
+                "gate-001",
+                &request,
+                &policy,
+                Timestamp::now(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let lease = gate.task.lease.unwrap();
+    let begun = Instant::now();
+    db.write(|tx| {
+        tasks::end(
+            tx,
+            NS,
+            "gate-001",
+            &tasks::Holder {
+                account: &account,
+                lease: &lease.id,
+                fence: lease.fence,
+            },
+            tasks::End::Complete,
+            None,
+            None,
+            Timestamp::now(),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let gate_ms = begun.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "| {total} | {:.2} | {:.2} | {:.1} | {:.1} | {} | {gate_ms:.1} |",
+        percentile(&latencies, 0.50),
+        percentile(&latencies, 0.99),
+        examined as f64 / rounds as f64,
+        percentile(&scans, 0.50),
+        total * 9 / 10 / gates,
+    );
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn chain(depth: usize) {
+    let (db, path) = temp_db(&format!("chain-{depth}"));
+    db.write(|tx| {
+        for i in 0..depth {
+            tasks::create(
+                tx,
+                NS,
+                "lead",
+                &tasks::NewTask {
+                    key: format!("c-{i:05}"),
+                    title: format!("Step {i}"),
+                    depends_on: if i == 0 {
+                        vec![]
+                    } else {
+                        vec![tasks::Dependency {
+                            task: format!("c-{:05}", i - 1),
+                            optional: false,
+                        }]
+                    },
+                    ..tasks::NewTask::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    // The cycle check walks the whole chain: c-00000 cannot wait for the last.
+    let begun = Instant::now();
+    let refused = db.write(|tx| {
+        tasks::depend(
+            tx,
+            NS,
+            "lead",
+            false,
+            "c-00000",
+            &format!("c-{:05}", depth - 1),
+            false,
+            Timestamp::now(),
+        )
+    });
+    let cycle_ms = begun.elapsed().as_secs_f64() * 1e3;
+    assert!(matches!(refused, Err(grafeno::Error::Conflict(_))));
+    println!("| {depth} | {cycle_ms:.2} |");
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn contended(agents: usize) {
+    let (db, path) = temp_db(&format!("contended-{agents}"));
+    let (count, files) = (2_000, 500);
+    db.write(|tx| {
+        for i in 0..count {
+            tasks::create(
+                tx,
+                NS,
+                "lead",
+                &tasks::NewTask {
+                    key: format!("t-{i:05}"),
+                    title: format!("Edit {i}"),
+                    priority: (i % 7) as i64,
+                    resources: vec![collab::Need {
+                        key: format!("file-{:03}", i % files),
+                        mode: collab::Mode::Exclusive,
+                    }],
+                    ..tasks::NewTask::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let sessions: Vec<(String, String)> = (0..agents).map(|i| make_agent(&db, i, &[])).collect();
+    let writer = Arc::new(Writer::new(db.clone(), WriterOptions::default()));
+    let policy = tasks::LeasePolicy::default();
+    let start = Instant::now();
+    let handles: Vec<_> = sessions
+        .into_iter()
+        .map(|(account, session)| {
+            let writer = writer.clone();
+            std::thread::spawn(move || {
+                let mut latencies = Vec::new();
+                let mut won = Vec::new();
+                for _ in 0..(files * 2 / agents).max(1) {
+                    let (account, session) = (account.clone(), session.clone());
+                    let begun = Instant::now();
+                    let next = writer
+                        .write(move |tx| {
+                            tasks::claim_next(
+                                tx,
+                                NS,
+                                &account,
+                                &tasks::ClaimRequest {
+                                    session: &session,
+                                    lease_secs: Some(600),
+                                    expected_version: None,
+                                },
+                                256,
+                                &policy,
+                                Timestamp::now(),
+                            )
+                        })
+                        .unwrap();
+                    latencies.push(begun.elapsed().as_secs_f64() * 1e3);
+                    match next.done {
+                        Some(done) => won.push(done.task.key),
+                        None => break,
+                    }
+                }
+                (latencies, won)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let seconds = start.elapsed().as_secs_f64();
+    let mut latencies: Vec<f64> = results.iter().flat_map(|(l, _)| l.clone()).collect();
+    latencies.sort_by(f64::total_cmp);
+    let mut won: Vec<String> = results.into_iter().flat_map(|(_, w)| w).collect();
+    let claims = won.len();
+    won.sort();
+    won.dedup();
+    let duplicates = claims - won.len();
+    // Every file held by one task at most.
+    let read = db.begin_read().unwrap();
+    let mut twice = 0;
+    for f in 0..files {
+        if let Some(resource) =
+            collab::resources::get(&read, NS, &format!("file-{f:03}"), Timestamp::now()).unwrap()
+            && resource.holds.len() > 1
+        {
+            twice += 1;
+        }
+    }
+    println!(
+        "| {agents} | {:.0} | {:.2} | {:.2} | {claims} | {duplicates} | {twice} |",
+        claims as f64 / seconds,
+        percentile(&latencies, 0.50),
+        percentile(&latencies, 0.99),
+    );
+    drop(read);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
 fn main() {
     let max: usize = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(1_000);
+    // A second argument, 3: only the phase 3 measurements.
+    let only_graph = std::env::args().nth(2).as_deref() == Some("3");
     exposure();
+    if !only_graph {
+        phase_one_and_two(max);
+    }
+    phase_three(max);
+}
+
+fn phase_one_and_two(max: usize) {
     presence(max);
     println!("\n## Task leases ({TASKS} tasks, file, immediate durability)");
     println!("| Agents | Claims/s | p50 ms | p95 ms | p99 ms | Owners | Duplicates |");
@@ -394,5 +735,28 @@ fn main() {
         .filter(|n| *n <= max)
     {
         leasing(agents);
+    }
+}
+
+fn phase_three(max: usize) {
+    println!("\n## claim_next against the number of tasks (one agent, 100 claims)");
+    println!(
+        "| Tasks | p50 ms | p99 ms | Examined/claim | List-and-filter p50 ms | Dependents per gate | Gate completed ms |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for total in [1_000, 10_000, 50_000] {
+        graph(total);
+    }
+    println!("\n## Cycle check (a dependency at the end of a chain)");
+    println!("| Chain | ms |");
+    println!("| ---: | ---: |");
+    for depth in [10, 100, 1_000, 5_000] {
+        chain(depth);
+    }
+    println!("\n## Concurrent claim_next, 2 000 tasks on 500 files (exclusive)");
+    println!("| Agents | Claims/s | p50 ms | p99 ms | Claims | Duplicates | Files held twice |");
+    println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for agents in [1, 10, 50, 100].into_iter().filter(|n| *n <= max) {
+        contended(agents);
     }
 }

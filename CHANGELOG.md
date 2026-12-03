@@ -35,6 +35,19 @@ agents, of any provider, on one memory.
   agent whose lease expired or was taken over is refused with `stale` or
   `expired`. Leases expire by the server's clock; each task keeps its
   history.
+- A task graph: tasks depend on others (`depends_on`, `task_depend`;
+  required ones must be completed before a claim, and a dependency that
+  would close a cycle is refused with its path); `task_claim` without an
+  id takes the best task the agent can claim now, from an index of
+  ready tasks (higher priority, then older, first); `task_list` with
+  `ready`; a holder can block a task (`task_end` `how: "block"`, then
+  `task_unblock`) or hand it off to another agent (`how: "handoff"`,
+  `to`), which keeps it for that agent a while.
+- Resources: a task declares the resources its claim takes, exclusive or
+  shared, and its holder reserves more with `resource_reserve` or gives
+  them back with `resource_release`. All or none, never waiting: a
+  refusal names the task and agent in the way. A reservation ends with
+  its lease.
 - Records kept by collaborative memory (the `:Agent` and `:Task` nodes it
   projects into the graph) can no longer be changed or deleted with GQ,
   the REST API or a batch; they are changed with their tools. A user's own

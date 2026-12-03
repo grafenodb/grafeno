@@ -86,7 +86,11 @@ fn profiles_decide_which_tools_are_offered() {
             "task_claim",
             "task_renew",
             "task_end",
-            "task_cancel"
+            "task_cancel",
+            "task_depend",
+            "task_unblock",
+            "resource_reserve",
+            "resource_release"
         ]
     );
     let out = collab_only.call("recall", json!({ "query": "x" })).unwrap();
@@ -332,7 +336,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 11);
+    assert_eq!(names(&listed["tools"]).len(), 15);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
@@ -418,7 +422,7 @@ fn simultaneous_claims_over_mcp_have_exactly_one_winner() {
         json!({ "id": "task-001", "title": "Shared work" }),
     )
     .unwrap();
-    let agents: Vec<(McpServer, String)> = ["grok", "agy", "codex"]
+    let agents: Vec<(McpServer, String)> = ["reviewer", "tester", "builder"]
         .iter()
         .cycle()
         .take(30)
@@ -461,17 +465,20 @@ fn simultaneous_claims_over_mcp_have_exactly_one_winner() {
 fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
     let db = Arc::new(Grafeno::in_memory().unwrap());
     let collab = Arc::new(Collaboration::default());
-    let codex = server(&db, &collab, "codex");
-    let agy = server(&db, &collab, "agy");
-    let (c, a) = (session_of(&codex, "codex"), session_of(&agy, "agy"));
+    let builder = server(&db, &collab, "builder");
+    let tester = server(&db, &collab, "tester");
+    let (c, a) = (
+        session_of(&builder, "builder"),
+        session_of(&tester, "tester"),
+    );
     call(
-        &codex,
+        &builder,
         "task_create",
         json!({ "id": "task-001", "title": "Auth" }),
     )
     .unwrap();
     let claimed = call(
-        &codex,
+        &builder,
         "task_claim",
         json!({ "id": "task-001", "session": c, "lease_seconds": 900, "expected_version": 1 }),
     )
@@ -479,30 +486,30 @@ fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
     assert_eq!(claimed["ok"], true);
     let (lease, fence) = (claimed["lease"].clone(), claimed["fence"].clone());
     let refused = call(
-        &agy,
+        &tester,
         "task_claim",
         json!({ "id": "task-001", "session": a }),
     )
     .unwrap();
     assert_eq!(refused["error"], "unavailable");
-    assert_eq!(refused["owner"], "codex");
-    // Another agent cannot end codex's lease, even knowing it.
+    assert_eq!(refused["owner"], "builder");
+    // Another agent cannot end builder's lease, even knowing it.
     let stolen = call(
-        &agy,
+        &tester,
         "task_end",
         json!({ "id": "task-001", "lease": lease, "fence": fence }),
     )
     .unwrap();
     assert_eq!(stolen["error"], "not_holder");
     let started = call(
-        &codex,
+        &builder,
         "task_renew",
         json!({ "id": "task-001", "lease": lease, "fence": fence, "start": true }),
     )
     .unwrap();
     assert_eq!(started["status"], "in_progress");
     let released = call(
-        &codex,
+        &builder,
         "task_end",
         json!({ "id": "task-001", "lease": lease, "fence": fence,
                 "reason": "quota_exhausted", "checkpoint": "checkpoint-004" }),
@@ -510,7 +517,7 @@ fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
     .unwrap();
     assert_eq!(released["status"], "pending");
     let taken = call(
-        &agy,
+        &tester,
         "task_claim",
         json!({ "id": "task-001", "session": a }),
     )
@@ -519,7 +526,7 @@ fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
     assert!(taken["fence"].as_u64() > fence.as_u64());
     for how in ["release", "complete", "fail"] {
         let stale = call(
-            &codex,
+            &builder,
             "task_end",
             json!({ "id": "task-001", "lease": lease, "fence": fence, "how": how }),
         )
@@ -527,10 +534,15 @@ fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
         assert_eq!(stale["ok"], false, "{how}");
         assert_eq!(stale["error"], "stale", "{how}");
     }
-    let got = call(&agy, "task_get", json!({ "id": "task-001", "history": 0 })).unwrap();
-    assert_eq!(got["owner"], "agy");
+    let got = call(
+        &tester,
+        "task_get",
+        json!({ "id": "task-001", "history": 0 }),
+    )
+    .unwrap();
+    assert_eq!(got["owner"], "tester");
     assert_eq!(got["checkpoint"], "checkpoint-004");
-    assert_eq!(got["last"]["agent"], "codex");
+    assert_eq!(got["last"]["agent"], "builder");
     let events: Vec<&str> = got["history"]
         .as_array()
         .unwrap()
@@ -541,12 +553,12 @@ fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
         events,
         ["created", "claimed", "started", "released", "claimed"]
     );
-    let listed = call(&agy, "task_list", json!({ "status": ["reserved"] })).unwrap();
+    let listed = call(&tester, "task_list", json!({ "status": ["reserved"] })).unwrap();
     assert_eq!(listed["tasks"][0]["id"], "task-001");
     // Only the creator (or an administrator) cancels.
-    let refused = call(&agy, "task_cancel", json!({ "id": "task-001" })).unwrap_err();
+    let refused = call(&tester, "task_cancel", json!({ "id": "task-001" })).unwrap_err();
     assert!(refused.contains("creator"), "{refused}");
-    let cancelled = call(&codex, "task_cancel", json!({ "id": "task-001" })).unwrap();
+    let cancelled = call(&builder, "task_cancel", json!({ "id": "task-001" })).unwrap();
     assert_eq!(cancelled["status"], "cancelled");
 }
 
@@ -626,4 +638,137 @@ async fn gq_rest_and_batch_cannot_change_a_task() {
     )
     .await;
     assert!(ok, "{body}");
+}
+
+#[test]
+fn agents_work_through_a_task_graph_with_resources_over_mcp() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let lead = server(&db, &collab, "lead");
+    let builder = server(&db, &collab, "builder");
+    let tester = server(&db, &collab, "tester");
+    let (b, t) = (
+        session_of(&builder, "builder"),
+        session_of(&tester, "tester"),
+    );
+    for task in [
+        json!({ "id": "schema", "title": "Schema", "priority": 1, "resources": [{ "key": "db", "mode": "shared" }] }),
+        json!({ "id": "api", "title": "API", "priority": 5, "depends_on": ["schema"],
+                "resources": ["src/api.rs", { "key": "db", "mode": "shared" }] }),
+        json!({ "id": "migrate", "title": "Migrate", "resources": ["db"] }),
+    ] {
+        assert_eq!(call(&lead, "task_create", task).unwrap()["ok"], true);
+    }
+    // A cycle is refused, with the path.
+    let cycle = call(&lead, "task_depend", json!({ "id": "schema", "on": "api" })).unwrap_err();
+    assert!(cycle.contains("schema → api → schema"), "{cycle}");
+    // Only what can be claimed, best first: api waits for schema.
+    let ready = call(&lead, "task_list", json!({ "ready": true })).unwrap();
+    let ids: Vec<&str> = ready["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["schema", "migrate"]);
+    let waiting = call(&builder, "task_claim", json!({ "id": "api", "session": b })).unwrap();
+    assert_eq!(
+        (waiting["error"].as_str(), &waiting["waiting_on"]),
+        (Some("waiting"), &json!(["schema"]))
+    );
+
+    // Without an id: the best ready task.
+    let schema = call(&tester, "task_claim", json!({ "session": t })).unwrap();
+    assert_eq!(
+        (schema["id"].as_str(), &schema["resources"]),
+        (Some("schema"), &json!([{ "key": "db", "mode": "shared" }]))
+    );
+    // migrate needs db exclusive: held shared by schema.
+    let blocked = call(
+        &builder,
+        "task_claim",
+        json!({ "id": "migrate", "session": b }),
+    )
+    .unwrap();
+    assert_eq!(blocked["error"], "resources");
+    assert_eq!(blocked["conflicts"][0]["task"], "schema");
+    let nothing = call(&builder, "task_claim", json!({ "session": b })).unwrap();
+    assert_eq!(nothing["error"], "none");
+    // Completing schema lets api go.
+    let completed = call(
+        &tester,
+        "task_end",
+        json!({ "id": "schema", "lease": schema["lease"], "fence": schema["fence"], "how": "complete" }),
+    )
+    .unwrap();
+    assert_eq!(completed["status"], "completed");
+    let api = call(&builder, "task_claim", json!({ "session": b })).unwrap();
+    assert_eq!(api["id"], "api");
+    assert_eq!(
+        api["resources"],
+        json!([{ "key": "db", "mode": "shared" }, "src/api.rs"]),
+        "in key order"
+    );
+    let more = call(
+        &builder,
+        "resource_reserve",
+        json!({ "id": "api", "lease": api["lease"], "fence": api["fence"], "resources": ["docs/api.md"] }),
+    )
+    .unwrap();
+    assert_eq!(more["resources"].as_array().unwrap().len(), 3);
+
+    // Handed off to the tester: kept for it, with the checkpoint.
+    let handed = call(
+        &builder,
+        "task_end",
+        json!({ "id": "api", "lease": api["lease"], "fence": api["fence"], "how": "handoff",
+                "to": "tester", "checkpoint": "cp-7", "reason": "quota_exhausted" }),
+    )
+    .unwrap();
+    assert_eq!(
+        (handed["status"].as_str(), handed["kept_for"].as_str()),
+        (Some("pending"), Some("tester"))
+    );
+    let kept = call(&builder, "task_claim", json!({ "id": "api", "session": b })).unwrap();
+    assert_eq!(
+        (kept["error"].as_str(), kept["owner"].as_str()),
+        (Some("unavailable"), Some("tester"))
+    );
+    let taken = call(&tester, "task_claim", json!({ "session": t })).unwrap();
+    assert_eq!(
+        (taken["id"].as_str(), taken["checkpoint"].as_str()),
+        (Some("api"), Some("cp-7"))
+    );
+    // Blocked, then unblocked by its last holder.
+    let blocked = call(
+        &tester,
+        "task_end",
+        json!({ "id": "api", "lease": taken["lease"], "fence": taken["fence"], "how": "block", "reason": "needs a decision" }),
+    )
+    .unwrap();
+    assert_eq!(blocked["status"], "blocked");
+    assert!(call(&builder, "task_unblock", json!({ "id": "api" })).is_err());
+    let open = call(&tester, "task_unblock", json!({ "id": "api" })).unwrap();
+    assert_eq!(open["status"], "pending");
+    let got = call(&lead, "task_get", json!({ "id": "api", "history": 0 })).unwrap();
+    assert_eq!(got["depends_on"], json!(["schema"]));
+    let events: Vec<&str> = got["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "created",
+            "dependency_met",
+            "claimed",
+            "reserved",
+            "handed_off",
+            "claimed",
+            "blocked",
+            "unblocked"
+        ]
+    );
 }

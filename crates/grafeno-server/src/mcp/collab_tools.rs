@@ -1,5 +1,6 @@
-//! The collaboration tools (profile `collaboration`): agents, sessions and
-//! presence. Answers are compact: ids, versions and states, no prose.
+//! The collaboration tools (profile `collaboration`): agents, sessions,
+//! presence, tasks and the resources they hold. Answers are compact: ids,
+//! versions and states, no prose.
 
 use grafeno::Timestamp;
 use grafeno_memory::collab::{self, AgentSpec, tasks};
@@ -21,6 +22,10 @@ pub(super) const TOOLS: &[&str] = &[
     "task_renew",
     "task_end",
     "task_cancel",
+    "task_depend",
+    "task_unblock",
+    "resource_reserve",
+    "resource_release",
 ];
 
 /// Those that write.
@@ -32,6 +37,10 @@ pub(super) const WRITING: &[&str] = &[
     "task_renew",
     "task_end",
     "task_cancel",
+    "task_depend",
+    "task_unblock",
+    "resource_reserve",
+    "resource_release",
 ];
 
 /// A task in a few fields: what an agent needs to decide, not the record.
@@ -47,7 +56,25 @@ fn task_brief(task: &tasks::Task, now: Timestamp) -> Value {
         out["owner"] = json!(lease.agent);
         out["expires_at"] = json!(lease.expires_at.iso());
     }
+    if task.waiting > 0 {
+        out["waiting"] = json!(task.waiting);
+    }
+    if let Some(offer) = task.offered_to(now) {
+        out["kept_for"] = json!(offer.agent);
+    }
     out
+}
+
+fn needs(needs: &[collab::Need]) -> Value {
+    Value::Array(
+        needs
+            .iter()
+            .map(|need| match need.mode {
+                collab::Mode::Exclusive => json!(need.key),
+                mode => json!({ "key": need.key, "mode": mode.as_str() }),
+            })
+            .collect(),
+    )
 }
 
 /// A refused transition: the reason and what the caller needs to act on it.
@@ -67,6 +94,54 @@ fn refused(key: &str, refusal: &tasks::Refusal) -> Value {
     }
     if !refusal.missing.is_empty() {
         out["missing"] = json!(refusal.missing);
+    }
+    if !refusal.waiting_on.is_empty() {
+        out["waiting_on"] = json!(refusal.waiting_on);
+    }
+    if !refusal.conflicts.is_empty() {
+        out["conflicts"] = Value::Array(
+            refusal
+                .conflicts
+                .iter()
+                .map(|c| {
+                    json!({
+                        "resource": c.resource, "mode": c.mode.as_str(),
+                        "task": c.task, "agent": c.agent,
+                    })
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+/// A transition made: the task's id, status and version.
+fn done(done: &tasks::Done) -> Value {
+    let mut out = json!({
+        "ok": true, "id": done.task.key,
+        "status": done.task.status.as_str(), "v": done.task.version,
+    });
+    if done.again {
+        out["again"] = json!(true);
+    }
+    out
+}
+
+/// A lease granted.
+fn granted(done: &tasks::Done) -> Value {
+    let lease = done.task.lease.as_ref().expect("granted");
+    let mut out = json!({
+        "ok": true, "id": done.task.key, "lease": lease.id, "fence": lease.fence,
+        "expires_at": lease.expires_at.iso(), "v": done.task.version,
+    });
+    if !done.task.held.is_empty() {
+        out["resources"] = needs(&done.task.held);
+    }
+    if let Some(checkpoint) = &done.task.checkpoint {
+        out["checkpoint"] = json!(checkpoint);
+    }
+    if done.again {
+        out["again"] = json!(true);
     }
     out
 }
@@ -119,6 +194,10 @@ impl McpServer {
             "task_renew" => self.task_renew(arguments),
             "task_end" => self.task_end(arguments),
             "task_cancel" => self.task_cancel(arguments),
+            "task_depend" => self.task_depend(arguments),
+            "task_unblock" => self.task_unblock(arguments),
+            "resource_reserve" => self.resource_reserve(arguments),
+            "resource_release" => self.resource_release(arguments),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -435,6 +514,26 @@ impl McpServer {
             out["last"] =
                 json!({ "agent": last.agent, "how": last.how.as_str(), "fence": last.fence });
         }
+        if !task.depends_on.is_empty() {
+            out["depends_on"] = Value::Array(
+                task.depends_on
+                    .iter()
+                    .map(|d| {
+                        if d.optional {
+                            json!({ "task": d.task, "optional": true })
+                        } else {
+                            json!(d.task)
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        if !task.resources.is_empty() {
+            out["resources"] = needs(&task.resources);
+        }
+        if !task.held.is_empty() && task.live_lease(now).is_some() {
+            out["held"] = needs(&task.held);
+        }
         if let Some(after) = args.history {
             let entries = tasks::history(&read, &ns, &task.key, after, 100).map_err(describe)?;
             out["history"] = Value::Array(
@@ -449,6 +548,7 @@ impl McpServer {
                             ("agent", &entry.agent),
                             ("reason", &entry.reason),
                             ("checkpoint", &entry.checkpoint),
+                            ("other", &entry.other),
                         ] {
                             if let Some(value) = value {
                                 item[key] = json!(value);
@@ -477,6 +577,9 @@ impl McpServer {
             after: Option<String>,
             #[serde(default)]
             limit: Option<usize>,
+            /// The claimable tasks, best first (status and after ignored).
+            #[serde(default)]
+            ready: bool,
             #[serde(default)]
             namespace: Option<String>,
         }
@@ -485,6 +588,11 @@ impl McpServer {
         let limit = args.limit.unwrap_or(20).clamp(1, 200);
         let read = self.db.begin_read().map_err(describe)?;
         let now = Timestamp::now();
+        if args.ready {
+            let found = tasks::ready(&read, &ns, limit).map_err(describe)?;
+            let items: Vec<Value> = found.iter().map(|t| task_brief(t, now)).collect();
+            return Ok(ToolOutput::Compact(json!({ "tasks": items })));
+        }
         let found = tasks::list(
             &read,
             &ns,
@@ -511,12 +619,17 @@ impl McpServer {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Args {
-            id: String,
+            /// None: the best ready task this agent can take.
+            #[serde(default)]
+            id: Option<String>,
             session: String,
             #[serde(default)]
             lease_seconds: Option<u64>,
             #[serde(default)]
             expected_version: Option<u64>,
+            /// Without id: ready tasks to look at, at most.
+            #[serde(default)]
+            scan: Option<usize>,
             #[serde(default)]
             namespace: Option<String>,
         }
@@ -524,36 +637,36 @@ impl McpServer {
         let ns = self.ns(&args.namespace).to_owned();
         let (principal, _) = self.principal();
         let policy = self.collab.settings.leases;
+        let request = tasks::ClaimRequest {
+            session: &args.session,
+            lease_secs: args.lease_seconds,
+            expected_version: args.expected_version,
+        };
+        let Some(id) = &args.id else {
+            let next = self
+                .write(|tx| {
+                    tasks::claim_next(
+                        tx,
+                        &ns,
+                        &principal,
+                        &request,
+                        args.scan.unwrap_or(64),
+                        &policy,
+                        Timestamp::now(),
+                    )
+                })
+                .map_err(describe)?;
+            return Ok(ToolOutput::Compact(match &next.done {
+                Some(done) => granted(done),
+                None => json!({ "ok": false, "error": "none", "examined": next.examined }),
+            }));
+        };
         let outcome = self
-            .write(|tx| {
-                tasks::claim(
-                    tx,
-                    &ns,
-                    &principal,
-                    &args.id,
-                    &tasks::ClaimRequest {
-                        session: &args.session,
-                        lease_secs: args.lease_seconds,
-                        expected_version: args.expected_version,
-                    },
-                    &policy,
-                    Timestamp::now(),
-                )
-            })
+            .write(|tx| tasks::claim(tx, &ns, &principal, id, &request, &policy, Timestamp::now()))
             .map_err(describe)?;
         Ok(ToolOutput::Compact(match outcome {
-            Ok(done) => {
-                let lease = done.task.lease.as_ref().expect("granted");
-                let mut out = json!({
-                    "ok": true, "id": done.task.key, "lease": lease.id, "fence": lease.fence,
-                    "expires_at": lease.expires_at.iso(), "v": done.task.version,
-                });
-                if done.again {
-                    out["again"] = json!(true);
-                }
-                out
-            }
-            Err(refusal) => refused(&args.id, &refusal),
+            Ok(done) => granted(&done),
+            Err(refusal) => refused(id, &refusal),
         }))
     }
 
@@ -614,9 +727,12 @@ impl McpServer {
             id: String,
             lease: String,
             fence: u64,
-            /// release (default), complete or fail.
+            /// release (default), complete, fail, block or handoff.
             #[serde(default)]
             how: Option<String>,
+            /// With handoff: the agent to keep it for.
+            #[serde(default)]
+            to: Option<String>,
             #[serde(default)]
             reason: Option<String>,
             #[serde(default)]
@@ -626,11 +742,20 @@ impl McpServer {
         }
         let args: Args = parse_args(arguments)?;
         let how = match args.how.as_deref().unwrap_or("release") {
-            "release" => tasks::End::Release,
-            "complete" => tasks::End::Complete,
-            "fail" => tasks::End::Fail,
-            other => return Err(format!("how: release, complete or fail, not {other:?}")),
+            "release" => Some(tasks::End::Release),
+            "complete" => Some(tasks::End::Complete),
+            "fail" => Some(tasks::End::Fail),
+            "block" => Some(tasks::End::Block),
+            "handoff" => None,
+            other => {
+                return Err(format!(
+                    "how: release, complete, fail, block or handoff, not {other:?}"
+                ));
+            }
         };
+        if how.is_none() != args.to.is_some() {
+            return Err("to: the agent to hand off to, with how handoff (and only then)".into());
+        }
         let ns = self.ns(&args.namespace).to_owned();
         let (principal, _) = self.principal();
         let holder = tasks::Holder {
@@ -638,28 +763,28 @@ impl McpServer {
             lease: &args.lease,
             fence: args.fence,
         };
+        let offer = self.collab.settings.leases.default_secs;
         let outcome = self
             .write(|tx| {
-                tasks::end(
-                    tx,
-                    &ns,
-                    &args.id,
-                    &holder,
-                    how,
-                    args.reason.as_deref(),
-                    args.checkpoint.as_deref(),
-                    Timestamp::now(),
-                )
+                let now = Timestamp::now();
+                let (reason, checkpoint) = (args.reason.as_deref(), args.checkpoint.as_deref());
+                match (how, &args.to) {
+                    (Some(how), _) => {
+                        tasks::end(tx, &ns, &args.id, &holder, how, reason, checkpoint, now)
+                    }
+                    (None, Some(to)) => tasks::hand_off(
+                        tx, &ns, &args.id, &holder, to, reason, checkpoint, offer, now,
+                    ),
+                    (None, None) => unreachable!("checked"),
+                }
             })
             .map_err(describe)?;
         Ok(ToolOutput::Compact(match outcome {
-            Ok(done) => {
-                let mut out = json!({
-                    "ok": true, "id": done.task.key,
-                    "status": done.task.status.as_str(), "v": done.task.version,
-                });
-                if done.again {
-                    out["again"] = json!(true);
+            Ok(ended) => {
+                let mut out = done(&ended);
+                if let Some(offer) = &ended.task.offer {
+                    out["kept_for"] = json!(offer.agent);
+                    out["until"] = json!(offer.until.iso());
                 }
                 out
             }
@@ -695,9 +820,163 @@ impl McpServer {
             })
             .map_err(describe)?;
         Ok(ToolOutput::Compact(match outcome {
-            Ok(done) => json!({
-                "ok": true, "id": done.task.key, "status": "cancelled", "v": done.task.version,
-            }),
+            Ok(ended) => done(&ended),
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn task_depend(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            on: String,
+            #[serde(default)]
+            optional: bool,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let admin = self.is_admin();
+        let outcome = self
+            .write(|tx| {
+                tasks::depend(
+                    tx,
+                    &ns,
+                    &principal,
+                    admin,
+                    &args.id,
+                    &args.on,
+                    args.optional,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(made) => {
+                let mut out = done(&made);
+                out["waiting"] = json!(made.task.waiting);
+                out
+            }
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn task_unblock(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let admin = self.is_admin();
+        let outcome = self
+            .write(|tx| {
+                tasks::unblock(
+                    tx,
+                    &ns,
+                    &principal,
+                    admin,
+                    &args.id,
+                    args.reason.as_deref(),
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(made) => done(&made),
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn resource_reserve(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            lease: String,
+            fence: u64,
+            resources: Vec<collab::Need>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let holder = tasks::Holder {
+            account: &principal,
+            lease: &args.lease,
+            fence: args.fence,
+        };
+        let outcome = self
+            .write(|tx| {
+                tasks::reserve(
+                    tx,
+                    &ns,
+                    &args.id,
+                    &holder,
+                    &args.resources,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(made) => {
+                let mut out = done(&made);
+                out["resources"] = needs(&made.task.held);
+                out
+            }
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn resource_release(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            lease: String,
+            fence: u64,
+            /// These keys; all when empty or absent.
+            #[serde(default)]
+            resources: Vec<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let holder = tasks::Holder {
+            account: &principal,
+            lease: &args.lease,
+            fence: args.fence,
+        };
+        let outcome = self
+            .write(|tx| {
+                tasks::free(
+                    tx,
+                    &ns,
+                    &args.id,
+                    &holder,
+                    &args.resources,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(made) => {
+                let mut out = done(&made);
+                out["resources"] = needs(&made.task.held);
+                out
+            }
             Err(refusal) => refused(&args.id, &refusal),
         }))
     }
@@ -712,6 +991,14 @@ pub(super) fn definitions() -> Value {
     let lease = json!({ "type": "string", "description": "Lease id from task_claim." });
     let fence = json!({ "type": "integer", "description": "Fencing token from task_claim." });
     let seconds = json!({ "type": "integer", "minimum": 1, "description": "Lease length; the server bounds it." });
+    let resources = json!({
+        "type": "array",
+        "items": { "anyOf": [
+            { "type": "string" },
+            { "type": "object", "properties": { "key": { "type": "string" }, "mode": { "type": "string", "enum": ["exclusive", "shared"] } }, "required": ["key"] }
+        ] },
+        "description": "Resource keys (a file, a module, a schema); a key alone is exclusive."
+    });
     let statuses = json!({ "type": "string", "enum": ["pending", "reserved", "in_progress", "blocked", "completed", "failed", "cancelled"] });
     json!([
         {
@@ -784,6 +1071,11 @@ pub(super) fn definitions() -> Value {
                     "description": { "type": "string" },
                     "priority": { "type": "integer", "description": "Higher first. Default 0." },
                     "requires": { "type": "array", "items": { "type": "string" }, "description": "Capabilities a claimant must have." },
+                    "depends_on": { "type": "array", "items": { "anyOf": [
+                        { "type": "string" },
+                        { "type": "object", "properties": { "task": { "type": "string" }, "optional": { "type": "boolean" } }, "required": ["task"] }
+                    ] }, "description": "Task ids that must be completed first (optional ones only order)." },
+                    "resources": resources.clone(),
                     "namespace": namespace.clone()
                 },
                 "required": ["id", "title"]
@@ -804,21 +1096,23 @@ pub(super) fn definitions() -> Value {
         },
         {
             "name": "task_list",
-            "description": "Tasks in id order, a page at a time (next).",
+            "description": "Tasks in id order, a page at a time (next); with ready, the claimable ones, best first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "status": { "type": "array", "items": statuses },
                     "after": { "type": "string", "description": "The previous page's next." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "ready": { "type": "boolean" },
                     "namespace": namespace.clone()
                 }
             }
         },
         {
             "name": "task_claim",
-            "description": "Reserve a task for your session. One holder at a time: answers {lease, fence, expires_at} \
-                or {ok:false, error, owner}. Pass lease and fence to every later task call.",
+            "description": "Reserve a task for your session (without id: the best ready task you can take). \
+                One holder at a time: answers {id, lease, fence, expires_at} or {ok:false, error, owner}. \
+                Pass lease and fence to every later task call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -826,9 +1120,10 @@ pub(super) fn definitions() -> Value {
                     "session": session.clone(),
                     "lease_seconds": seconds.clone(),
                     "expected_version": { "type": "integer", "description": "Refuse if the task changed since." },
+                    "scan": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "Without id: ready tasks to look at." },
                     "namespace": namespace.clone()
                 },
-                "required": ["id", "session"]
+                "required": ["session"]
             }
         },
         {
@@ -847,12 +1142,14 @@ pub(super) fn definitions() -> Value {
         },
         {
             "name": "task_end",
-            "description": "End your lease: release (give it back), complete or fail; name the checkpoint to resume from.",
+            "description": "End your lease: release (give it back), complete, fail, block (until task_unblock) \
+                or handoff (kept for agent `to` a while); name the checkpoint to resume from.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": id.clone(), "lease": lease, "fence": fence,
-                    "how": { "type": "string", "enum": ["release", "complete", "fail"] },
+                    "id": id.clone(), "lease": lease.clone(), "fence": fence.clone(),
+                    "how": { "type": "string", "enum": ["release", "complete", "fail", "block", "handoff"] },
+                    "to": { "type": "string", "description": "With handoff: the agent id." },
                     "reason": { "type": "string", "description": "Such as done, blocked, quota_exhausted." },
                     "checkpoint": { "type": "string", "description": "Checkpoint id to resume from." },
                     "namespace": namespace.clone()
@@ -866,11 +1163,65 @@ pub(super) fn definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": id,
+                    "id": id.clone(),
                     "reason": { "type": "string" },
-                    "namespace": namespace
+                    "namespace": namespace.clone()
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "task_depend",
+            "description": "Make task id depend on task on (its creator); refused if it would close a cycle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(),
+                    "on": { "type": "string", "description": "The task to wait for." },
+                    "optional": { "type": "boolean", "description": "Only an ordering hint." },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "on"]
+            }
+        },
+        {
+            "name": "task_unblock",
+            "description": "Set a blocked or failed task pending again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(),
+                    "reason": { "type": "string" },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "resource_reserve",
+            "description": "Reserve resources for your lease: all or none; a refusal names who holds them. \
+                Released with the lease.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(), "lease": lease.clone(), "fence": fence.clone(),
+                    "resources": resources,
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "lease", "fence", "resources"]
+            }
+        },
+        {
+            "name": "resource_release",
+            "description": "Give back resources held by your lease (all when none named).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id, "lease": lease, "fence": fence,
+                    "resources": { "type": "array", "items": { "type": "string" } },
+                    "namespace": namespace
+                },
+                "required": ["id", "lease", "fence"]
             }
         }
     ])

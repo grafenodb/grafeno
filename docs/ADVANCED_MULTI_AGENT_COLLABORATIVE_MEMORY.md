@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence) and 2 (task leasing) done on 2026-12-02; Phase 3 (task graph and resources) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing) and 3 (task graph and resources) done on 2026-12-02; Phase 4 (knowledge synchronization) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -409,8 +409,8 @@ the start of each phase:
 | Task | node `:Task` with `status`, `priority`, `requires` (capabilities), `version`, lease fields | engine marker + unique task key |
 | Task lease | fields on the task node (`lease`, `owner`, `session`, `fence`, `expires_at`) + history entries | lease id; fencing token |
 | Dependency | edge `depends_on` (task → task), `required` or optional | — |
-| Resource | node `:Resource` (`key`, kind) | unique key per namespace |
-| Reservation | record in `state` per resource (`collab.reservation`) + edge `requires` from tasks | resource key |
+| Resource | record in `state` (`collab.resource`) with its holds; not projected (D12) | unique key per namespace |
+| Reservation | a hold in the resource's record, bound to a task's lease (fencing token); listed in the task's projection (`resources`) | resource key + task |
 | Knowledge version | existing memory node + `version` + `supersedes` edge | node id + version |
 | Conflict | existing `contradicts` edge + resolution properties | edge id |
 | Checkpoint | existing `:Checkpoint` node, extended | node id |
@@ -476,7 +476,9 @@ Compact by default, stable names, `detail` = `compact` | `standard` |
   ordinary nodes are not touched.
 - **D8. Task eligibility uses an index**, not a scan: a composite
   property index on (status, priority) of tasks, or a `state` queue,
-  whichever the Phase 3 measurement favors.
+  whichever the Phase 3 measurement favors. _Decided in Phase 3: the
+  `state` queue `collab.ready`, kept by the transitions themselves (§11,
+  Phase 3; §13)._
 - **D9. MCP profiles** (`memory`, `collaboration`, `admin`, `read-only`,
   combinable) select the tools listed and callable; the default stays all
   current tools for compatibility; new tools only appear in profiles that
@@ -488,6 +490,10 @@ Compact by default, stable names, `detail` = `compact` | `standard` |
 - **D11. No server-initiated MCP notifications**: the clients to test do
   not consume them reliably; incremental sync by cursor through tools is
   the portable path. SSE and webhooks stay for HTTP clients.
+- **D12. Resources are state records, not graph nodes.** A reservation
+  is short-lived and frequent; projecting it would add a node or edge
+  write per reservation and per release. The task's projection lists the
+  resources it holds (`resources`), which is what GQ and recall need.
 
 ## 10. Risks
 
@@ -646,7 +652,7 @@ disconnects (they expire); dedicated RBAC acts for claim and hand-off
 (claims need the namespace's write right; cancel needs to be the
 creator or an administrator).
 
-### Phase 3 — Task graph and resources
+### Phase 3 — Task graph and resources — **done 2026-12-02**
 
 Tasks: dependencies (required, optional), cycle detection, priorities,
 required capabilities and resources, `task_claim_next` through an index,
@@ -654,6 +660,73 @@ block/unblock, hand-off, resource reservations (exclusive, shared read,
 several at once in a fixed order), expiry.
 Acceptance: eligible tasks found without scanning; no deadlock by
 construction; incompatible reservations detected; tests and measurements.
+
+What was built:
+
+- **Dependencies**: `depends_on` at creation (the tasks must exist) or
+  later with `depend` (the task's creator or an administrator, while
+  nobody holds it). Required ones gate a claim (`waiting` counts those
+  not completed; a claim is refused with `waiting` and `waiting_on`);
+  optional ones only order the work. A completed task decrements the
+  count of every task that requires it in the same write
+  (`dependency_met` in their history), through a reverse index
+  (`collab.task.dependent`). A cancelled dependency keeps its dependents
+  waiting: someone decides what they do instead. Each dependency is a
+  protected `depends_on` edge between the projections, so GQ can walk
+  the plan.
+- **Cycles**: a new task cannot close one (nothing depends on it yet);
+  `depend` walks the dependencies of the target (depth first, at most
+  10 000 tasks, an error beyond) and refuses with the cycle's path
+  (`a → c → b → a`). Optional dependencies count: they order the work.
+- **Ready index (D8, decided)**: a `state` queue, `collab.ready`, keyed
+  by inverted priority, then creation time, then key; a task is in it
+  exactly while it is pending, unleased and waits for nothing. `save`
+  keeps it (one put or delete per transition), so `claim_next` reads it
+  in order and never scans the tasks; an entry left behind is deleted
+  when met. The composite property index was not needed: the queue is
+  maintained inside the transitions that change readiness anyway.
+- **`claim_next`**: records up to 64 expired leases first (so their
+  tasks are ready again), then walks the ready index best first, at most
+  `scan` entries (64 by default, 1 024 at most), skipping tasks the agent
+  lacks capabilities for, kept for another agent, or whose resources are
+  held; the first it can take goes through the same `grant` as `claim`.
+  Over MCP it is `task_claim` without `id`.
+- **Resources** (`collab::resources`): a task declares the resources a
+  claim takes (`resources` at creation) and its holder may `reserve`
+  more or `free` them. Exclusive or shared; a request takes every
+  resource it names or none, checked before anything is written, and a
+  refusal names who is in the way (`conflicts`: resource, mode, task,
+  agent). Nobody waits for a resource, so nothing can hold one while
+  waiting for another: **no deadlock by construction**, and no detector
+  to run. A hold is worth something only while its task is held under
+  the same fencing token: when a lease ends, expires or is taken over,
+  its holds count for nothing at once, recorded or not (`end`,
+  `cancel`, `hand_off` and the expiry also delete them). Records:
+  `collab.resource`, one per resource; resources are not projected into
+  the graph (D12).
+- **Block, unblock, hand-off**: `end` gains `Block` (status blocked, out
+  of the ready index; the reason says why). `unblock` sets a blocked or
+  failed task pending again (its creator, its last holder or an
+  administrator). `hand_off` ends the lease and keeps the task for
+  another registered agent, that must have what it requires, for a while
+  (the lease policy's default length), with the checkpoint to resume
+  from; others are refused (`unavailable`, `owner` = that agent) and
+  `claim_next` skips it until then.
+- **History**: new events `blocked`, `unblocked`, `handed_off`,
+  `depends`, `dependency_met`, `reserved`, `freed`; entries name the
+  other party (`other`: the dependency, the agent, the resources).
+- **MCP** (profile `collaboration`, 15 tools): `task_create` takes
+  `depends_on` and `resources`; `task_claim` without `id` takes the best
+  ready task (`{"ok":false,"error":"none","examined":n}` when none);
+  `task_list` with `ready`; `task_end` with `how` block or handoff (`to`);
+  `task_depend`, `task_unblock`, `resource_reserve`, `resource_release`.
+- **Engine**: `WriteTx::state_range`, as `ReadTx` had.
+
+Not done in Phase 3, on purpose: removing a dependency (the plan only
+grows; cancel and recreate); priorities changed after creation; waiting
+for a resource (a refusal names the holder; the agent picks other work);
+resource kinds and hierarchies (keys are opaque; agents agree on them);
+`task.*` and `resource.*` events (Phase 5).
 
 ### Phase 4 — Knowledge synchronization
 
@@ -797,6 +870,61 @@ The engine bench with the guard compiled in is in §4.1 (Phase 2 column):
 no operation is slower than the baseline beyond noise; the guard is one
 map lookup on writes that carry properties.
 
+### Phase 3 (`examples/collab_bench.rs -- 100 3`, 2026-12-02)
+
+Same setup (file, immediate durability, Docker). Exposure with the 15
+tools: the collaboration profile is 8 612 bytes (~2 153 tokens,
+estimate bytes/4) against 42 822 (~10 705) for the memory tools.
+
+`claim_next` against the number of tasks: 90 % of them wait on one of
+100 gates (never ready), a third of the rest require a capability the
+agent lacks; one agent, 100 claims, `scan` 64. Beside it, what an agent
+does without the index: list the pending tasks and filter them. And one
+gate completed, which makes its dependents ready in the same write:
+
+| Tasks | p50 ms | p99 ms | Examined/claim | List-and-filter p50 ms | Dependents per gate | Gate completed ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 000 | 1.33 | 3.64 | 21.7 | 1.2 | 9 | 4.0 |
+| 10 000 | 1.33 | 2.20 | 25.5 | 14.1 | 90 | 11.9 |
+| 50 000 | 1.32 | 1.85 | 25.5 | 71.4 | 450 | 51.1 |
+
+`claim_next` costs the same at 1 000 and 50 000 tasks: it reads only the
+ready index. What it examines is the tasks it skips (here those needing
+a capability it lacks, which stay at the front of the queue) plus the one
+it takes; `scan` bounds it. Listing and filtering grows with the tasks
+(×60 from 1 000 to 50 000). Completing a task costs about 0.1 ms per
+dependent made ready.
+
+Cycle check, a dependency added at the end of a chain (the walk visits
+every task of the chain):
+
+| Chain | ms |
+| ---: | ---: |
+| 10 | 0.05 |
+| 100 | 0.26 |
+| 1 000 | 2.73 |
+| 5 000 | 12.43 |
+
+The first measurement was 486 ms at 5 000: the walk copied the path to
+each task it stacked (quadratic). It now keeps the parent of each task
+and rebuilds the path only when it finds a cycle (linear).
+
+Concurrent `claim_next` through the group-commit writer, 2 000 tasks
+each needing one of 500 files exclusively: at most 500 can be held at
+once.
+
+| Agents | Claims/s | p50 ms | p99 ms | Claims | Duplicates | Files held twice |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 517 | 1.40 | 5.08 | 500 | **0** | **0** |
+| 10 | 1 423 | 3.91 | 35.38 | 500 | **0** | **0** |
+| 50 | 1 438 | 11.98 | 94.86 | 500 | **0** | **0** |
+| 100 | 1 065 | 20.52 | 235.75 | 500 | **0** | **0** |
+
+Exactly 500 claims at every scale (one per file), none twice, no file
+held by two tasks. The tail latency grows with the agents because each
+`claim_next` that finds every remaining task's file held walks up to 256
+entries before answering `none`.
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -829,3 +957,6 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 2 measured (§13): 0 duplicate owners from 1 to 1 000 agents, throughput and latency within noise of the baseline | `2e87f09` |
 | 2026-12-02 | Engine bench with the protected-records guard (§4.1, Phase 2 column): every operation within noise of the baseline or faster; no regression | `2e87f09` |
 | 2026-12-02 | **Phase 2 done**; pushed | `2e87f09` |
+| 2026-12-02 | Phase 3: `WriteTx::state_range`; `collab::tasks` dependencies (cycle check), ready index `collab.ready`, `claim_next`, block, unblock, hand-off; `collab::resources` (exclusive, shared, all or none, bound to the lease's token); 8 unit tests | _this commit_ |
+| 2026-12-02 | Phase 3: MCP `task_claim` without id, `task_list` `ready`, `task_end` block and handoff, `task_depend`, `task_unblock`, `resource_reserve`, `resource_release`; integration test of a task graph with resources over MCP; tests and examples renamed to neutral agent ids | _this commit_ |
+| 2026-12-02 | Phase 3 measured (§13): `claim_next` flat from 1 000 to 50 000 tasks; 0 duplicates, 0 files held twice up to 100 agents; the cycle check was quadratic (486 ms at 5 000), made linear (12 ms) | _this commit_ |
