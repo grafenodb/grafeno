@@ -2,7 +2,7 @@
 //! `collab_baseline.rs` and `docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md`).
 //!
 //! `cargo run --release -p grafeno-server --example collab_bench -- [max agents] [3]`
-//! (a second argument `3` runs only the phase 3 measurements)
+//! (a second argument `3` or `4` runs only that phase's measurements)
 //!
 //! Phase 1 (identity and presence), through the MCP tools in process, on a
 //! database file with immediate durability:
@@ -28,6 +28,12 @@
 //! - a dependency added at the end of a chain (the cycle check walks it);
 //! - concurrent `claim_next` with exclusive resources: claims a second,
 //!   duplicate owners and resources held twice (both must be 0).
+//!
+//! Phase 4 (knowledge versions), same setup:
+//! - `supersede` against the length of the line (the version is read from
+//!   the graph in the writing transaction);
+//! - rounds where every agent replaces the same version at once: new
+//!   versions written per round (must be 1) and branches (must be 0).
 
 #![allow(clippy::type_complexity)]
 
@@ -716,13 +722,156 @@ fn main() {
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(1_000);
-    // A second argument, 3: only the phase 3 measurements.
-    let only_graph = std::env::args().nth(2).as_deref() == Some("3");
+    // A second argument, 3 or 4: only that phase's measurements.
+    let only = std::env::args().nth(2);
     exposure();
-    if !only_graph {
+    if only.is_none() {
         phase_one_and_two(max);
     }
-    phase_three(max);
+    if only.is_none() || only.as_deref() == Some("3") {
+        phase_three(max);
+    }
+    if only.is_none() || only.as_deref() == Some("4") {
+        phase_four(max);
+    }
+}
+
+fn replacement(text: String) -> collab::knowledge::Replacement {
+    collab::knowledge::Replacement {
+        text,
+        ..collab::knowledge::Replacement::default()
+    }
+}
+
+fn line_length(length: usize) {
+    use collab::knowledge::{Change, supersede};
+    let (db, path) = temp_db(&format!("line-{length}"));
+    let mut current = db
+        .write(|tx| tx.create_node(NS, grafeno::NewNode::new("Decision").text("Version 1")))
+        .unwrap();
+    let mut latencies = Vec::new();
+    for v in 2..=length {
+        let begun = Instant::now();
+        let done = db
+            .write(|tx| {
+                supersede(
+                    tx,
+                    NS,
+                    "bench",
+                    current,
+                    Some(v as u64 - 1),
+                    Change::Supersession,
+                    &replacement(format!("Version {v}")),
+                    None,
+                    &[],
+                    Timestamp::now(),
+                )
+            })
+            .unwrap()
+            .unwrap();
+        latencies.push(begun.elapsed().as_secs_f64() * 1e3);
+        current = done.new;
+    }
+    let tail: Vec<f64> = latencies.iter().rev().take(20).copied().collect();
+    let mut tail = tail;
+    tail.sort_by(f64::total_cmp);
+    let read = db.begin_read().unwrap();
+    let begun = Instant::now();
+    let at = collab::knowledge::version(&read, NS, current, Timestamp::now()).unwrap();
+    let read_ms = begun.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(at.current_version, length as u64);
+    println!(
+        "| {length} | {:.2} | {read_ms:.2} |",
+        percentile(&tail, 0.50)
+    );
+    drop(read);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn racing(agents: usize) {
+    use collab::knowledge::{Change, supersede};
+    let (db, path) = temp_db(&format!("race-{agents}"));
+    let writer = Arc::new(Writer::new(db.clone(), WriterOptions::default()));
+    let rounds = 20;
+    let mut current = db
+        .write(|tx| tx.create_node(NS, grafeno::NewNode::new("Decision").text("Version 1")))
+        .unwrap();
+    let mut written = Vec::new();
+    let mut latencies = Vec::new();
+    let start = Instant::now();
+    for round in 0..rounds {
+        let barrier = Arc::new(std::sync::Barrier::new(agents));
+        let handles: Vec<_> = (0..agents)
+            .map(|agent| {
+                let (writer, barrier) = (writer.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let begun = Instant::now();
+                    let outcome = writer
+                        .write(move |tx| {
+                            supersede(
+                                tx,
+                                NS,
+                                &format!("account-{agent}"),
+                                current,
+                                Some(round as u64 + 1),
+                                Change::Supersession,
+                                &replacement(format!("Round {round} by {agent}")),
+                                None,
+                                &[],
+                                Timestamp::now(),
+                            )
+                        })
+                        .unwrap();
+                    (
+                        begun.elapsed().as_secs_f64() * 1e3,
+                        outcome.ok().map(|done| done.new),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        latencies.extend(results.iter().map(|(ms, _)| *ms));
+        let winners: Vec<grafeno::NodeId> = results.iter().filter_map(|(_, new)| *new).collect();
+        written.push(winners.len());
+        current = winners[0];
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    latencies.sort_by(f64::total_cmp);
+    let read = db.begin_read().unwrap();
+    let at = collab::knowledge::version(&read, NS, current, Timestamp::now()).unwrap();
+    let total: usize = written.iter().sum();
+    println!(
+        "| {agents} | {:.0} | {:.2} | {:.2} | {} | {} | {} |",
+        (rounds * agents) as f64 / seconds,
+        percentile(&latencies, 0.50),
+        percentile(&latencies, 0.99),
+        written.iter().max().unwrap(),
+        total,
+        at.branches.len(),
+    );
+    drop(read);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn phase_four(max: usize) {
+    println!("\n## supersede against the length of the line");
+    println!("| Versions | supersede p50 ms (last 20) | version read ms |");
+    println!("| ---: | ---: | ---: |");
+    for length in [10, 100, 1_000] {
+        line_length(length);
+    }
+    println!("\n## Every agent replaces the same version at once (20 rounds)");
+    println!(
+        "| Agents | Attempts/s | p50 ms | p99 ms | Most new versions in a round | New versions | Branches |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for agents in [1, 10, 50, 100].into_iter().filter(|n| *n <= max) {
+        racing(agents);
+    }
 }
 
 fn phase_one_and_two(max: usize) {

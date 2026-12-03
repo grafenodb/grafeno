@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing) and 3 (task graph and resources) done on 2026-12-02; Phase 4 (knowledge synchronization) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources) and 4 (knowledge synchronization) done on 2026-12-02; Phase 5 (event distribution) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -473,7 +473,10 @@ Compact by default, stable names, `detail` = `compact` | `standard` |
   old entries, old readers and replication compatible.
 - **D7. Versions** are a `version` property maintained by the
   collaboration transitions on protected entities and knowledge versions;
-  ordinary nodes are not touched.
+  ordinary nodes are not touched. _Revised in Phase 4: a memory's
+  version is read from its line of `supersedes` facts, not stored, so
+  facts written by other means count too; protected records (agents,
+  tasks) keep a stored version._
 - **D8. Task eligibility uses an index**, not a scan: a composite
   property index on (status, priority) of tasks, or a `state` queue,
   whichever the Phase 3 measurement favors. _Decided in Phase 3: the
@@ -728,13 +731,67 @@ for a resource (a refusal names the holder; the agent picks other work);
 resource kinds and hierarchies (keys are opaque; agents agree on them);
 `task.*` and `resource.*` events (Phase 5).
 
-### Phase 4 — Knowledge synchronization
+### Phase 4 — Knowledge synchronization — **done 2026-12-02**
 
 Tasks: versions on knowledge, `memory_supersede` with expected version,
 history, contradictions with explicit resolution, evidence, distinction
 of update, correction, supersession, invalidation, retraction, deletion.
 Acceptance: current knowledge first, history kept, contradiction never
 silent supersession, no last-write-wins; tests.
+
+What was built (`grafeno-memory::collab::knowledge`):
+
+- **Versions read from the graph (D7, revised)**: a memory's version is
+  its place in its line of `supersedes` facts (the first is 1) and the
+  line's current version is the newest nothing valid supersedes, the
+  same line `history`/`timeline` read. No `version` property is stored:
+  a stored number could disagree with facts written by other means
+  (`relate ... supersedes`), and these count too. `version` reads it in
+  a snapshot, `supersede` inside its own write transaction.
+- **`supersede`** writes a new version in one transaction: it refuses,
+  with the current version's id, number and text, when the memory is no
+  longer the current one (`superseded`) or not at `expected_version`
+  (`version`); otherwise it creates the new memory (the old one's
+  labels unless one is given; its name is not carried over, since a
+  named node is an entity `remember` adds to), the `supersedes` fact
+  with `change` (`supersession` or `correction`), `reason`, `by` (the
+  principal), `version` and the evidence as its sources, and anchors the
+  new memory wherever the old one was, so palace-scoped recall finds the
+  current version. Of agents replacing one version at once, one writes
+  and the others are told what is current: **never last-write-wins**.
+- **Kinds of change kept apart**: update (the existing `update`, the same
+  memory), supersession and correction (new versions, told apart on the
+  fact), invalidation, retraction and deletion (the existing `forget`
+  modes). Recall already ranks a replaced memory lower
+  (`superseded_weight`) and `knowledge_get` answers the current version
+  first: **current knowledge first, history kept**.
+- **Contradictions**: `contradict` records a `contradicts` fact (with
+  `by`, reason, evidence; the same open contradiction either way is not
+  recorded twice). It stays open until `resolve` settles it explicitly:
+  `first` or `second` holds (the other is archived: recall skips it),
+  `both` (no contradiction: the fact is retracted) or `neither` (both
+  archived); the fact ends (invalidated, kept in history) and the
+  resolution (outcome, reason, evidence, who, when, what was archived)
+  is recorded in `state` (`collab.resolution`). Resolving again the same
+  way is `again`; another way is a conflict. A replacement of a memory
+  with open contradictions answers them (`conflicts`), and so does
+  `knowledge_get`: **a contradiction is never closed silently** by a new
+  version.
+- **Branches**: two memories superseding the same one (only possible by
+  writing the facts by other means) are reported as `branches` for an
+  agent to settle; `supersede` refuses to extend a line from anything
+  but its current version.
+- **Not memories here**: records kept by collaborative memory and a
+  palace's structure have no versions (refused).
+- **MCP** (profile `collaboration`, 19 tools): `knowledge_get` (`line`
+  for every version with its change, reason and author),
+  `knowledge_supersede`, `knowledge_contradict`, `knowledge_resolve`.
+
+Not done in Phase 4, on purpose: an approval state for knowledge
+(proposed → accepted), dedicated RBAC acts for supersede and resolve
+(they need the namespace's write right, and every change records its
+author); `knowledge.*` events (Phase 5); the collaboration profile is now
+11 003 bytes (~2 750 tokens): Phase 7 splits it if it keeps growing.
 
 ### Phase 5 — Event distribution
 
@@ -925,6 +982,36 @@ held by two tasks. The tail latency grows with the agents because each
 `claim_next` that finds every remaining task's file held walks up to 256
 entries before answering `none`.
 
+### Phase 4 (`examples/collab_bench.rs -- 100 4`, 2026-12-02)
+
+Same setup. Exposure: the collaboration profile has 19 tools, 11 003
+bytes (~2 750 tokens, estimate) against 42 822 (~10 705) for memory.
+
+`supersede` against the length of the line (each call reads the version
+from the graph inside its transaction), and reading a version:
+
+| Versions | supersede p50 ms (last 20) | version read ms |
+| ---: | ---: | ---: |
+| 10 | 1.42 | 0.03 |
+| 100 | 2.31 | 0.23 |
+| 1 000 | 6.46 | 2.14 |
+
+Linear in the length of the line, about 2 µs a version: a line of a
+thousand versions costs a few milliseconds.
+
+Every agent replaces the same version at once (through the group-commit
+writer, with a barrier), 20 rounds:
+
+| Agents | Attempts/s | p50 ms | p99 ms | Most new versions in a round | New versions | Branches |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 361 | 1.80 | 6.54 | **1** | 20 | **0** |
+| 10 | 1 803 | 3.46 | 7.88 | **1** | 20 | **0** |
+| 50 | 3 232 | 5.98 | 7.90 | **1** | 20 | **0** |
+| 100 | 3 659 | 7.34 | 12.58 | **1** | 20 | **0** |
+
+One new version per round at every scale, no branch: the others were
+refused with the current version.
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -961,3 +1048,6 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 3: MCP `task_claim` without id, `task_list` `ready`, `task_end` block and handoff, `task_depend`, `task_unblock`, `resource_reserve`, `resource_release`; integration test of a task graph with resources over MCP; tests and examples renamed to neutral agent ids | `ab7d22c` |
 | 2026-12-02 | Phase 3 measured (§13): `claim_next` flat from 1 000 to 50 000 tasks; 0 duplicates, 0 files held twice up to 100 agents; the cycle check was quadratic (486 ms at 5 000), made linear (12 ms) | `ab7d22c` |
 | 2026-12-02 | **Phase 3 done**; pushed (Phase 2 CI and Installers green on `3cb9db0`) | `ab7d22c` |
+| 2026-12-02 | Phase 4: `collab::knowledge` (versions read from the line of `supersedes` facts, `supersede` with expected version, `contradict`, `resolve`, `line`), 6 unit tests | _this commit_ |
+| 2026-12-02 | Phase 4: MCP `knowledge_get`, `knowledge_supersede`, `knowledge_contradict`, `knowledge_resolve`; integration test of two agents replacing one version; collaboration profile check relaxed to a third of the memory tools (11 003 bytes) | _this commit_ |
+| 2026-12-02 | Phase 4 measured (§13): one new version per round and no branch with up to 100 agents at once; supersede linear in the line (6.5 ms at 1 000 versions) | _this commit_ |

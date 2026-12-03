@@ -48,6 +48,14 @@ agents, of any provider, on one memory.
   them back with `resource_release`. All or none, never waiting: a
   refusal names the task and agent in the way. A reservation ends with
   its lease.
+- Knowledge by version: `knowledge_supersede` writes a new version of a
+  memory (a supersession, or a correction when the old one was wrong)
+  only if the memory is still the current version and, when given, at
+  the version the agent read; otherwise it answers the current version.
+  `knowledge_get` gives a memory's version and its line's current one
+  (`line`: every version, why and by whom). `knowledge_contradict` and
+  `knowledge_resolve` keep a contradiction open until someone settles it
+  (first, second, both or neither), archiving what was wrong.
 - Records kept by collaborative memory (the `:Agent` and `:Task` nodes it
   projects into the graph) can no longer be changed or deleted with GQ,
   the REST API or a batch; they are changed with their tools. A user's own

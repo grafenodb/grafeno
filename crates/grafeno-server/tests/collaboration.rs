@@ -90,7 +90,11 @@ fn profiles_decide_which_tools_are_offered() {
             "task_depend",
             "task_unblock",
             "resource_reserve",
-            "resource_release"
+            "resource_release",
+            "knowledge_get",
+            "knowledge_supersede",
+            "knowledge_contradict",
+            "knowledge_resolve"
         ]
     );
     let out = collab_only.call("recall", json!({ "query": "x" })).unwrap();
@@ -99,7 +103,8 @@ fn profiles_decide_which_tools_are_offered() {
         .unwrap()
         .len();
     let all = serde_json::to_string(&default.tool_list()).unwrap().len();
-    assert!(bytes * 4 < all, "collaboration {bytes} bytes, memory {all}");
+    // Phase 7 splits it further if it keeps growing (§11).
+    assert!(bytes * 3 < all, "collaboration {bytes} bytes, memory {all}");
 
     let (read_only, flagged) = Profiles::parse(&["read-only".into()]).unwrap();
     assert!(flagged && read_only.memory && !read_only.collaboration);
@@ -336,7 +341,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 15);
+    assert_eq!(names(&listed["tools"]).len(), 19);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
@@ -770,5 +775,92 @@ fn agents_work_through_a_task_graph_with_resources_over_mcp() {
             "blocked",
             "unblocked"
         ]
+    );
+}
+
+#[test]
+fn two_agents_replacing_one_version_never_overwrite_each_other() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let builder = server(&db, &collab, "builder");
+    let tester = server(&db, &collab, "tester");
+    let (decision, other) = db
+        .write(|tx| {
+            let a = tx.create_node(
+                NS,
+                grafeno::NewNode::new("Decision").text("Tokens expire after 1 hour"),
+            )?;
+            let b = tx.create_node(
+                NS,
+                grafeno::NewNode::new("Decision").text("Tokens never expire"),
+            )?;
+            Ok((a, b))
+        })
+        .unwrap();
+    let id = decision.to_string();
+    // Both read version 1.
+    for agent in [&builder, &tester] {
+        let read = call(agent, "knowledge_get", json!({ "id": id })).unwrap();
+        assert_eq!(
+            (read["v"].as_u64(), read["current_v"].as_u64()),
+            (Some(1), Some(1))
+        );
+    }
+    let won = call(
+        &builder,
+        "knowledge_supersede",
+        json!({ "id": id, "text": "Tokens expire after 15 minutes", "expected_version": 1,
+                "reason": "security review" }),
+    )
+    .unwrap();
+    assert_eq!(
+        (won["ok"].as_bool(), won["v"].as_u64()),
+        (Some(true), Some(2))
+    );
+    // The second writer is told what is current instead of overwriting it.
+    let lost = call(
+        &tester,
+        "knowledge_supersede",
+        json!({ "id": id, "text": "Tokens expire after 2 hours", "expected_version": 1 }),
+    )
+    .unwrap();
+    assert_eq!(lost["error"], "superseded");
+    assert_eq!(lost["current"], won["id"]);
+    assert_eq!(lost["text"], "Tokens expire after 15 minutes");
+    assert!(lost.to_string().len() < 300, "compact: {lost}");
+    // It disagrees: a contradiction, open until someone resolves it.
+    let conflict = call(
+        &tester,
+        "knowledge_contradict",
+        json!({ "id": won["id"], "with": other.to_string(), "reason": "the mobile app needs long tokens" }),
+    )
+    .unwrap();
+    let got = call(&builder, "knowledge_get", json!({ "id": id, "line": true })).unwrap();
+    assert_eq!(got["current"], won["id"]);
+    assert_eq!(got["conflicts"], json!([conflict["conflict"]]));
+    let line: Vec<(u64, Option<&str>)> = got["line"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| (step["v"].as_u64().unwrap(), step["by"].as_str()))
+        .collect();
+    assert_eq!(line, [(1, None), (2, Some("as:builder"))]);
+    let resolved = call(
+        &builder,
+        "knowledge_resolve",
+        json!({ "conflict": conflict["conflict"], "outcome": "first", "reason": "agreed with the team" }),
+    )
+    .unwrap();
+    assert_eq!(resolved["archived"], json!([other.to_string()]));
+    let after = call(&tester, "knowledge_get", json!({ "id": won["id"] })).unwrap();
+    assert!(after.get("conflicts").is_none());
+    // Wrong input is an error, not a refusal.
+    assert!(
+        call(
+            &tester,
+            "knowledge_resolve",
+            json!({ "conflict": "nope", "outcome": "first" })
+        )
+        .is_err()
     );
 }

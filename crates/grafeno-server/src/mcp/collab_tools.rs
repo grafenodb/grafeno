@@ -1,9 +1,9 @@
 //! The collaboration tools (profile `collaboration`): agents, sessions,
-//! presence, tasks and the resources they hold. Answers are compact: ids,
-//! versions and states, no prose.
+//! presence, tasks and the resources they hold, and knowledge kept by
+//! version. Answers are compact: ids, versions and states, no prose.
 
 use grafeno::Timestamp;
-use grafeno_memory::collab::{self, AgentSpec, tasks};
+use grafeno_memory::collab::{self, AgentSpec, knowledge, tasks};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,6 +26,10 @@ pub(super) const TOOLS: &[&str] = &[
     "task_unblock",
     "resource_reserve",
     "resource_release",
+    "knowledge_get",
+    "knowledge_supersede",
+    "knowledge_contradict",
+    "knowledge_resolve",
 ];
 
 /// Those that write.
@@ -41,6 +45,9 @@ pub(super) const WRITING: &[&str] = &[
     "task_unblock",
     "resource_reserve",
     "resource_release",
+    "knowledge_supersede",
+    "knowledge_contradict",
+    "knowledge_resolve",
 ];
 
 /// A task in a few fields: what an agent needs to decide, not the record.
@@ -198,6 +205,10 @@ impl McpServer {
             "task_unblock" => self.task_unblock(arguments),
             "resource_reserve" => self.resource_reserve(arguments),
             "resource_release" => self.resource_release(arguments),
+            "knowledge_get" => self.knowledge_get(arguments),
+            "knowledge_supersede" => self.knowledge_supersede(arguments),
+            "knowledge_contradict" => self.knowledge_contradict(arguments),
+            "knowledge_resolve" => self.knowledge_resolve(arguments),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -982,6 +993,220 @@ impl McpServer {
     }
 }
 
+fn edge_id(text: &str) -> Result<grafeno::EdgeId, String> {
+    let id = crate::api::parse_id(text).map_err(describe)?;
+    Ok(grafeno::EdgeId::from_u128(id.as_u128()))
+}
+
+impl McpServer {
+    fn knowledge_get(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            /// Also the versions of the line, oldest first.
+            #[serde(default)]
+            line: bool,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let id = crate::api::parse_id(&args.id).map_err(describe)?;
+        let read = self.db.begin_read().map_err(describe)?;
+        let now = Timestamp::now();
+        let at = knowledge::version(&read, &ns, id, now).map_err(describe)?;
+        let text = read
+            .text(&ns, at.current)
+            .map_err(describe)?
+            .unwrap_or_default();
+        let mut out = json!({
+            "id": id, "v": at.version, "current": at.current,
+            "current_v": at.current_version, "text": text,
+        });
+        if !at.branches.is_empty() {
+            out["branches"] = json!(at.branches);
+        }
+        if !at.conflicts.is_empty() {
+            out["conflicts"] = json!(at.conflicts);
+        }
+        if args.line {
+            let steps = knowledge::line(&read, &ns, id, now).map_err(describe)?;
+            out["line"] = Value::Array(
+                steps
+                    .iter()
+                    .map(|step| {
+                        let mut item =
+                            json!({ "id": step.id, "v": step.version, "at": step.at.iso() });
+                        for (key, value) in [
+                            ("change", &step.change),
+                            ("reason", &step.reason),
+                            ("by", &step.by),
+                        ] {
+                            if let Some(value) = value {
+                                item[key] = json!(value);
+                            }
+                        }
+                        item
+                    })
+                    .collect(),
+            );
+        }
+        Ok(ToolOutput::Compact(out))
+    }
+
+    fn knowledge_supersede(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            text: String,
+            /// The version read; refused if the memory is at another.
+            #[serde(default)]
+            expected_version: Option<u64>,
+            /// supersession (default) or correction.
+            #[serde(default)]
+            change: knowledge::Change,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            evidence: Vec<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            props: serde_json::Map<String, Value>,
+            #[serde(default)]
+            embedding: Option<Vec<f32>>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let id = crate::api::parse_id(&args.id).map_err(describe)?;
+        let evidence = super::parse_ids(&args.evidence)?;
+        let (principal, _) = self.principal();
+        let replacement = knowledge::Replacement {
+            text: args.text,
+            name: args.name,
+            label: args.label,
+            props: args.props,
+            embedding: args.embedding,
+        };
+        let outcome = self
+            .write(|tx| {
+                knowledge::supersede(
+                    tx,
+                    &ns,
+                    &principal,
+                    id,
+                    args.expected_version,
+                    args.change,
+                    &replacement,
+                    args.reason.as_deref(),
+                    &evidence,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(done) => {
+                let mut out =
+                    json!({ "ok": true, "id": done.new, "replaces": done.old, "v": done.version });
+                if !done.conflicts.is_empty() {
+                    out["conflicts"] = json!(done.conflicts);
+                }
+                out
+            }
+            Err(stale) => json!({
+                "ok": false, "id": id, "error": stale.code,
+                "current": stale.current, "v": stale.version, "text": stale.text,
+            }),
+        }))
+    }
+
+    fn knowledge_contradict(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            with: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            evidence: Vec<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let a = crate::api::parse_id(&args.id).map_err(describe)?;
+        let b = crate::api::parse_id(&args.with).map_err(describe)?;
+        let evidence = super::parse_ids(&args.evidence)?;
+        let (principal, _) = self.principal();
+        let (fact, created) = self
+            .write(|tx| {
+                knowledge::contradict(
+                    tx,
+                    &ns,
+                    &principal,
+                    a,
+                    b,
+                    args.reason.as_deref(),
+                    &evidence,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        let mut out = json!({ "ok": true, "conflict": fact });
+        if !created {
+            out["again"] = json!(true);
+        }
+        Ok(ToolOutput::Compact(out))
+    }
+
+    fn knowledge_resolve(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            conflict: String,
+            /// first, second, both or neither.
+            outcome: knowledge::Outcome,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            evidence: Vec<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let fact = edge_id(&args.conflict)?;
+        let evidence = super::parse_ids(&args.evidence)?;
+        let (principal, _) = self.principal();
+        let (resolution, created) = self
+            .write(|tx| {
+                knowledge::resolve(
+                    tx,
+                    &ns,
+                    &principal,
+                    fact,
+                    args.outcome,
+                    args.reason.as_deref(),
+                    &evidence,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        let mut out = json!({ "ok": true, "conflict": fact, "archived": resolution.archived });
+        if !created {
+            out["again"] = json!(true);
+        }
+        Ok(ToolOutput::Compact(out))
+    }
+}
+
 /// The definitions of the collaboration tools: short descriptions,
 /// compact schemas.
 pub(super) fn definitions() -> Value {
@@ -1219,9 +1444,76 @@ pub(super) fn definitions() -> Value {
                 "properties": {
                     "id": id, "lease": lease, "fence": fence,
                     "resources": { "type": "array", "items": { "type": "string" } },
-                    "namespace": namespace
+                    "namespace": namespace.clone()
                 },
                 "required": ["id", "lease", "fence"]
+            }
+        },
+        {
+            "name": "knowledge_get",
+            "description": "A memory's version (v) and its line's current version (current, current_v, text); \
+                open conflicts; with line, every version and why it changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Memory id." },
+                    "line": { "type": "boolean" },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "knowledge_supersede",
+            "description": "Write a new version of a memory. Refused ({ok:false, error, current, v, text}) \
+                if it is not the current version, or not at expected_version: read, then decide.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The memory replaced." },
+                    "text": { "type": "string" },
+                    "expected_version": { "type": "integer", "description": "The version you read." },
+                    "change": { "type": "string", "enum": ["supersession", "correction"], "description": "supersession: things changed; correction: it was wrong." },
+                    "reason": { "type": "string" },
+                    "evidence": { "type": "array", "items": { "type": "string" }, "description": "Ids of memories that support it." },
+                    "name": { "type": "string" },
+                    "label": { "type": "string", "description": "Default: the old version's labels." },
+                    "props": { "type": "object" },
+                    "embedding": { "type": "array", "items": { "type": "number" } },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "text"]
+            }
+        },
+        {
+            "name": "knowledge_contradict",
+            "description": "Record that two memories contradict each other; it stays open until knowledge_resolve.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "with": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "evidence": { "type": "array", "items": { "type": "string" } },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "with"]
+            }
+        },
+        {
+            "name": "knowledge_resolve",
+            "description": "Settle a contradiction: first or second holds (the other is archived as wrong), \
+                both hold, or neither. Recorded with who decided and why.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conflict": { "type": "string", "description": "The conflict id from knowledge_contradict or knowledge_get." },
+                    "outcome": { "type": "string", "enum": ["first", "second", "both", "neither"] },
+                    "reason": { "type": "string" },
+                    "evidence": { "type": "array", "items": { "type": "string" } },
+                    "namespace": namespace
+                },
+                "required": ["conflict", "outcome"]
             }
         }
     ])
