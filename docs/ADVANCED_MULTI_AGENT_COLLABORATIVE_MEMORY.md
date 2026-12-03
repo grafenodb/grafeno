@@ -957,6 +957,7 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 2 measured (§13): 0 duplicate owners from 1 to 1 000 agents, throughput and latency within noise of the baseline | `2e87f09` |
 | 2026-12-02 | Engine bench with the protected-records guard (§4.1, Phase 2 column): every operation within noise of the baseline or faster; no regression | `2e87f09` |
 | 2026-12-02 | **Phase 2 done**; pushed | `2e87f09` |
-| 2026-12-02 | Phase 3: `WriteTx::state_range`; `collab::tasks` dependencies (cycle check), ready index `collab.ready`, `claim_next`, block, unblock, hand-off; `collab::resources` (exclusive, shared, all or none, bound to the lease's token); 8 unit tests | _this commit_ |
-| 2026-12-02 | Phase 3: MCP `task_claim` without id, `task_list` `ready`, `task_end` block and handoff, `task_depend`, `task_unblock`, `resource_reserve`, `resource_release`; integration test of a task graph with resources over MCP; tests and examples renamed to neutral agent ids | _this commit_ |
-| 2026-12-02 | Phase 3 measured (§13): `claim_next` flat from 1 000 to 50 000 tasks; 0 duplicates, 0 files held twice up to 100 agents; the cycle check was quadratic (486 ms at 5 000), made linear (12 ms) | _this commit_ |
+| 2026-12-02 | Phase 3: `WriteTx::state_range`; `collab::tasks` dependencies (cycle check), ready index `collab.ready`, `claim_next`, block, unblock, hand-off; `collab::resources` (exclusive, shared, all or none, bound to the lease's token); 8 unit tests | `339ebc0` |
+| 2026-12-02 | Phase 3: MCP `task_claim` without id, `task_list` `ready`, `task_end` block and handoff, `task_depend`, `task_unblock`, `resource_reserve`, `resource_release`; integration test of a task graph with resources over MCP; tests and examples renamed to neutral agent ids | `ab7d22c` |
+| 2026-12-02 | Phase 3 measured (§13): `claim_next` flat from 1 000 to 50 000 tasks; 0 duplicates, 0 files held twice up to 100 agents; the cycle check was quadratic (486 ms at 5 000), made linear (12 ms) | `ab7d22c` |
+| 2026-12-02 | **Phase 3 done**; pushed (Phase 2 CI and Installers green on `3cb9db0`) | `ab7d22c` |
