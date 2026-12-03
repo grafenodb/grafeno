@@ -333,7 +333,7 @@ fn a_batch_runs_each_call_as_if_alone() {
     let out = text_json(
         &agent,
         "batch",
-        json!({ "calls": [
+        json!({ "stop_on_error": false, "calls": [
             { "tool": "remember", "arguments": { "text": "Spans are byte offsets" } },
             { "tool": "maintain" },
             { "tool": "remember", "arguments": { "text": "Tokens carry their span" } },
@@ -358,7 +358,8 @@ fn a_batch_runs_each_call_as_if_alone() {
     let stopped = text_json(
         &agent,
         "batch",
-        json!({ "stop_on_error": true, "calls": [
+        // By default a batch stops at the first error: what follows may depend on it.
+        json!({ "calls": [
             { "tool": "forget", "arguments": { "id": "nonsense" } },
             { "tool": "remember", "arguments": { "text": "never written" } }
         ] }),

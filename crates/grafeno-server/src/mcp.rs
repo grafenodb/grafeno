@@ -752,8 +752,9 @@ impl McpServer {
         #[serde(deny_unknown_fields)]
         struct Args {
             calls: Vec<Call>,
-            /// Stop at the first error; the rest is not run.
-            #[serde(default)]
+            /// Stop at the first error (the default): later calls often
+            /// depend on earlier ones, such as a release after a checkpoint.
+            #[serde(default = "yes")]
             stop_on_error: bool,
             /// The namespace of calls that name none.
             #[serde(default)]
@@ -3581,6 +3582,10 @@ fn brief_answer(name: &str, full: Value) -> Value {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 fn batch_definition() -> Value {
     json!({
         "name": "batch",
@@ -3597,7 +3602,7 @@ fn batch_definition() -> Value {
                         "required": ["tool"]
                     }
                 },
-                "stop_on_error": { "type": "boolean", "description": "Skip the rest after an error." },
+                "stop_on_error": { "type": "boolean", "description": "Skip the rest after an error. Default: true; false runs every call." },
                 "namespace": { "type": "string", "description": "Namespace of calls that name none." }
             },
             "required": ["calls"]

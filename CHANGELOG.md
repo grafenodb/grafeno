@@ -38,7 +38,8 @@ agents, of any provider, on one memory.
 - `agent_start` registers an agent (or takes up its session) and returns
   in the same answer the tasks it holds, the claimable ones and how many
   events wait for it. `batch` runs up to 50 tool calls in one, each as if
-  called alone; it is offered by every profile but `memory`.
+  called alone, and stops at the first error unless `stop_on_error` is
+  false; it is offered by every profile but `memory`.
 - Tasks with leases: `task_create`, `task_get`, `task_list`, `task_claim`,
   `task_renew`, `task_end` (release, complete or fail), `task_cancel`.
   A claim is decided in one write transaction, so two agents never hold a
