@@ -627,6 +627,12 @@ impl McpServer {
                 "isError": true,
             }));
         }
+        // Its walks are reported as the tool's (live traversal), unless a
+        // quiet request runs it.
+        let _live = grafeno::live::activity(
+            format!("tool:{name}"),
+            self.access.actor.as_ref().map(|actor| actor.name.as_str()),
+        );
         let wanted = arguments
             .get("namespace")
             .and_then(Value::as_str)

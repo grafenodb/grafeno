@@ -98,6 +98,10 @@
 //! lease_default_secs = 900     # a task lease that names no length
 //! lease_min_secs = 5
 //! lease_max_secs = 86400       # longer requests get this
+//!
+//! [live]                 # live traversal: GET /v1/{ns}/live
+//! enabled = true         # false: the stream is off
+//! max_watchers = 8       # streams open at once
 //! ```
 
 use std::net::SocketAddr;
@@ -174,6 +178,9 @@ pub struct Config {
         skip_serializing_if = "crate::collaboration::CollaborationConfig::is_empty"
     )]
     pub collaboration: crate::collaboration::CollaborationConfig,
+    /// Live traversal (`GET /v1/{ns}/live`).
+    #[serde(default, skip_serializing_if = "crate::live::LiveConfig::is_empty")]
+    pub live: crate::live::LiveConfig,
     /// Membership of a cluster (phase 13.2); absent for a single server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::cluster::ClusterConfig>,

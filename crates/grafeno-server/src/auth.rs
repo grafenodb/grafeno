@@ -834,6 +834,11 @@ fn namespace_actions(method: &str, rest: &[&str]) -> &'static [Act] {
     if first.starts_with("export") {
         return &[Act::Export];
     }
+    // Live traversal shows what every caller's reads walk, whatever they
+    // may see: for whoever administers the namespace.
+    if first == "live" {
+        return &[Act::Read, Act::Schema];
+    }
     // A subscription's events carry whole records as they change (16.10).
     if first == "events" {
         return &[Act::Read, Act::Events];

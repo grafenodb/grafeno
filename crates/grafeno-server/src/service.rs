@@ -50,6 +50,8 @@ pub struct ServerSettings {
     pub transactions: crate::transactions::TransactionSettings,
     /// Collaborative memory (`[collaboration]`).
     pub collaboration: crate::collaboration::CollaborationSettings,
+    /// Live traversal (`[live]`).
+    pub live: crate::live::Settings,
     /// How much of the audit log is kept (14.5).
     pub audit: grafeno::AuditRetention,
     /// Work that runs from the change log.
@@ -123,6 +125,7 @@ impl ServerSettings {
             events: config.events.enabled(),
             transactions: config.transactions.settings(),
             collaboration: config.collaboration.settings(),
+            live: config.live.settings(),
             audit: config.audit.retention(),
             background: config.background.clone(),
             maintenance: config.maintenance.effective(),
@@ -198,6 +201,10 @@ impl ServerSettings {
                 "lease_min_secs": self.collaboration.leases.min_secs,
                 "lease_max_secs": self.collaboration.leases.max_secs,
             },
+            "live": {
+                "enabled": self.live.enabled,
+                "max_watchers": self.live.max_watchers,
+            },
             "changes": {
                 "enabled": self.changes.enabled,
                 "max_entries": self.changes.max_entries,
@@ -247,6 +254,7 @@ pub fn run(
         .with_maintenance(settings.maintenance.clone())
         .with_transactions(settings.transactions)
         .with_collaboration(settings.collaboration)
+        .with_live(settings.live.clone())
         .with_import_chunk(settings.import_chunk)
         .with_limits(settings.limits.clone())
         .with_max_requests(settings.max_requests)

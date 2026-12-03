@@ -131,6 +131,10 @@ pub const CAPABILITIES: &[&str] = &[
     "query.split",
     // The tools on a cluster: any member takes the call, the leader runs it.
     "cluster.tools",
+    // `GET /v1/{ns}/live`: the nodes and edges reads walk, streamed as
+    // they walk them, stored nowhere; `X-Grafeno-Quiet: 1` keeps a
+    // request out of it.
+    "live.traversal",
 ];
 
 /// `GET /v1/about` (public).

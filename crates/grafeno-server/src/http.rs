@@ -85,6 +85,8 @@ pub struct AppState {
     pub transactions: Arc<crate::transactions::Transactions>,
     /// Collaborative memory: settings and the agents present.
     pub collaboration: Arc<crate::collaboration::Collaboration>,
+    /// Live traversal (`[live]`).
+    pub live: crate::live::Settings,
     /// Which refusals reach the audit log, per source.
     pub audit_sampler: Arc<crate::audit::Sampler>,
     /// Room for refusals still being written to the audit log.
@@ -398,6 +400,7 @@ impl AppState {
             settings: Arc::new(json!({})),
             transactions: Arc::new(crate::transactions::Transactions::new(Default::default())),
             collaboration: Arc::default(),
+            live: crate::live::Settings::default(),
         }
     }
 
@@ -455,6 +458,12 @@ impl AppState {
         self.writer
             .cluster()
             .is_none_or(|node| node.status().role == "leader")
+    }
+
+    /// Live traversal's settings (`[live]`).
+    pub fn with_live(mut self, settings: crate::live::Settings) -> Self {
+        self.live = settings;
+        self
     }
 
     /// Collaborative memory's settings (`[collaboration]`).
@@ -947,6 +956,7 @@ pub fn router_with(state: AppState, options: &Options) -> Router {
             post(rollback_transaction),
         )
         .route("/{ns}/changes", get(changes))
+        .route("/{ns}/live", get(crate::live::stream))
         .route("/{ns}/events/{name}", get(subscription_events))
         .route("/{ns}/ingest", post(ingest))
         .route("/{ns}/webhooks", get(list_webhooks).post(create_webhook))
@@ -1087,7 +1097,11 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(crate::live::QUIET),
+        ])
 }
 
 // ---------------------------------------------------------------- plumbing
@@ -1222,7 +1236,10 @@ pub(crate) async fn write<T: Send + 'static>(
     // from where it came (14.5).
     let actor = auth::current().actor();
     let origin = crate::audit::origin();
+    let live = crate::live::current();
     let work = move |tx: &mut WriteTx| {
+        // What a write walks is reported as its request's (live traversal).
+        let _live = crate::live::enter(live.as_ref());
         tx.act_as(actor.clone());
         tx.set_origin(origin.clone());
         let result = work(tx);
@@ -1256,7 +1273,10 @@ async fn write_bulk<T: Send + 'static>(
     let writer = state.writer.clone();
     let actor = auth::current().actor();
     let origin = crate::audit::origin();
+    let live = crate::live::current();
     let work = move |tx: &mut WriteTx| {
+        // What a write walks is reported as its request's (live traversal).
+        let _live = crate::live::enter(live.as_ref());
         tx.act_as(actor.clone());
         tx.set_origin(origin.clone());
         let result = work(tx);
@@ -1305,10 +1325,14 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> ApiResult<T> {
     let db = state.db.clone();
     let view = auth::current().view();
-    tokio::task::spawn_blocking(move || work(&Db { db: &db, view }))
-        .await
-        .map_err(crate::http::joined)?
-        .map_err(ApiError::from)
+    let live = crate::live::current();
+    tokio::task::spawn_blocking(move || {
+        let _live = crate::live::enter(live.as_ref());
+        work(&Db { db: &db, view })
+    })
+    .await
+    .map_err(crate::http::joined)?
+    .map_err(ApiError::from)
 }
 
 /// A JSON body whose errors are reported as JSON.
@@ -1438,10 +1462,21 @@ async fn auth(State(state): State<AppState>, request: Request, next: Next) -> Re
             .await;
         return refused.await;
     }
+    let live = crate::live::Context::of(
+        &path,
+        match &caller {
+            Caller::Owner | Caller::Anonymous => None,
+            other => Some(other.name()),
+        },
+        request.headers(),
+    );
     let response = auth::ADDRESS
         .scope(
             address.clone(),
-            auth::CALLER.scope(caller.clone(), next.run(request)),
+            auth::CALLER.scope(
+                caller.clone(),
+                crate::live::LIVE.scope(live, next.run(request)),
+            ),
         )
         .await;
     // Refused by the handler itself (a statement, a record): audited too.
@@ -4404,7 +4439,9 @@ async fn run_query_counted(
     let access = kind == grafeno_query::StatementKind::Access;
     if !grafeno_query::is_write(&query)? {
         let writer = state.writer.clone();
+        let live = crate::live::current();
         return tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+            let _live = crate::live::enter(live.as_ref());
             // On a cluster: the member's latest snapshot, split across the
             // members when it pays (13.4).
             if let (Some(node), Some(split)) = (writer.cluster(), &split) {
@@ -6107,7 +6144,9 @@ async fn run_memory_tool(
     let server = tool_server(&state, &ns, true)?;
     let caller = auth::current();
     let address = auth::ADDRESS.try_with(Clone::clone).ok().flatten();
+    let live = crate::live::current();
     let result = tokio::task::spawn_blocking(move || {
+        let _live = crate::live::enter(live.as_ref());
         auth::CALLER.sync_scope(caller, || {
             auth::ADDRESS.sync_scope(address, || server.call(&name, arguments))
         })

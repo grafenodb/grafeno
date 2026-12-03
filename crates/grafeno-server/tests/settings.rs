@@ -114,6 +114,22 @@ fn collaboration_settings_are_set_by_command() {
     assert!(settings::unset(&path, "collaboration.enabled").unwrap());
 }
 
+#[test]
+fn live_settings_are_set_by_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grafeno.toml");
+    std::fs::write(&path, FILE).unwrap();
+    settings::set(&path, "live.enabled", &json!(false)).unwrap();
+    settings::set(&path, "live.max_watchers", &json!(2)).unwrap();
+    let config = grafeno_server::config::Config::load(&path).unwrap();
+    let live = config.live.settings();
+    assert!(!live.enabled);
+    assert_eq!(live.max_watchers, 2);
+    assert!(settings::set(&path, "live.max_watchers", &json!("many")).is_err());
+    assert!(settings::set(&path, "live.nonsense", &json!(1)).is_err());
+    assert!(settings::unset(&path, "live.enabled").unwrap());
+}
+
 #[tokio::test]
 async fn owners_change_the_settings_with_gq() {
     let dir = tempfile::tempdir().unwrap();

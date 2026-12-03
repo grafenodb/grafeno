@@ -15,6 +15,22 @@ kept first.
 
 ## Unreleased
 
+Live traversal: watch reads walk the graph as they walk it.
+
+- `GET /v1/{ns}/live` streams, as server-sent events, the nodes and edges
+  that reads walk in a namespace: GQ queries, memory tools (`recall`,
+  `palace_walk`…), traversal routes, from any client. Each `batch` names
+  the work it came from (`query`, `tool:recall`, `http:k-hop`) and who
+  asked; a client that falls behind gets `lost` with how many steps it
+  missed instead of slowing the reads down. Nothing is stored: a walk
+  nobody watches is gone. For whoever administers the namespace (`read`
+  and `schema`). A request with `X-Grafeno-Quiet: 1` is not reported (a
+  viewer's own reads). `[live] enabled` and `max_watchers` (8), set by
+  file or `grafeno config set live.…`. Capability `live.traversal`.
+- In the engine, `Grafeno::watch` subscribes to the walks, and
+  `grafeno::live::activity` and `quiet` group or hide a thread's walks.
+  With no watcher the hooks cost one atomic load per read.
+
 Collaborative memory ([guide](docs/collaboration.md),
 [roadmap](docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md)): several
 agents, of any provider, on one memory.

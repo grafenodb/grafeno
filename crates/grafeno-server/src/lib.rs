@@ -21,6 +21,7 @@ pub mod groups;
 pub mod http;
 pub mod instances;
 pub mod keys;
+pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod migrate;
