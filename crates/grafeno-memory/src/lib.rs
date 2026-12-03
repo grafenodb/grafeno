@@ -27,6 +27,7 @@
 //! ```
 
 pub mod checkpoint;
+pub mod collab;
 pub mod communities;
 mod context;
 pub mod documents;
