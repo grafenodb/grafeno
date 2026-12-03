@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory) and 7 (MCP and tokens) on 2026-12-03; Phase 8 (distributed consistency and recovery) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory), 7 (MCP and tokens) and 8 (distributed consistency and recovery) on 2026-12-03; Phase 9 (real integration) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -467,7 +467,10 @@ Compact by default, stable names, `detail` = `compact` | `standard` |
   entry or durable write per heartbeat. Registering an agent or opening
   and closing a session is durable; a heartbeat is not. On a cluster each
   member knows the agents connected to it; `agent_list` asks the members
-  (documented, Phase 8).
+  (documented, Phase 8). _Decided in Phase 8: every tool call is run by
+  the leader, so presence is the leader's; after a change of leader the
+  new one knows an agent again at its next heartbeat, from the session's
+  replicated record (§11, Phase 8)._
 - **D6. Event types travel in change log entries** (an optional `event`
   field and the entity's `v`): no second log. Optional serde fields keep
   old entries, old readers and replication compatible.
@@ -993,7 +996,7 @@ is the way to fewer tokens); `detail` on every tool (the others answer
 compactly already); an atomic batch (each call has its own transaction,
 as the tools do; atomic writes are the REST batch's).
 
-### Phase 8 — Distributed consistency and recovery
+### Phase 8 — Distributed consistency and recovery — **done 2026-12-03**
 
 Tasks: claims through any member go to the leader; fencing across leader
 changes; restarts; read consistency for sync; presence across members;
@@ -1001,6 +1004,71 @@ unsafe configurations refused.
 Acceptance: cluster tests (claims through different members, leader
 killed mid-run) with no duplicate owner; anything single-node only is
 documented and blocked.
+
+What was built:
+
+- **Tool calls on a cluster (F10 closed)**: `POST /v1/{ns}/tools/{name}`
+  no longer refuses on a cluster. The leader runs every tool call; a
+  follower answers "not the leader" and the cluster's routing (13.3)
+  sends the call on, waiting for an election when there is no leader.
+  So `grafeno mcp --url` pointed at any member, and the HTTP API, give
+  one decision for a claim, one fencing counter and one view for sync.
+  The memory tools run there too. Listing the tools (`GET …/tools`) is
+  answered by any member.
+- **Writes through the cluster's log**: on a cluster, the MCP server's
+  writes go through `Node::write` (run once on the leader in a discarded
+  transaction, the effect replicated and applied by every member) instead
+  of the local file. Lease times, fencing tokens and versions are
+  computed once, by the leader's clock, and replicated as computed.
+- **Fencing across leader changes**: the fencing counter is a `state`
+  record, replicated with the claim that raises it; a new leader goes on
+  from the last committed one. The test checks every token given is
+  unique and later ones are higher.
+- **Read consistency for sync**: `events_sync`, `task_resume` and the
+  rest read on the leader that runs them, after its own writes are
+  applied. Cursors are change log positions, and a member's change log
+  is the leader's entries copied (13.5), so a cursor from one leader is
+  valid on the next: the test reads the whole log on the new leader and
+  on the restarted old one and finds the same events.
+- **Domain events replicated, and refused where they would be lost**:
+  replication entry format 9 marks entries whose change log entries
+  carry domain events. A member of an earlier format would have dropped
+  them silently; now the leader does not write them until every voter
+  reads format 9 ("upgrade every member first"). A transaction that only
+  annotates (an event on a record it did not change) made no replication
+  entry at all, so its event never reached the members: it now makes
+  one (found writing the engine test for format 9).
+- **Presence across members**: presence is the leader's (D5, decided
+  here). After a change of leader nobody is present on the new one until
+  heartbeats arrive; a heartbeat finds its session in the replicated
+  records and the agent is present again (tested).
+- **Unsafe configurations refused**: a mixed-version cluster for events
+  (above); a local `grafeno mcp --db` on a cluster member's file (its
+  `.raft` beside it): its writes would never reach the other members, so
+  it is refused unless `--read-only`. Expiry of leases runs on the leader
+  only (Phase 5), through the cluster's log.
+- **Restarts**: a member killed and started again catches up from the
+  log; its tasks and change log equal the leader's (tested).
+- Tests: `tests/cluster_collaboration.rs` (three `grafeno serve`
+  processes): 40 tasks created through a follower, six agents claiming
+  and completing through different members, the leader's process killed
+  after a quarter is done; every task completed exactly once, no task
+  claimed while held (read from the events of the new leader), fencing
+  tokens unique and growing across leaders, the watcher's presence back
+  after one heartbeat, the old leader restarted and equal. And a local
+  process refused on a member's file, allowed read-only. Engine test of
+  format 9 and of an annotation-only entry (`tests/changes.rs`).
+
+Single-node behavior kept, and what stays as it is: on one server
+nothing changes (no cluster, no forwarding). Leases are judged by the
+leader's clock: members' clocks should be in step (as for every timed
+thing on a cluster), or a new leader with a fast clock ends leases
+early; a lease ended early cannot be used (fencing), so the cost is
+work redone, never two owners. A claim granted just as the leader dies
+whose answer is lost waits for its lease to end (5 s in the test) before
+another agent can take the task. A tool call cut by a change of leader
+mid-call answers "try again"; a tool that writes more than once
+(`agent_start`) may have made its first write.
 
 ### Phase 9 — Real integration
 
@@ -1021,7 +1089,8 @@ Acceptance: docs match the code; CHANGELOG; CI green.
 - Unit tests per transition in `grafeno-memory`; engine guard tests in
   `grafeno`; MCP and HTTP tests in `grafeno-server`.
 - Concurrency tests through the group-commit `Writer` with many threads.
-- Cluster tests with the existing in-process cluster harness.
+- Cluster tests with three `grafeno serve` processes (as the cluster's
+  own end-to-end tests), the leader's process killed mid-run.
 - Deterministic load clients in Rust for scale; agent CLIs only for
   interoperability (Phase 9), in isolated configurations and namespaces.
 
@@ -1312,6 +1381,27 @@ A batch sends more (each call names its tool) and gets back less; what
 it saves is model turns: twenty round trips through the model become
 one.
 
+### Phase 8 (`tests/cluster_collaboration.rs`, 2026-12-03)
+
+Three `grafeno serve` processes on one machine (Docker), `tick_ms` 20,
+durable files. Medians of 50 calls, release build:
+
+| Call | Through the leader | Through a follower (forwarded) |
+| --- | ---: | ---: |
+| `task_get` (a read) | 0.60–0.74 ms | 1.26–1.51 ms |
+| `task_list` ready (a read) | 0.60–0.86 ms | 1.30–1.67 ms |
+| `agent_register` (a write through the cluster's log) | 10.6–11.0 ms | 10.0–10.2 ms |
+
+Forwarding costs about 0.7 ms a call; a write costs the cluster's
+durable commit (a majority's fsync), which hides it.
+
+Leader killed after a quarter of 40 tasks, six agents (14 runs, debug and
+release): a new leader in 206–311 ms; every task done 0.85–0.97 s after
+the kill, or 5.2–5.3 s when a claim granted just before the kill lost its
+answer and its 5 s lease had to end first. In every run: 0 tasks claimed
+while held, 0 completed twice, 0 fencing tokens given twice, 26–28 claims
+after the change of leader with higher tokens.
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -1362,4 +1452,8 @@ model in the engine; compatibility kept.
 | 2026-12-03 | **Phase 6 done**; pushed (Phase 5 CI and Installers green on `9ed55aa`) | `c073c8a` |
 | 2026-12-03 | Phase 7: profiles `core`, `admin`, `worker` and the `lean` modifier; `detail: "brief"` on `recall`, `palace_enter`, `changes`; `agent_start` (held tasks read from the leases, `tasks::held_by`); `batch` (up to 50 calls); `tests/profiles.rs` (5); whole workspace passes (156 suites) | `100bf0c` |
 | 2026-12-03 | Phase 7 measured (§13): default exposure 44 268 bytes (+0.9 %), `core` 46 %, `worker` 23 % of it; `lean` halves answers; `palace_enter` brief and lean 31 % of full; `agent_start` 1 call instead of 4 | `100bf0c` |
-| 2026-12-03 | **Phase 7 done**; pushed (Phase 6 Contribution checks green on `0ba3d64`) | — |
+| 2026-12-03 | **Phase 7 done**; pushed (Phase 6 Contribution checks green on `0ba3d64`; its Installers run was cancelled by the next push and covered by Phase 7's, green on `4536024`) | `4536024` |
+| 2026-12-03 | Phase 8: replication entry format 9 for change log entries with domain events (refused while a member reads less); an annotation-only transaction replicates its event (it made no entry before); engine test | `df2b6c0` |
+| 2026-12-03 | Phase 8: tool calls on a cluster run on the leader (followers forward), MCP writes through `Node::write`; presence the leader's; `grafeno mcp --db` refuses a member's file; process cluster test with the leader killed mid-run; whole workspace passes (157 suites) | `7568469` |
+| 2026-12-03 | Phase 8 measured (§13): 14 runs, 0 tasks claimed while held, 0 fencing tokens twice; new leader in ~0.3 s; forwarding ~0.7 ms a call | `7568469` |
+| 2026-12-03 | **Phase 8 done**; pushed (Phase 7 CI and Installers green on `4536024`) | — |
