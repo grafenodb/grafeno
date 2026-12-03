@@ -2,7 +2,7 @@
 //! `collab_baseline.rs` and `docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md`).
 //!
 //! `cargo run --release -p grafeno-server --example collab_bench -- [max agents] [3]`
-//! (a second argument `3` or `4` runs only that phase's measurements)
+//! (a second argument `3`, `4` or `5` runs only that phase's measurements)
 //!
 //! Phase 1 (identity and presence), through the MCP tools in process, on a
 //! database file with immediate durability:
@@ -34,6 +34,15 @@
 //!   the graph in the writing transaction);
 //! - rounds where every agent replaces the same version at once: new
 //!   versions written per round (must be 1) and branches (must be 0).
+//!
+//! Phase 5 (events), same setup:
+//! - `events::sync` against the length of the change log: the last 100
+//!   events, and one task's events filtered out of the last 10 000;
+//! - the expiry sweep's check of a namespace (`next_expiry`);
+//! - agents completing tasks while a reader pages through the events,
+//!   going away and coming back with the cursor kept on the server: what
+//!   it received against the log (missing, duplicated, out of order: all
+//!   must be 0).
 
 #![allow(clippy::type_complexity)]
 
@@ -733,6 +742,307 @@ fn main() {
     }
     if only.is_none() || only.as_deref() == Some("4") {
         phase_four(max);
+    }
+    if only.is_none() || only.as_deref() == Some("5") {
+        phase_five(max);
+    }
+}
+
+fn timed<T>(work: impl FnOnce() -> T) -> (T, f64) {
+    let begun = Instant::now();
+    let out = work();
+    (out, begun.elapsed().as_secs_f64() * 1e3)
+}
+
+fn log_length(entries: usize) {
+    use collab::events::{Filter, sync};
+    let (db, path) = temp_db(&format!("log-{entries}"));
+    // One entry (and one task.created event) per task.
+    for batch in 0..entries.div_ceil(1_000) {
+        db.write(|tx| {
+            for i in batch * 1_000..((batch + 1) * 1_000).min(entries) {
+                tasks::create(
+                    tx,
+                    NS,
+                    "lead",
+                    &tasks::NewTask {
+                        key: format!("t-{i:07}"),
+                        title: format!("Task {i}"),
+                        ..tasks::NewTask::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let read = db.begin_read().unwrap();
+    let last = read.changes(NS, 0, 0).unwrap().last;
+    let now = Timestamp::now();
+    let mut tail = Vec::new();
+    let mut filtered = Vec::new();
+    let mut scanned = 0;
+    for _ in 0..20 {
+        let (got, ms) =
+            timed(|| sync(&read, NS, last - 100, &Filter::default(), 100, now).unwrap());
+        assert_eq!(got.items.len(), 100);
+        tail.push(ms);
+        let one = Filter {
+            task: Some(format!("t-{:07}", entries - 5_000)),
+            ..Filter::default()
+        };
+        let (got, ms) = timed(|| sync(&read, NS, last - 10_000, &one, 100, now).unwrap());
+        assert_eq!(got.items.len(), 1);
+        scanned = got.scanned;
+        filtered.push(ms);
+    }
+    tail.sort_by(f64::total_cmp);
+    filtered.sort_by(f64::total_cmp);
+    println!(
+        "| {entries} | {:.2} | {:.2} | {scanned} | {:.0} |",
+        percentile(&tail, 0.50),
+        percentile(&filtered, 0.50),
+        scanned as f64 / percentile(&filtered, 0.50) * 1e3,
+    );
+    drop(read);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn expiry_check(leases: usize) {
+    let (db, path) = temp_db(&format!("expiry-{leases}"));
+    if leases > 0 {
+        let (account, session) = make_agent(&db, 0, &[]);
+        db.write(|tx| {
+            for i in 0..leases {
+                let key = format!("t-{i:05}");
+                tasks::create(
+                    tx,
+                    NS,
+                    "lead",
+                    &tasks::NewTask {
+                        key: key.clone(),
+                        title: key.clone(),
+                        ..tasks::NewTask::default()
+                    },
+                )?;
+                tasks::claim(
+                    tx,
+                    NS,
+                    &account,
+                    &key,
+                    &tasks::ClaimRequest {
+                        session: &session,
+                        lease_secs: Some(3_600),
+                        expected_version: None,
+                    },
+                    &tasks::LeasePolicy::default(),
+                    Timestamp::now(),
+                )?
+                .unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let read = db.begin_read().unwrap();
+    let mut times = Vec::new();
+    for _ in 0..10_000 {
+        let (_, ms) = timed(|| tasks::next_expiry(&read, NS).unwrap());
+        times.push(ms * 1e3);
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "| {leases} | {:.1} | {:.1} |",
+        percentile(&times, 0.50),
+        percentile(&times, 0.99)
+    );
+    drop(read);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn reconnecting(agents: usize) {
+    use collab::events::{Filter, cursor, set_cursor, sync};
+    let (db, path) = temp_db(&format!("reconnect-{agents}"));
+    let count = 1_000;
+    db.write(|tx| {
+        for i in 0..count {
+            tasks::create(
+                tx,
+                NS,
+                "lead",
+                &tasks::NewTask {
+                    key: format!("t-{i:05}"),
+                    title: format!("Task {i}"),
+                    ..tasks::NewTask::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let start_at = db.begin_read().unwrap().changes(NS, 0, 0).unwrap().last;
+    let sessions: Vec<(String, String)> = (0..agents).map(|i| make_agent(&db, i, &[])).collect();
+    let after_agents = db.begin_read().unwrap().changes(NS, 0, 0).unwrap().last;
+    db.write(|tx| set_cursor(tx, NS, "reader", "main", after_agents, Timestamp::now()))
+        .unwrap();
+    let writer = Arc::new(Writer::new(db.clone(), WriterOptions::default()));
+    let working = Arc::new(AtomicBool::new(true));
+    // The reader: pages of 50, acknowledged; away for 20 ms every 5 pages.
+    let reader = {
+        let (db, writer, working) = (db.clone(), writer.clone(), working.clone());
+        std::thread::spawn(move || {
+            let mut got: Vec<(u64, String, Option<String>)> = Vec::new();
+            let mut pages = Vec::new();
+            let mut absences = 0;
+            loop {
+                let finished = !working.load(Ordering::SeqCst);
+                let read = db.begin_read().unwrap();
+                let since = cursor(&read, NS, "reader", "main").unwrap();
+                let (page, ms) = timed(|| {
+                    sync(&read, NS, since, &Filter::default(), 50, Timestamp::now()).unwrap()
+                });
+                drop(read);
+                pages.push(ms);
+                got.extend(
+                    page.items
+                        .iter()
+                        .map(|i| (i.seq, i.kind.clone(), i.key.clone())),
+                );
+                let next = page.cursor;
+                writer
+                    .write(move |tx| set_cursor(tx, NS, "reader", "main", next, Timestamp::now()))
+                    .unwrap();
+                if page.items.is_empty() && !page.more && finished {
+                    break;
+                }
+                if pages.len() % 5 == 0 {
+                    absences += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            (got, pages, absences)
+        })
+    };
+    let policy = tasks::LeasePolicy::default();
+    let start = Instant::now();
+    let handles: Vec<_> = sessions
+        .into_iter()
+        .map(|(account, session)| {
+            let writer = writer.clone();
+            std::thread::spawn(move || {
+                let mut done = 0;
+                loop {
+                    let (a, s) = (account.clone(), session.clone());
+                    let next = writer
+                        .write(move |tx| {
+                            tasks::claim_next(
+                                tx,
+                                NS,
+                                &a,
+                                &tasks::ClaimRequest {
+                                    session: &s,
+                                    lease_secs: Some(600),
+                                    expected_version: None,
+                                },
+                                64,
+                                &policy,
+                                Timestamp::now(),
+                            )
+                        })
+                        .unwrap();
+                    let Some(claimed) = next.done else { break };
+                    let lease = claimed.task.lease.clone().unwrap();
+                    let (a, key) = (account.clone(), claimed.task.key.clone());
+                    writer
+                        .write(move |tx| {
+                            tasks::end(
+                                tx,
+                                NS,
+                                &key,
+                                &tasks::Holder {
+                                    account: &a,
+                                    lease: &lease.id,
+                                    fence: lease.fence,
+                                },
+                                tasks::End::Complete,
+                                None,
+                                None,
+                                Timestamp::now(),
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+                    done += 1;
+                }
+                done
+            })
+        })
+        .collect();
+    let completed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let seconds = start.elapsed().as_secs_f64();
+    working.store(false, Ordering::SeqCst);
+    let (got, mut pages, absences) = reader.join().unwrap();
+    // The log, read whole, is the reference.
+    let read = db.begin_read().unwrap();
+    let mut expected = Vec::new();
+    let mut at = after_agents;
+    loop {
+        let page = sync(&read, NS, at, &Filter::default(), 1_000, Timestamp::now()).unwrap();
+        expected.extend(
+            page.items
+                .iter()
+                .map(|i| (i.seq, i.kind.clone(), i.key.clone())),
+        );
+        at = page.cursor;
+        if !page.more {
+            break;
+        }
+    }
+    let _ = start_at;
+    let mut seen = std::collections::HashSet::new();
+    let duplicates = got.iter().filter(|e| !seen.insert((*e).clone())).count();
+    let wanted: std::collections::HashSet<_> = expected.iter().cloned().collect();
+    let missing = wanted.iter().filter(|e| !seen.contains(*e)).count();
+    let out_of_order = got.windows(2).filter(|w| w[0].0 > w[1].0).count();
+    pages.sort_by(f64::total_cmp);
+    println!(
+        "| {agents} | {completed} | {:.0} | {} | {} | {absences} | {:.2} | {:.2} | {missing} | {duplicates} | {out_of_order} |",
+        completed as f64 / seconds,
+        expected.len(),
+        got.len(),
+        percentile(&pages, 0.50),
+        percentile(&pages, 0.99),
+    );
+    drop(read);
+    drop(writer);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+fn phase_five(max: usize) {
+    println!("\n## events::sync against the length of the change log");
+    println!(
+        "| Entries | Last 100 p50 ms | One task in the last 10 000 p50 ms | Entries read | Entries read/s |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: |");
+    for entries in [10_000, 100_000, 500_000] {
+        log_length(entries);
+    }
+    println!("\n## The expiry sweep's check of a namespace (next_expiry, 10 000 times)");
+    println!("| Leases held | p50 µs | p99 µs |");
+    println!("| ---: | ---: | ---: |");
+    for leases in [0, 1_000] {
+        expiry_check(leases);
+    }
+    println!("\n## Agents complete 1 000 tasks while a reader comes and goes");
+    println!(
+        "| Agents | Completed | Completions/s | Events in the log | Events received | Absences | Page p50 ms | Page p99 ms | Missing | Duplicates | Out of order |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for agents in [1, 10, 50, 100].into_iter().filter(|n| *n <= max) {
+        reconnecting(agents);
     }
 }
 

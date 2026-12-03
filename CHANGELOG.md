@@ -56,6 +56,14 @@ agents, of any provider, on one memory.
   (`line`: every version, why and by whom). `knowledge_contradict` and
   `knowledge_resolve` keep a contradiction open until someone settles it
   (first, second, both or neither), archiving what was wrong.
+- Events of collaborative memory: task, knowledge and agent changes are
+  marked on the change log with what happened (`task.claimed`,
+  `knowledge.superseded`, `agent.connected`…) and the entity's version.
+  `events_sync` returns them after a cursor the server keeps for each
+  reader, filtered by type, task, record or palace room; a reader the
+  log left behind gets the open tasks instead. `/changes?events=` and a
+  webhook's `events` keep only changes of those types. Leases past their
+  time end on their own (`task.expired`).
 - Records kept by collaborative memory (the `:Agent` and `:Task` nodes it
   projects into the graph) can no longer be changed or deleted with GQ,
   the REST API or a batch; they are changed with their tools. A user's own

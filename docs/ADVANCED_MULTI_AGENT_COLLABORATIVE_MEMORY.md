@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources) and 4 (knowledge synchronization) done on 2026-12-02; Phase 5 (event distribution) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02; Phase 6 (collective working memory) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -793,13 +793,71 @@ Not done in Phase 4, on purpose: an approval state for knowledge
 author); `knowledge.*` events (Phase 5); the collaboration profile is now
 11 003 bytes (~2 750 tokens): Phase 7 splits it if it keeps growing.
 
-### Phase 5 — Event distribution
+### Phase 5 — Event distribution — **done 2026-12-02**
 
 Tasks: domain event types and versions in the log (D6), filters by type,
 task, palace/room, entity; persistent cursors per agent; reconnection;
 gap recovery by snapshot; SSE and webhooks carry the new events.
 Acceptance: an agent reconnecting with its cursor gets exactly what it
 missed, in order; nothing new is `{"cursor": …, "changes": []}`; tests.
+
+What was built:
+
+- **Domain events on the change log (D6)**: a change log entry carries
+  an optional list of events (`grafeno::ChangeEvent`: `type`, the
+  entity's `v` after it, `key`, `agent`, `other`), attached with
+  `WriteTx::annotate_node` / `annotate_edge` to the entry the transaction
+  already makes for the record (an `updated` entry with no parts when it
+  made none). A list, not one field: two transitions of one record in
+  one transaction fold into one entry and keep both events, in order.
+  Entries without events are written byte for byte as before; readers,
+  replication and old entries ignore or lack the field. No second log.
+- **Events said by the transitions**: `task.*` (every task transition:
+  `created`, `claimed`, `completed`, `expired`, `handed_off`,
+  `dependency_met`, `reserved`…, with the task's key, version and agent;
+  `other` for the agent a task is handed to), `knowledge.superseded` /
+  `knowledge.corrected` (on the new version, `other` the one replaced),
+  `knowledge.contradicted`, `knowledge.resolved` (on the fact, `key` the
+  outcome), `agent.registered` / `updated` / `connected` /
+  `disconnected`. Heartbeats stay unwritten (D5).
+- **`collab::events::sync`**: the events after a cursor (a sequence
+  number of the namespace's log), oldest first, filtered by type or
+  family (`task`, `knowledge.superseded`), task key, entity (the record,
+  an edge's end, or the `other` it names), and room or palace (records
+  anchored there, edges with an end there), optionally with ordinary
+  changes (`change`). At most 1 000 events and 10 000 entries read a
+  call (`more`); the cursor returned is past everything read, filtered
+  out included, and never splits an entry's events across pages.
+- **Cursors kept per reader**: `collab.cursor` in `state`, by principal
+  and name. Handing a cursor back acknowledges it (kept); a call without
+  one reads from the cursor kept. So a reader that goes away and comes
+  back gets exactly what came after what it acknowledged, in order, once;
+  an unacknowledged page is read again (at least once until acknowledged).
+- **Gap recovery by snapshot**: when the log no longer holds what came
+  after the cursor (pruned by its window), the answer is `gap` with the
+  open tasks now (key, status, version, holder) and a cursor at the end
+  of the log, read in one snapshot: nothing falls between the two.
+- **MCP `events_sync`** (profile `collaboration`, 20 tools, read-only
+  profiles included: a read-only caller's cursor is not kept): answers
+  `{"cursor": n, "changes": [...]}`, `more` and `gap`/`snapshot` only
+  when they apply, so nothing new is exactly `{"cursor": n, "changes":
+  []}`.
+- **Server-sent events and webhooks** carry the events in their changes
+  as they are; `GET /{ns}/changes?events=task,knowledge` and a webhook's
+  `events` keep only changes carrying those types.
+- **Expiry sweep** (the Phase 2 leftover, D4): on the leader, every
+  second, the server reads each namespace's next lease expiry (0.1 µs
+  with none) and ends the leases past their time, writing `task.expired`;
+  `events_sync` does the same for its namespace first, so a process
+  without the HTTP server (MCP over stdio) reports expiries too.
+  Correctness still never depends on it: expiry is evaluated lazily.
+
+Not done in Phase 5, on purpose: a push channel of its own for MCP
+clients (they call `events_sync`; the HTTP stream already pushes);
+filters on the stream and webhooks by task, entity or room (by type
+only); per-reader views of events (the reader's view already hides
+records it may not see, 14.4). The collaboration profile is 12 156
+bytes (~3 040 tokens).
 
 ### Phase 6 — Collective working memory
 
@@ -1012,6 +1070,47 @@ writer, with a barrier), 20 rounds:
 One new version per round at every scale, no branch: the others were
 refused with the current version.
 
+### Phase 5 (`examples/collab_bench.rs -- 100 5`, 2026-12-02)
+
+Same setup. Exposure: the collaboration profile has 20 tools, 12 156
+bytes (~3 040 tokens, estimate) against 42 822 (~10 705) for memory.
+
+`events::sync` against the length of the change log (one entry and one
+`task.created` per task): catching up on the last 100 events, and one
+task's events filtered out of the last 10 000 entries (a full scan):
+
+| Entries | Last 100 p50 ms | One task in the last 10 000 p50 ms | Entries read | Entries read/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 000 | 0.11 | 9.20 | 10 000 | 1 086 663 |
+| 100 000 | 0.13 | 9.97 | 10 000 | 1 002 950 |
+| 500 000 | 0.15 | 11.53 | 10 000 | 867 304 |
+
+Catching up costs what is read, not the log's length; a narrow filter
+reads about a million entries a second, bounded at 10 000 a call.
+
+The expiry sweep's check of a namespace (`next_expiry`, 10 000 times):
+
+| Leases held | p50 µs | p99 µs |
+| ---: | ---: | ---: |
+| 0 | 0.1 | 0.1 |
+| 1 000 | 0.7 | 1.5 |
+
+Agents complete 1 000 tasks (`claim_next`, then `complete`) while a
+reader pages through the events 50 at a time, acknowledging each page
+and going away for 20 ms every 5 pages; what it received is compared
+with the log read whole afterwards:
+
+| Agents | Completions/s | Events in the log | Events received | Absences | Page p50 ms | Page p99 ms | Missing | Duplicates | Out of order |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 280 | 2 000 | 2 000 | 110 | 0.02 | 0.07 | **0** | **0** | **0** |
+| 10 | 1 576 | 2 000 | 2 000 | 16 | 0.06 | 0.16 | **0** | **0** | **0** |
+| 50 | 3 495 | 2 000 | 2 000 | 8 | 0.46 | 1.05 | **0** | **0** | **0** |
+| 100 | 4 262 | 2 000 | 2 000 | 8 | 0.49 | 1.41 | **0** | **0** | **0** |
+
+Exactly what was missed, in order, once, at every scale. The cost of
+the annotations on the transitions themselves was not measured apart
+(they add a few dozen bytes to an entry the transition already wrote).
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -1052,3 +1151,6 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 4: MCP `knowledge_get`, `knowledge_supersede`, `knowledge_contradict`, `knowledge_resolve`; integration test of two agents replacing one version; collaboration profile check relaxed to a third of the memory tools (11 003 bytes) | `8a7975a` |
 | 2026-12-02 | Phase 4 measured (§13): one new version per round and no branch with up to 100 agents at once; supersede linear in the line (6.5 ms at 1 000 versions) | `8a7975a` |
 | 2026-12-02 | **Phase 4 done**; pushed (Phase 3 CI and Installers green on `7b13b62`) | `8a7975a` |
+| 2026-12-02 | Phase 5: `grafeno::ChangeEvent` on change log entries (`WriteTx::annotate_node`, `annotate_edge`); task, knowledge and agent transitions say what they did; `collab::events` (sync with filters, cursors kept per reader, snapshot on a gap), 5 unit tests and one engine test | `a656197` |
+| 2026-12-02 | Phase 5: MCP `events_sync`; `events` filter on `/changes` (JSON and stream) and webhooks; periodic expiry sweep on the leader; integration test of a reconnecting agent (claims, completions and an expired lease, then nothing new); whole workspace passes (154 suites) | `30f1f3e` |
+| 2026-12-02 | Phase 5 measured (§13): 0 missing, 0 duplicated, 0 out of order with up to 100 agents and a reader coming and going; catching up costs what is read (0.15 ms for 100 events at 500 000 entries) | _this commit_ |
