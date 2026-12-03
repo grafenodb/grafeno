@@ -81,6 +81,9 @@ fn profiles_combine_and_the_default_listing_is_unchanged() {
     expected.push("batch".into());
     expected.sort();
     assert_eq!(worker, expected);
+    // A worker records a contradiction it runs into; settling it is not a worker's call.
+    assert!(worker.contains(&"knowledge_contradict".to_owned()));
+    assert!(!worker.contains(&"knowledge_resolve".to_owned()));
 
     let mut both = names(&server(&db, &collab, "core,worker,admin"));
     both.sort();

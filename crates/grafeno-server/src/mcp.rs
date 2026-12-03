@@ -145,6 +145,7 @@ pub const WORKER: &[&str] = &[
     "resource_release",
     "knowledge_get",
     "knowledge_supersede",
+    "knowledge_contradict",
     "events_sync",
 ];
 

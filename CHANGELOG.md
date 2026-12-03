@@ -28,7 +28,8 @@ agents, of any provider, on one memory.
   `GET /v1/{ns}/tools?profile=`), so an agent is sent only the tools it
   uses: `memory` (the default: the memory tools, as before), `core` (the
   memory tools an agent at work uses), `admin` (maintenance),
-  `collaboration`, `worker` (what an agent taking tasks uses), `all`,
+  `collaboration`, `worker` (what an agent taking tasks uses, including
+  `knowledge_contradict` but not `knowledge_resolve`), `all`,
   combinable, and `read-only`. `lean` sends each answer's JSON once,
   compact, in its text, without the `structuredContent` copy (about half
   the tokens of an answer).
