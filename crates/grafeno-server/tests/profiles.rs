@@ -417,6 +417,10 @@ fn tool_descriptions_carry_no_runs_of_spaces() {
     let db = Arc::new(Grafeno::in_memory().unwrap());
     let collab = Arc::new(Collaboration::default());
     let mut found = Vec::new();
-    walk(&server(&db, &collab, "all").tool_list(), "tools", &mut found);
+    walk(
+        &server(&db, &collab, "all").tool_list(),
+        "tools",
+        &mut found,
+    );
     assert!(found.is_empty(), "{found:#?}");
 }

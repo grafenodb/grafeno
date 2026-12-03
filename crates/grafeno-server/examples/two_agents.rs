@@ -65,20 +65,44 @@ fn main() {
     println!("ready for backend: {}", b["ready"]);
     let (b_claim, f_claim) = std::thread::scope(|scope| {
         let one = scope.spawn(|| {
-            call(&backend, "task_claim", json!({ "id": "task-001", "session": b["session"] }))
+            call(
+                &backend,
+                "task_claim",
+                json!({ "id": "task-001", "session": b["session"] }),
+            )
         });
         let two = scope.spawn(|| {
-            call(&frontend, "task_claim", json!({ "id": "task-001", "session": f["session"] }))
+            call(
+                &frontend,
+                "task_claim",
+                json!({ "id": "task-001", "session": f["session"] }),
+            )
         });
         (one.join().unwrap(), two.join().unwrap())
     });
     println!("backend's claim: {b_claim}\nfrontend's claim: {f_claim}");
     let (holder, holder_name, other, other_session, lease) = if b_claim.get("lease").is_some() {
-        (&backend, "backend", &frontend, f["session"].clone(), b_claim)
+        (
+            &backend,
+            "backend",
+            &frontend,
+            f["session"].clone(),
+            b_claim,
+        )
     } else {
-        (&frontend, "frontend", &backend, b["session"].clone(), f_claim)
+        (
+            &frontend,
+            "frontend",
+            &backend,
+            b["session"].clone(),
+            f_claim,
+        )
     };
-    let other_name = if holder_name == "backend" { "frontend" } else { "backend" };
+    let other_name = if holder_name == "backend" {
+        "frontend"
+    } else {
+        "backend"
+    };
     let held = json!({ "id": "task-001", "lease": lease["lease"], "fence": lease["fence"] });
 
     // The holder saves where it stands and hands the task off.
@@ -98,12 +122,18 @@ fn main() {
         json!({ "id": "task-001", "session": other_session }),
     );
     let resumed = call(other, "task_resume", json!({ "id": "task-001" }));
-    println!("{other_name} resumes from: {}", resumed["checkpoint"]["summary"]);
+    println!(
+        "{other_name} resumes from: {}",
+        resumed["checkpoint"]["summary"]
+    );
     assert_eq!(
         resumed["checkpoint"]["summary"],
         "Route and handler written; tests left"
     );
-    assert!(claim["fence"].as_u64() > lease["fence"].as_u64(), "fences only grow");
+    assert!(
+        claim["fence"].as_u64() > lease["fence"].as_u64(),
+        "fences only grow"
+    );
     call(
         other,
         "task_end",
