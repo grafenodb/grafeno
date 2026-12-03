@@ -823,8 +823,9 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 1: `[collaboration]` settings, shared presence, `agent_*` MCP tools with compact answers, tool profiles, `grafeno mcp --profile`, `GET /v1/{ns}/tools?profile=`; 5 integration tests; all `grafeno-memory` and `grafeno-server` suites pass | `57f5ddd` |
 | 2026-12-02 | Phase 1 measured (`examples/collab_bench.rs`, §13): heartbeats 0 commits, ~1 µs; collaboration profile ~490 tokens against ~10 700 | `57f5ddd` |
 | 2026-12-02 | **Phase 1 done**; pushed. CI's server suite failed once on `transactions::a_crash_before_commit_leaves_nothing` (connection reset by the server it starts, a test that predates this work and does not touch collaboration); re-run | `57f5ddd` |
-| 2026-12-02 | Phase 2: engine guard for protected records (`@collab`, `WriteTx::collaborative`), `ReadTx::state_range`; `:Agent` projections protected | _this commit_ |
-| 2026-12-02 | Phase 2: `collab::tasks` (leases, fencing tokens, expiry index, history), 11 unit tests | _this commit_ |
-| 2026-12-02 | Phase 2: `task_*` MCP tools, lease policy settings, 3 integration tests (simultaneous claims, release and stale lease, GQ/REST/batch refused); a privilege bug of local `--as` processes found and fixed; whole workspace passes (154 suites) | _this commit_ |
-| 2026-12-02 | Phase 2 measured (§13): 0 duplicate owners from 1 to 1 000 agents, throughput and latency within noise of the baseline | _this commit_ |
-| 2026-12-02 | Engine bench with the protected-records guard (§4.1, Phase 2 column): every operation within noise of the baseline or faster; no regression | _this commit_ |
+| 2026-12-02 | Phase 2: engine guard for protected records (`@collab`, `WriteTx::collaborative`), `ReadTx::state_range`; `:Agent` projections protected | `de4601e` |
+| 2026-12-02 | Phase 2: `collab::tasks` (leases, fencing tokens, expiry index, history), 11 unit tests | `7df179e` |
+| 2026-12-02 | Phase 2: `task_*` MCP tools, lease policy settings, 3 integration tests (simultaneous claims, release and stale lease, GQ/REST/batch refused); a privilege bug of local `--as` processes found and fixed; whole workspace passes (154 suites) | `2e87f09` |
+| 2026-12-02 | Phase 2 measured (§13): 0 duplicate owners from 1 to 1 000 agents, throughput and latency within noise of the baseline | `2e87f09` |
+| 2026-12-02 | Engine bench with the protected-records guard (§4.1, Phase 2 column): every operation within noise of the baseline or faster; no regression | `2e87f09` |
+| 2026-12-02 | **Phase 2 done**; pushed | `2e87f09` |
