@@ -1048,6 +1048,7 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Phase 3: MCP `task_claim` without id, `task_list` `ready`, `task_end` block and handoff, `task_depend`, `task_unblock`, `resource_reserve`, `resource_release`; integration test of a task graph with resources over MCP; tests and examples renamed to neutral agent ids | `ab7d22c` |
 | 2026-12-02 | Phase 3 measured (§13): `claim_next` flat from 1 000 to 50 000 tasks; 0 duplicates, 0 files held twice up to 100 agents; the cycle check was quadratic (486 ms at 5 000), made linear (12 ms) | `ab7d22c` |
 | 2026-12-02 | **Phase 3 done**; pushed (Phase 2 CI and Installers green on `3cb9db0`) | `ab7d22c` |
-| 2026-12-02 | Phase 4: `collab::knowledge` (versions read from the line of `supersedes` facts, `supersede` with expected version, `contradict`, `resolve`, `line`), 6 unit tests | _this commit_ |
-| 2026-12-02 | Phase 4: MCP `knowledge_get`, `knowledge_supersede`, `knowledge_contradict`, `knowledge_resolve`; integration test of two agents replacing one version; collaboration profile check relaxed to a third of the memory tools (11 003 bytes) | _this commit_ |
-| 2026-12-02 | Phase 4 measured (§13): one new version per round and no branch with up to 100 agents at once; supersede linear in the line (6.5 ms at 1 000 versions) | _this commit_ |
+| 2026-12-02 | Phase 4: `collab::knowledge` (versions read from the line of `supersedes` facts, `supersede` with expected version, `contradict`, `resolve`, `line`), 6 unit tests | `9aa3419` |
+| 2026-12-02 | Phase 4: MCP `knowledge_get`, `knowledge_supersede`, `knowledge_contradict`, `knowledge_resolve`; integration test of two agents replacing one version; collaboration profile check relaxed to a third of the memory tools (11 003 bytes) | `8a7975a` |
+| 2026-12-02 | Phase 4 measured (§13): one new version per round and no branch with up to 100 agents at once; supersede linear in the line (6.5 ms at 1 000 versions) | `8a7975a` |
+| 2026-12-02 | **Phase 4 done**; pushed (Phase 3 CI and Installers green on `7b13b62`) | `8a7975a` |
