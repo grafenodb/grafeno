@@ -1153,4 +1153,5 @@ model in the engine; compatibility kept.
 | 2026-12-02 | **Phase 4 done**; pushed (Phase 3 CI and Installers green on `7b13b62`) | `8a7975a` |
 | 2026-12-02 | Phase 5: `grafeno::ChangeEvent` on change log entries (`WriteTx::annotate_node`, `annotate_edge`); task, knowledge and agent transitions say what they did; `collab::events` (sync with filters, cursors kept per reader, snapshot on a gap), 5 unit tests and one engine test | `a656197` |
 | 2026-12-02 | Phase 5: MCP `events_sync`; `events` filter on `/changes` (JSON and stream) and webhooks; periodic expiry sweep on the leader; integration test of a reconnecting agent (claims, completions and an expired lease, then nothing new); whole workspace passes (154 suites) | `30f1f3e` |
-| 2026-12-02 | Phase 5 measured (§13): 0 missing, 0 duplicated, 0 out of order with up to 100 agents and a reader coming and going; catching up costs what is read (0.15 ms for 100 events at 500 000 entries) | _this commit_ |
+| 2026-12-02 | Phase 5 measured (§13): 0 missing, 0 duplicated, 0 out of order with up to 100 agents and a reader coming and going; catching up costs what is read (0.15 ms for 100 events at 500 000 entries) | `bfda4b7` |
+| 2026-12-02 | **Phase 5 done**; pushed (Phase 4 CI and Installers green on `a263c72`) | `bfda4b7` |
