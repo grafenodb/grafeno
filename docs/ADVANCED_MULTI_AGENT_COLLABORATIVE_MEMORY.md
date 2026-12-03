@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory), 7 (MCP and tokens) and 8 (distributed consistency and recovery) and 9 (real integration) on 2026-12-03; Phase 10 (documentation and stabilization) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory), 7 (MCP and tokens), 8 (distributed consistency and recovery), 9 (real integration) and 10 (documentation and stabilization) on 2026-12-03: the initiative is complete.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -1166,11 +1166,65 @@ What was confirmed as it is:
   not ask the CLI to report its lease, so it renewed with an empty one
   and was refused `not_holder`, as it should be.
 
-### Phase 10 — Documentation and stabilization
+### Phase 10 — Documentation and stabilization — **done 2026-12-03**
 
 Tasks: technical docs, MCP reference, HTTP contracts, examples,
 compatibility notes, results, limits, SDK and Studio preparation.
 Acceptance: docs match the code; CHANGELOG; CI green.
+
+What was done:
+
+- **A guide**, [docs/collaboration.md](collaboration.md): setting up a
+  shared server with a key per agent, the profiles and what each offers,
+  the `[collaboration]` settings (by file, by `grafeno config set`, by
+  GQ), an agent's session, tasks and every refusal code, resources,
+  knowledge by version and contradictions, events and cursors, the
+  palace as shared space, spending fewer tokens (from Phase 9's
+  measurements), clusters, limits and compatibility. Each claim was
+  checked against the code (rights of `task_cancel`, `task_depend` and
+  `task_unblock`, refusal codes, which side of a contradiction is
+  `first`).
+- **MCP reference** (`crates/grafeno-server/README.md`): the profiles and
+  `lean`, `detail: "brief"`, the collaboration tools pointing to the
+  guide, `palace_enter`'s tasks, contradictions and `known`.
+- **HTTP contract**: `?profile=` on `GET /v1/{ns}/tools`, `?events=` on
+  `/changes`, `events` on a webhook, the tools route on a cluster (the
+  README still said it refused there). `GET /v1/about` now lists four
+  capabilities that were missing: `collaboration`, `tools.profiles`,
+  `changes.events`, `cluster.tools`. The API contract says an addition
+  shows up as a capability, and Phases 1–8 had added these without one,
+  so an SDK or Studio could not tell an engine that has them from one
+  that does not. The contract test checks each is documented.
+- **An example**, `examples/two_agents.rs`: two agents claim one task at
+  once (one holds it), the holder checkpoints and hands off, the other
+  resumes from the checkpoint and completes, the old lease is refused,
+  and a reader catches up from its cursor; it checks what it prints.
+- **Stabilization**: four tool descriptions carried runs of 17 spaces
+  (a string broken across lines without a continuation), sent on every
+  `tools/list`; fixed, and a test walks every tool definition for them.
+  Settings by command: a test sets and checks `collaboration.*` with
+  `grafeno config set`.
+- **CHANGELOG**: the Unreleased section names the guide, the new
+  capabilities and the fixes.
+
+SDK and Studio preparation (the engine's side is done; the work in
+their repositories is their own):
+
+- The TypeScript SDK already runs every tool with `callTool` and `tool`,
+  and checks capabilities. What it lacks: `tools({ profile })`,
+  `changes({ events })`, `events` on webhooks, and typed helpers for the
+  collaboration tools (`agentStart`, `claimTask`, `renewTask`,
+  `checkpointTask`, `endTask`, `eventsSync`, `knowledgeGet`,
+  `knowledgeSupersede`), all behind the `collaboration` capability. Its
+  `tool()` reads `structuredContent`; over HTTP the tools answer with it
+  (the route uses no `lean`), so nothing breaks.
+- Grafeno Studio: views of agents present, tasks with their owner,
+  lease, fence and history, open contradictions with both sides, and an
+  events feed filtered by `?events=`; behind the `collaboration`
+  capability, so it keeps working with engines of 0.7.
+- Both can rely on: API version 1 unchanged, every addition announced as
+  a capability, refusals as answers (`{ok: false, error}`) not HTTP
+  errors, compact answers parseable from the text.
 
 ## 12. Testing
 
@@ -1616,6 +1670,25 @@ verifiable token measurements; concurrency and performance benchmarks;
 no unjustified regression; can be disabled; no external services; no AI
 model in the engine; compatibility kept.
 
+Where each stands at the end (2026-12-03):
+
+| Criterion | Evidence |
+| --- | --- |
+| Shared knowledge, replacement without losing history | Phase 4 tests; scenario G (§11, Phase 9) |
+| Contradictions never lost silently | Phase 4 tests; scenario H, after two fixes found by it |
+| Atomic leases, no duplicate leases, expired leases cannot modify | Phase 2 and 3 measurements (0 duplicate owners up to 1 000 agents); Phase 8 cluster runs; scenarios A–E, K |
+| Renew, release, hand off and recover tasks; continuation from checkpoints | Phases 2, 3, 6; scenarios B, C, F, K; `examples/two_agents.rs` |
+| Shared resource coordination | Phase 3 (0 files held twice); scenario J |
+| Incremental changes | Phase 5 (0 missing, duplicated or out of order); scenarios G, I |
+| Permissions on every interface | Phases 1 and 2 (agents bound to their principal; GQ, REST and batches refuse collaboration records); rights by namespace on the tools |
+| The palace as shared space | Phase 6; scenario L |
+| MCP tools working with the available CLI agents | Phase 9: three CLIs of three providers, scenarios A–L |
+| Verifiable token measurements | Phases 7 and 9, estimated and measured apart; with these CLIs, the turns' cost rules the measured input (§13, Phase 9) |
+| Concurrency and performance benchmarks; no unjustified regression | §13, per phase and the final run of Phase 9 |
+| Can be disabled | `[collaboration] enabled = false`: tools neither listed nor run (tested) |
+| No external services; no AI model in the engine | nothing added beyond the engine's own dependencies |
+| Compatibility kept | default MCP listing unchanged, HTTP API version 1, every addition a capability (Phase 10), replication format 9 refused until every member reads it |
+
 ## 15. Progress
 
 | Date | Step | Commit |
@@ -1665,4 +1738,8 @@ model in the engine; compatibility kept.
 | 2026-12-03 | Phase 9: K (server restarted mid-lease) and L (collaborative palace) pass; L confirmed knowledge is deduplicated by `name`, not by text | — |
 | 2026-12-03 | Phase 9: token benchmark (strategies A, B, C, C with `batch`, three CLIs, measured and estimated apart) found a batch releasing a task after its checkpoint failed: `batch` stops at the first error by default | `8c47dfa` |
 | 2026-12-03 | Phase 9 measured (§13): Grafeno's answers 156–267 tokens a session against 3 250 for full context, but the CLIs' measured input is ruled by their turns; final deterministic run, every guarantee holds | — |
-| 2026-12-03 | **Phase 9 done**; pushed (Phase 8 CI and Installers green on `de26946`) | — |
+| 2026-12-03 | **Phase 9 done**; pushed (Phase 8 CI and Installers green on `de26946`) | `4caf541` |
+| 2026-12-03 | Phase 10: four tool descriptions carried runs of spaces sent on every `tools/list`; fixed, with a test over every tool definition | `34a7984` |
+| 2026-12-03 | Phase 10: capabilities `collaboration`, `tools.profiles`, `changes.events`, `cluster.tools` in `/v1/about` (missing since Phases 1–8); HTTP and MCP reference in the server README (it still said the tools route refused on a cluster) | `c4cfd9e` |
+| 2026-12-03 | Phase 10: guide [docs/collaboration.md](collaboration.md), `examples/two_agents.rs`, `collaboration.*` set by command (test), CHANGELOG; whole `grafeno-server` suite and the docs names test pass | `3c0a382` |
+| 2026-12-03 | **Phase 10 done**; the initiative is complete; pushed (Phase 9 CI and Installers green on `4caf541`) | — |
