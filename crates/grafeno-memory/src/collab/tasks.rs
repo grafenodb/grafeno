@@ -172,6 +172,8 @@ pub enum Event {
     Reserved,
     /// Resources given back under the lease.
     Freed,
+    /// Its holder saved where the work stands.
+    Checkpointed,
 }
 
 impl Event {
@@ -192,6 +194,7 @@ impl Event {
             Event::DependencyMet => "dependency_met",
             Event::Reserved => "reserved",
             Event::Freed => "freed",
+            Event::Checkpointed => "checkpointed",
         }
     }
 }
@@ -260,6 +263,9 @@ pub struct Task {
     /// Handed off: kept for one agent until a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<Offer>,
+    /// The room of the memory palace the work belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<NodeId>,
 }
 
 /// A task another depends on.
@@ -346,6 +352,9 @@ pub struct NewTask {
     /// Resources a claim takes with the lease.
     #[serde(default)]
     pub resources: Vec<Need>,
+    /// The room of the memory palace the work belongs to (it must be one).
+    #[serde(default)]
+    pub room: Option<NodeId>,
 }
 
 /// One entry of a task's history.
@@ -486,6 +495,9 @@ fn projection(task: &Task) -> serde_json::Map<String, Value> {
         "resources".into(),
         json!(task.held.iter().map(|need| &need.key).collect::<Vec<_>>()),
     );
+    if let Some(room) = task.room {
+        props.insert("room".into(), json!(room));
+    }
     props.insert(
         "offered_to".into(),
         task.offer
@@ -634,6 +646,13 @@ pub fn create(tx: &mut WriteTx, ns: &str, account: &str, new: &NewTask) -> Resul
         )));
     }
     let resources = resources::normalize(&new.resources)?;
+    if let Some(room) = new.room
+        && !tx
+            .node(ns, room)?
+            .is_some_and(|node| node.has_label(crate::palace::ROOM))
+    {
+        return Err(Error::Invalid(format!("{room} is not a room of a palace")));
+    }
     if load::<Task>(tx, ns, kinds::TASK, &new.key)?.is_some() {
         return Err(Error::Conflict(format!("task {:?} exists", new.key)));
     }
@@ -680,8 +699,12 @@ pub fn create(tx: &mut WriteTx, ns: &str, account: &str, new: &NewTask) -> Resul
         resources,
         held: Vec::new(),
         offer: None,
+        room: new.room,
     };
     save(tx, ns, &mut task, Event::Created, now, Step::default())?;
+    if let Some(room) = task.room {
+        tx.put_state(ns, kinds::ROOM, &room_key(room, &task.key), &[])?;
+    }
     for (dependency, target) in task.depends_on.clone().iter().zip(targets) {
         link(tx, ns, &task, dependency, target)?;
     }
@@ -1723,6 +1746,139 @@ pub fn expire_due(tx: &mut WriteTx, ns: &str, now: Timestamp, limit: usize) -> R
         }
     }
     Ok(expired)
+}
+
+fn room_key(room: NodeId, task: &str) -> String {
+    format!("{room}{SEP}{task}")
+}
+
+/// Up to `limit` tasks of the room `room` with the statuses in `statuses`
+/// at `now` (all when empty), in key order.
+pub fn in_room(
+    read: &ReadTx,
+    ns: &str,
+    room: NodeId,
+    statuses: &[Status],
+    limit: usize,
+    now: Timestamp,
+) -> Result<Vec<Task>> {
+    let mut out = Vec::new();
+    let prefix = format!("{room}{SEP}");
+    let mut start = prefix.clone();
+    'pages: loop {
+        let page = read.state_range(ns, kinds::ROOM, &start, 256)?;
+        let Some((last, _)) = page.last() else { break };
+        start = format!("{last}\u{0}");
+        for (entry, _) in &page {
+            let Some(key) = entry.strip_prefix(&prefix) else {
+                break 'pages;
+            };
+            if let Some(task) = load::<Task>(read, ns, kinds::TASK, key)?
+                && (statuses.is_empty() || statuses.contains(&task.status_at(now)))
+            {
+                out.push(task);
+                if out.len() >= limit {
+                    break 'pages;
+                }
+            }
+        }
+        if page.len() < 256 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Saves where the work on `key` stands, by the holder of its lease: a
+/// checkpoint of the task (its `task` is the task's key) with the lease,
+/// session and agent filled in, which the task then points at. Refused,
+/// with nothing written, to anyone but the live lease's holder.
+pub fn checkpoint(
+    tx: &mut WriteTx,
+    ns: &str,
+    key: &str,
+    holder: &Holder,
+    mut new: crate::checkpoint::NewCheckpoint,
+    now: Timestamp,
+) -> Result<std::result::Result<(Done, NodeId), Refusal>> {
+    let mut task = load_task(tx, ns, key)?;
+    if let Some(refused) = check_holder(&task, holder, now) {
+        return Ok(Err(refused));
+    }
+    let lease = task.lease.clone().expect("checked");
+    new.task = task.key.clone();
+    new.work = Some(task.key.clone());
+    new.lease = Some(lease.id.clone());
+    new.session = Some(lease.session.clone());
+    new.agent = Some(lease.agent.clone());
+    if new.room.is_none() {
+        new.room = task.room;
+    }
+    let id = crate::checkpoint::save_checkpoint(tx, ns, new)?;
+    let id_text = id.to_string();
+    task.checkpoint = Some(id_text.clone());
+    task.version += 1;
+    save(
+        tx,
+        ns,
+        &mut task,
+        Event::Checkpointed,
+        now,
+        Step {
+            agent: Some(&lease.agent),
+            fence: Some(lease.fence),
+            checkpoint: Some(&id_text),
+            other: None,
+        },
+    )?;
+    Ok(Ok((Done { task, again: false }, id)))
+}
+
+/// What an agent needs to go on with a task: the task, its latest
+/// checkpoint (the one it points at, else the latest saved for it), and
+/// the end of its history.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Resumed {
+    pub task: Task,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<crate::checkpoint::Checkpoint>,
+    pub history: Vec<HistoryEntry>,
+}
+
+/// The task `key` as another agent takes it up: see [`Resumed`]; the
+/// last `history` events of its history.
+pub fn resume(read: &ReadTx, ns: &str, key: &str, history_len: usize) -> Result<Resumed> {
+    let task = load_task(read, ns, key)?;
+    let pointed = task
+        .checkpoint
+        .as_deref()
+        .and_then(crate::checkpoint::parse_node)
+        .map(|id| crate::checkpoint::checkpoint(read, ns, id))
+        .transpose()?
+        .flatten();
+    let checkpoint = match pointed {
+        Some(found) => Some(found),
+        None => crate::checkpoint::resume(
+            read,
+            ns,
+            &crate::checkpoint::ResumeQuery {
+                task: Some(task.key.clone()),
+                ..Default::default()
+            },
+        )?,
+    };
+    let history = self::history(
+        read,
+        ns,
+        key,
+        task.events.saturating_sub(history_len as u64),
+        history_len,
+    )?;
+    Ok(Resumed {
+        task,
+        checkpoint,
+        history,
+    })
 }
 
 /// When the next lease of the namespace runs out, if any is held.

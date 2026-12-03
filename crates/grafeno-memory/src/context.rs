@@ -99,6 +99,51 @@ pub struct ContextOptions {
     /// Pack each item next to those it is related to, so that what goes
     /// together reads together; otherwise in score order.
     pub group: bool,
+    /// Give each item its version (`v`, its place in its line of
+    /// `supersedes` facts), for a differential context later.
+    pub versions: bool,
+    /// What the reader already holds, by id and version: such an item is
+    /// left out (listed in `Context::known`) while it is that version, the
+    /// current one, and was not changed after `known_cursor`.
+    pub known: std::collections::HashMap<NodeId, u64>,
+    /// The change log's position when the reader got what it holds (a
+    /// previous context's `cursor`): an item changed in place after it is
+    /// sent again. Without it, or when the log no longer holds what came
+    /// after it, or more than [`KNOWN_SCAN`] entries came after it, nothing
+    /// is taken as held.
+    pub known_cursor: Option<u64>,
+}
+
+/// At most this many entries of the change log read to find what changed
+/// since a reader's `known_cursor`.
+pub const KNOWN_SCAN: usize = 10_000;
+
+/// The nodes changed after `cursor`, or `None` when that cannot be told
+/// (the log pruned past it, or too much came after it).
+fn changed_since(read: &ReadTx, ns: &str, cursor: u64) -> Result<Option<HashSet<NodeId>>> {
+    let mut changed = HashSet::new();
+    let mut at = cursor;
+    let mut read_entries = 0;
+    loop {
+        let page = read.changes(ns, at, 1_000)?;
+        if page.gap {
+            return Ok(None);
+        }
+        for change in &page.changes {
+            changed.extend(change.node);
+            changed.extend(change.from);
+            changed.extend(change.to);
+        }
+        read_entries += page.changes.len();
+        let next = page.next(at);
+        if next >= page.last || page.changes.is_empty() {
+            return Ok(Some(changed));
+        }
+        if read_entries >= KNOWN_SCAN {
+            return Ok(None);
+        }
+        at = next;
+    }
 }
 
 /// The share of common words past which the tools take two items for one.
@@ -122,6 +167,9 @@ impl ContextOptions {
             redundancy: None,
             skip: 0,
             group: false,
+            versions: false,
+            known: std::collections::HashMap::new(),
+            known_cursor: None,
         }
     }
 }
@@ -141,6 +189,9 @@ pub struct ContextItem {
     /// heading says so, so that it is not read as current.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub superseded_by: Vec<NodeId>,
+    /// Its version, when asked for (`ContextOptions::versions`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -170,6 +221,10 @@ pub struct Context {
     /// Whether `tokens` is an estimate ([`estimate_tokens`]) rather than a
     /// count by the model's own tokenizer, passed in `count_tokens`.
     pub tokens_estimated: bool,
+    /// Items left out because the reader holds them as they are
+    /// (`ContextOptions::known`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<NodeId>,
 }
 
 /// `nodes` in score order, each followed by those it is related to (and
@@ -295,7 +350,34 @@ fn add_items(
     }
     // The words of what is packed, to leave out what repeats it.
     let mut packed: Vec<(NodeId, HashSet<String>)> = Vec::new();
+    let now = grafeno::Timestamp::now();
+    // What changed since the reader got what it holds; nothing is held
+    // when that cannot be told.
+    let changed = match options.known_cursor {
+        Some(cursor) if !options.known.is_empty() => changed_since(read, ns, cursor)?,
+        _ => None,
+    };
     for (node, score) in &nodes {
+        // Its version, when asked for: what the reader holds is not sent.
+        let mut v = None;
+        if options.versions || !options.known.is_empty() {
+            // Records that have no versions (collaboration, palace) have none.
+            if let Ok(at) = crate::collab::knowledge::version(read, ns, node.id, now) {
+                let unchanged = changed
+                    .as_ref()
+                    .is_some_and(|changed| !changed.contains(&node.id));
+                if options.known.get(&node.id) == Some(&at.version) && at.is_current() && unchanged
+                {
+                    context.known.push(node.id);
+                    // What repeats it is not sent either: the reader has it.
+                    if options.redundancy.is_some() {
+                        packed.push((node.id, words(&item_body(read, ns, node)?)));
+                    }
+                    continue;
+                }
+                v = Some(at.version);
+            }
+        }
         let mut text = item_body(read, ns, node)?;
         // Compared with what was packed, not with what did not fit.
         let mine = options.redundancy.map(|_| words(&text));
@@ -383,6 +465,7 @@ fn add_items(
             sources: node.sources.clone(),
             truncated,
             superseded_by,
+            v: v.filter(|_| options.versions),
         });
         if let Some(mine) = mine {
             packed.push((node.id, mine));

@@ -6,7 +6,16 @@
 //! the files touched. It follows the task's previous checkpoint
 //! ([`FOLLOWS`]), points at the node the task is about ([`ABOUT`]) and
 //! notes the change log's position, so [`resume`] can say what was written
-//! since.
+//! since. For work shared by agents it can also say which task of
+//! collaborative memory it is (`work`), under which lease and session,
+//! in which room of the palace, at which commit, how the tests stood and
+//! what blocks it: enough for another agent to go on from it alone.
+//!
+//! Checkpoints are found through two indexes in the namespace's `state`
+//! (by task, and by the node or room they are about), newest first, so a
+//! lookup reads one task's checkpoints, not all of them. A namespace's
+//! checkpoints saved before the indexes existed are indexed by the first
+//! checkpoint saved after; until then lookups read them all, as before.
 
 use grafeno::{
     Direction, EdgeFilter, NewEdge, NewNode, Node, NodeId, ReadTx, Result, Timestamp, WriteTx,
@@ -38,6 +47,19 @@ pub struct NewCheckpoint {
     pub agent: Option<String>,
     /// The namespace's change log position when it was saved.
     pub change: u64,
+    /// The task of collaborative memory it is the checkpoint of (its key).
+    pub work: Option<String>,
+    /// The lease and session it was saved under.
+    pub lease: Option<String>,
+    pub session: Option<String>,
+    /// The room of the palace the work is in.
+    pub room: Option<NodeId>,
+    /// The commit the work stands at.
+    pub commit: Option<String>,
+    /// How the tests stood ("cargo test: 154 passed").
+    pub tests: Vec<String>,
+    /// What stops the work.
+    pub blockers: Vec<String>,
 }
 
 /// A saved checkpoint.
@@ -59,6 +81,20 @@ pub struct Checkpoint {
     /// The checkpoint before it in the same task.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<NodeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<NodeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
 }
 
 /// Tasks match by their words, whatever the case and spacing.
@@ -89,7 +125,15 @@ fn of_node(node: &Node, about: Option<NodeId>, previous: Option<NodeId>) -> Chec
             .unwrap_or_default()
             .to_owned()
     };
+    let optional = |key: &str| node.prop(key).and_then(Value::as_str).map(str::to_owned);
     Checkpoint {
+        work: optional("work"),
+        lease: optional("lease"),
+        session: optional("session"),
+        room: optional("room").and_then(|room| parse_node(&room)),
+        commit: optional("commit"),
+        tests: strings(node, "tests"),
+        blockers: strings(node, "blockers"),
         id: node.id,
         task: text("task"),
         summary: text("summary"),
@@ -116,33 +160,103 @@ fn render(new: &NewCheckpoint) -> String {
         ("Next", &new.next),
         ("Decisions", &new.decisions),
         ("Files", &new.files),
+        ("Tests", &new.tests),
+        ("Blockers", &new.blockers),
     ] {
         if !items.is_empty() {
             out.push_str(&format!("\n{title}: {}", items.join("; ")));
         }
     }
+    if let Some(commit) = &new.commit {
+        out.push_str(&format!("\nCommit: {commit}"));
+    }
     out
 }
 
-/// The latest checkpoint of `task` in `tx` (any agent's), by time then id.
-fn latest_in_tx(tx: &WriteTx, ns: &str, key: &str) -> Result<Option<Node>> {
-    let mut best: Option<Node> = None;
+/// `state` kinds of the indexes: `task prefix, newest first, id` and
+/// `about prefix, newest first, id` → empty; and whether the namespace's
+/// checkpoints are all indexed (`""` → `1`).
+pub(crate) const BY_TASK: &str = "checkpoint.task";
+pub(crate) const BY_ABOUT: &str = "checkpoint.about";
+const INDEXED: &str = "checkpoint.indexed";
+
+/// A task's entries: its key with its length first, so that no key's
+/// entries are a prefix of another's.
+fn task_prefix(key: &str) -> String {
+    format!("{}:{key}\u{1f}", key.len())
+}
+
+fn about_prefix(id: NodeId) -> String {
+    format!("{id}\u{1f}")
+}
+
+/// Newest first, then the greatest id first (as [`resume`] has always
+/// chosen between checkpoints saved at the same instant).
+fn entry(prefix: &str, at: Timestamp, id: NodeId) -> String {
+    let newest_first = (i64::MAX as i128 - at.as_micros() as i128) as u64;
+    let greatest_first = u128::MAX - id.as_u128();
+    format!("{prefix}{newest_first:020}\u{1f}{greatest_first:032x}")
+}
+
+fn entry_id(entry: &str) -> Option<NodeId> {
+    let inverted = u128::from_str_radix(entry.rsplit('\u{1f}').next()?, 16).ok()?;
+    Some(NodeId::from_u128(u128::MAX - inverted))
+}
+
+/// Puts a checkpoint node in the indexes.
+fn index(tx: &mut WriteTx, ns: &str, node: &Node, about: Option<NodeId>) -> Result<()> {
+    if let Some(key) = node.prop("task_key").and_then(Value::as_str) {
+        let task = entry(&task_prefix(key), node.created_at, node.id);
+        tx.put_state(ns, BY_TASK, &task, &[])?;
+    }
+    let room = node
+        .prop("room")
+        .and_then(Value::as_str)
+        .and_then(parse_node);
+    for target in about
+        .into_iter()
+        .chain(room.filter(|room| Some(*room) != about))
+    {
+        let key = entry(&about_prefix(target), node.created_at, node.id);
+        tx.put_state(ns, BY_ABOUT, &key, &[])?;
+    }
+    Ok(())
+}
+
+/// Indexes the checkpoints saved before the indexes existed, once.
+fn ensure_indexed(tx: &mut WriteTx, ns: &str) -> Result<()> {
+    if tx.state(ns, INDEXED, "")?.is_some() {
+        return Ok(());
+    }
     let mut after = None;
     loop {
         let page = tx.nodes_page(ns, Some(CHECKPOINT), after, 1_000)?;
         let Some(last) = page.last() else { break };
         after = Some(last.id);
         for node in page {
-            if node.prop("task_key").and_then(Value::as_str) == Some(key)
-                && best
-                    .as_ref()
-                    .is_none_or(|best| (node.created_at, node.id) > (best.created_at, best.id))
-            {
-                best = Some(node);
-            }
+            let about = tx
+                .neighbor_ids(ns, node.id, Direction::Out, &EdgeFilter::any().label(ABOUT))?
+                .first()
+                .map(|(_, other)| *other);
+            index(tx, ns, &node, about)?;
         }
     }
-    Ok(best)
+    tx.put_state(ns, INDEXED, "", b"1")
+}
+
+/// The latest checkpoint of `task` in `tx` (any agent's), by time then id.
+fn latest_in_tx(tx: &WriteTx, ns: &str, key: &str) -> Result<Option<Node>> {
+    for (entry, _) in tx.state_entries(ns, BY_TASK, &task_prefix(key), 16)? {
+        // An entry of a checkpoint deleted or changed since is passed over.
+        if let Some(id) = entry_id(&entry)
+            && let Some(node) = tx.node(ns, id)?
+            && node.has_label(CHECKPOINT)
+            && node.prop("task_key").and_then(Value::as_str) == Some(key)
+        {
+            return Ok(Some(node));
+        }
+    }
+    Ok(None)
 }
 
 /// Saves a checkpoint, after the task's latest one.
@@ -151,6 +265,7 @@ pub fn save_checkpoint(tx: &mut WriteTx, ns: &str, new: NewCheckpoint) -> Result
     if key.is_empty() {
         return Err(grafeno::Error::Invalid("a checkpoint needs a task".into()));
     }
+    ensure_indexed(tx, ns)?;
     let previous = latest_in_tx(tx, ns, &key)?.map(|node| node.id);
     let mut node = NewNode::new(CHECKPOINT)
         .prop("task", new.task.clone())
@@ -162,10 +277,30 @@ pub fn save_checkpoint(tx: &mut WriteTx, ns: &str, new: NewCheckpoint) -> Result
         .prop("files", json!(new.files))
         .prop("change", new.change)
         .text(render(&new));
-    if let Some(agent) = &new.agent {
-        node = node.prop("agent", agent.clone());
+    for (key, value) in [
+        ("agent", &new.agent),
+        ("work", &new.work),
+        ("lease", &new.lease),
+        ("session", &new.session),
+        ("commit", &new.commit),
+    ] {
+        if let Some(value) = value {
+            node = node.prop(key, value.clone());
+        }
+    }
+    if let Some(room) = new.room {
+        node = node.prop("room", room.to_string());
+    }
+    if !new.tests.is_empty() {
+        node = node.prop("tests", json!(new.tests));
+    }
+    if !new.blockers.is_empty() {
+        node = node.prop("blockers", json!(new.blockers));
     }
     let id = tx.create_node(ns, node)?;
+    if let Some(saved) = tx.node(ns, id)? {
+        index(tx, ns, &saved, new.about)?;
+    }
     if let Some(previous) = previous {
         tx.create_edge(ns, NewEdge::new(id, FOLLOWS, previous))?;
     }
@@ -194,8 +329,83 @@ pub struct ResumeQuery {
     pub agent: Option<String>,
 }
 
+/// The checkpoint `id`, if it is one.
+pub fn checkpoint(read: &ReadTx, ns: &str, id: NodeId) -> Result<Option<Checkpoint>> {
+    let Some(node) = read.node(ns, id)?.filter(|node| node.has_label(CHECKPOINT)) else {
+        return Ok(None);
+    };
+    let about = target(read, ns, id, ABOUT)?;
+    let previous = target(read, ns, id, FOLLOWS)?;
+    Ok(Some(of_node(&node, about, previous)))
+}
+
+/// Whether a checkpoint passes the query's filters.
+fn fits(node: &Node, checkpoint: &Checkpoint, key: Option<&str>, query: &ResumeQuery) -> bool {
+    key.is_none_or(|key| node.prop("task_key").and_then(Value::as_str) == Some(key))
+        && query
+            .agent
+            .as_deref()
+            .is_none_or(|agent| checkpoint.agent.as_deref() == Some(agent))
+        && query
+            .about
+            .is_none_or(|about| checkpoint.about == Some(about) || checkpoint.room == Some(about))
+}
+
+/// Up to `limit` checkpoints that match, newest first, through an index
+/// (`None` when the namespace's checkpoints are not indexed yet, or the
+/// query names neither a task nor what they are about).
+fn indexed(
+    read: &ReadTx,
+    ns: &str,
+    query: &ResumeQuery,
+    limit: usize,
+) -> Result<Option<Vec<Checkpoint>>> {
+    let key = query.task.as_deref().map(task_key);
+    let (kind, prefix) = match (&key, query.about) {
+        (Some(key), _) => (BY_TASK, task_prefix(key)),
+        (None, Some(about)) => (BY_ABOUT, about_prefix(about)),
+        (None, None) => return Ok(None),
+    };
+    if read.state(ns, INDEXED, "")?.is_none() {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    let mut start = prefix.clone();
+    'pages: loop {
+        let page = read.state_range(ns, kind, &start, 256)?;
+        let Some((last, _)) = page.last() else { break };
+        start = format!("{last}\u{0}");
+        for (entry, _) in &page {
+            if !entry.starts_with(&prefix) {
+                break 'pages;
+            }
+            let Some(id) = entry_id(entry) else { continue };
+            let Some(node) = read.node(ns, id)?.filter(|node| node.has_label(CHECKPOINT)) else {
+                continue;
+            };
+            let about = target(read, ns, id, ABOUT)?;
+            let previous = target(read, ns, id, FOLLOWS)?;
+            let checkpoint = of_node(&node, about, previous);
+            if fits(&node, &checkpoint, key.as_deref(), query) {
+                found.push(checkpoint);
+                if found.len() >= limit {
+                    break 'pages;
+                }
+            }
+        }
+        if page.len() < 256 {
+            break;
+        }
+    }
+    Ok(Some(found))
+}
+
 /// Every checkpoint that matches, newest first.
 pub fn checkpoints(read: &ReadTx, ns: &str, query: &ResumeQuery) -> Result<Vec<Checkpoint>> {
+    if let Some(mut found) = indexed(read, ns, query, usize::MAX)? {
+        found.sort_by_key(|checkpoint| std::cmp::Reverse((checkpoint.at, checkpoint.id)));
+        return Ok(found);
+    }
     let key = query.task.as_deref().map(task_key);
     let mut found = Vec::new();
     let mut after = None;
@@ -218,11 +428,11 @@ pub fn checkpoints(read: &ReadTx, ns: &str, query: &ResumeQuery) -> Result<Vec<C
                 continue;
             }
             let about = target(read, ns, node.id, ABOUT)?;
-            if query.about.is_some() && about != query.about {
-                continue;
-            }
             let previous = target(read, ns, node.id, FOLLOWS)?;
-            found.push(of_node(&node, about, previous));
+            let checkpoint = of_node(&node, about, previous);
+            if fits(&node, &checkpoint, key.as_deref(), query) {
+                found.push(checkpoint);
+            }
         }
     }
     found.sort_by_key(|checkpoint| std::cmp::Reverse((checkpoint.at, checkpoint.id)));
@@ -231,6 +441,9 @@ pub fn checkpoints(read: &ReadTx, ns: &str, query: &ResumeQuery) -> Result<Vec<C
 
 /// The latest checkpoint that matches.
 pub fn resume(read: &ReadTx, ns: &str, query: &ResumeQuery) -> Result<Option<Checkpoint>> {
+    if let Some(found) = indexed(read, ns, query, 1)? {
+        return Ok(found.into_iter().next());
+    }
     Ok(checkpoints(read, ns, query)?.into_iter().next())
 }
 
@@ -241,4 +454,9 @@ pub fn tasks(read: &ReadTx, ns: &str, query: &ResumeQuery) -> Result<Vec<Checkpo
         .into_iter()
         .filter(|checkpoint| seen.insert(task_key(&checkpoint.task)))
         .collect())
+}
+
+/// A node id written as text, if it is one.
+pub(crate) fn parse_node(text: &str) -> Option<NodeId> {
+    text.parse::<uuid::Uuid>().ok().map(NodeId::from)
 }

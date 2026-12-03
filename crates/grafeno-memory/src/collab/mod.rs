@@ -59,6 +59,8 @@ pub(crate) mod kinds {
     /// `rank (priority, inverted), 0x1f, created (offset), 0x1f, task key`
     /// → task key: the tasks that can be claimed, best first.
     pub const READY: &str = "collab.ready";
+    /// `room id, 0x1f, task key` → empty: the tasks of a room.
+    pub const ROOM: &str = "collab.task.room";
     /// `dependency key, 0x1f, task key` → empty: who depends on a task.
     pub const DEPENDENT: &str = "collab.task.dependent";
     /// `resource key` → [`super::resources::Resource`].

@@ -1499,10 +1499,18 @@ pub struct Entered {
     /// The latest checkpoint about the room, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Checkpoint>,
+    /// The open tasks of collaborative memory in the room.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<crate::collab::Task>,
+    /// Open contradictions among the memories packed: (fact, one, other).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<(grafeno::EdgeId, NodeId, NodeId)>,
 }
 
-/// Enters a room: its loci, its memories packed into a token budget, and
-/// where the work in it was left (the latest checkpoint about the room).
+/// Enters a room: its loci, its memories packed into a token budget, where
+/// the work in it was left (the latest checkpoint about the room), the
+/// open tasks of collaborative memory in it, and the contradictions still
+/// open among the memories packed.
 pub fn enter(read: &ReadTx, ns: &str, room: NodeId, options: &EnterOptions) -> Result<Entered> {
     let node = expect(read, ns, room, ROOM)?;
     let palace = parent(read, ns, room, HAS_ROOM, PALACE)?;
@@ -1544,12 +1552,43 @@ pub fn enter(read: &ReadTx, ns: &str, room: NodeId, options: &EnterOptions) -> R
             ..ResumeQuery::default()
         },
     )?;
+    let tasks = crate::collab::tasks::in_room(
+        read,
+        ns,
+        room,
+        &[
+            crate::collab::Status::Pending,
+            crate::collab::Status::Reserved,
+            crate::collab::Status::InProgress,
+            crate::collab::Status::Blocked,
+        ],
+        50,
+        now,
+    )?;
+    let mut conflicts = Vec::new();
+    let mut told = HashSet::new();
+    for item in &context.items {
+        for (edge, other) in read.neighbor_ids(
+            ns,
+            item.node,
+            Direction::Both,
+            &EdgeFilter::any()
+                .label(crate::knowledge::CONTRADICTS)
+                .valid_at(now),
+        )? {
+            if told.insert(edge) {
+                conflicts.push((edge, item.node, other));
+            }
+        }
+    }
     Ok(Entered {
         palace: palace.as_ref().map(|palace| palace.id),
         palace_name: palace.as_ref().map(name_of),
         room: map,
         context,
         checkpoint,
+        tasks,
+        conflicts,
     })
 }
 

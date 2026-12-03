@@ -4,6 +4,10 @@
 //! Grafeno finds the candidates and applies the changes; deciding what is a
 //! duplicate and writing summaries is the agent's (or a person's) job, so the
 //! engine stays independent of any language model.
+//!
+//! Coordination state is never a candidate ([`Coordination`]): records
+//! kept by collaborative memory (agents, tasks), the checkpoints work is
+//! resumed from, and memories with a contradiction still open.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -14,6 +18,48 @@ use grafeno::{
 use serde::Serialize;
 
 use crate::recall::ARCHIVED;
+
+/// What maintenance leaves alone, whatever its strength or age: records
+/// kept by collaborative memory (marked [`grafeno::PROTECTED`]), the
+/// checkpoints in use (the latest of each task: what the work is resumed
+/// from) and memories with an open contradiction (archiving one would
+/// settle it silently).
+#[derive(Clone, Debug, Default)]
+pub struct Coordination {
+    checkpoints: HashSet<NodeId>,
+}
+
+impl Coordination {
+    /// The checkpoints in use in the namespace.
+    pub fn of(read: &ReadTx, ns: &str) -> Result<Self> {
+        let checkpoints =
+            crate::checkpoint::tasks(read, ns, &crate::checkpoint::ResumeQuery::default())?
+                .into_iter()
+                .map(|checkpoint| checkpoint.id)
+                .collect();
+        Ok(Self { checkpoints })
+    }
+
+    /// A protected record or a checkpoint in use (no read needed).
+    pub fn guards(&self, node: &Node) -> bool {
+        node.props.contains_key(grafeno::PROTECTED) || self.checkpoints.contains(&node.id)
+    }
+
+    /// [`Coordination::guards`], or a memory with an open contradiction.
+    pub fn keeps(&self, read: &ReadTx, ns: &str, node: &Node, now: Timestamp) -> Result<bool> {
+        Ok(self.guards(node)
+            || !read
+                .neighbor_ids(
+                    ns,
+                    node.id,
+                    Direction::Both,
+                    &EdgeFilter::any()
+                        .label(crate::knowledge::CONTRADICTS)
+                        .valid_at(now),
+                )?
+                .is_empty())
+    }
+}
 
 /// The edge label that marks two nodes as known to be different: duplicate
 /// detection does not propose them again.
@@ -182,10 +228,15 @@ pub fn find_duplicates(
     ns: &str,
     options: &DuplicateOptions,
 ) -> Result<Vec<Duplicate>> {
+    let coordination = Coordination::of(read, ns)?;
     let nodes: Vec<Node> = read
         .nodes_page(ns, options.label.as_deref(), None, usize::MAX)?
         .into_iter()
-        .filter(|node| !node.has_label(ARCHIVED) && !crate::palace::is_structure(node))
+        .filter(|node| {
+            !node.has_label(ARCHIVED)
+                && !crate::palace::is_structure(node)
+                && !coordination.guards(node)
+        })
         .collect();
     let by_id: HashMap<NodeId, &Node> = nodes.iter().map(|node| (node.id, node)).collect();
     let names: HashMap<NodeId, BTreeSet<String>> =
@@ -387,8 +438,9 @@ pub struct WeakMemory {
 
 /// Memories whose strength (importance decayed since the last access, see
 /// [`MemoryState::strength`]) is below the threshold, weakest first.
-/// Archived ones are left out.
+/// Archived ones and coordination state ([`Coordination`]) are left out.
 pub fn weak_memories(read: &ReadTx, ns: &str, options: &DecayOptions) -> Result<Vec<WeakMemory>> {
+    let coordination = Coordination::of(read, ns)?;
     let mut out = Vec::new();
     for node in read.nodes_page(ns, None, None, usize::MAX)? {
         if node.has_label(ARCHIVED)
@@ -400,7 +452,7 @@ pub fn weak_memories(read: &ReadTx, ns: &str, options: &DecayOptions) -> Result<
         }
         let memory = read.memory(ns, &node)?;
         let strength = memory.strength(options.now, options.half_life_secs);
-        if strength < options.threshold {
+        if strength < options.threshold && !coordination.keeps(read, ns, &node, options.now)? {
             out.push(WeakMemory {
                 node,
                 strength,
@@ -478,11 +530,12 @@ pub fn consolidation_groups(
             .any(|label| node.has_label(label))
     };
     let cutoff = options.now.as_micros() - options.older_than_secs.saturating_mul(1_000_000);
+    let coordination = Coordination::of(read, ns)?;
     let mut groups: HashMap<NodeId, Vec<Node>> = HashMap::new();
     let mut entities: HashMap<NodeId, Node> = HashMap::new();
     for label in &options.memory_labels {
         for node in read.nodes_page(ns, Some(label), None, usize::MAX)? {
-            if node.has_label(ARCHIVED) {
+            if node.has_label(ARCHIVED) || coordination.keeps(read, ns, &node, options.now)? {
                 continue;
             }
             let state = read.memory(ns, &node)?;
@@ -671,6 +724,7 @@ fn words_of(text: &str) -> HashSet<String> {
 /// but not the same text. Listed for an agent to judge, most alike first;
 /// nothing is archived or changed.
 pub fn superseded(read: &ReadTx, ns: &str, options: &SupersededOptions) -> Result<Vec<Superseded>> {
+    let coordination = Coordination::of(read, ns)?;
     let is_memory = |node: &Node| {
         options
             .memory_labels
@@ -678,6 +732,7 @@ pub fn superseded(read: &ReadTx, ns: &str, options: &SupersededOptions) -> Resul
             .any(|label| node.has_label(label))
             && !node.has_label(ARCHIVED)
             && !crate::palace::is_structure(node)
+            && !coordination.guards(node)
     };
     // The memories about each entity.
     let mut about: HashMap<NodeId, Vec<Node>> = HashMap::new();

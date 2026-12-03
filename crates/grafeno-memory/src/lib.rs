@@ -63,7 +63,7 @@ pub use knowledge::{
     RELATIONS, Record, duplicate_facts, justify, verify,
 };
 pub use maintenance::{
-    ConsolidationGroup, ConsolidationOptions, DISTINCT_FROM, DecayOptions, Duplicate,
+    ConsolidationGroup, ConsolidationOptions, Coordination, DISTINCT_FROM, DecayOptions, Duplicate,
     DuplicateOptions, Summary, Superseded, SupersededOptions, UndoneSummary, WeakMemory, archive,
     consolidation_groups, find_duplicates, superseded, undo_summary, weak_memories, write_summary,
 };
