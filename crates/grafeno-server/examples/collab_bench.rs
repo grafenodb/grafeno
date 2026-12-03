@@ -89,7 +89,15 @@ fn exposure() {
     println!("## tools/list per profile");
     println!("| Profile | Tools | Bytes | ~Tokens (bytes/4) |");
     println!("| --- | ---: | ---: | ---: |");
-    for profile in ["memory", "collaboration", "all"] {
+    for profile in [
+        "memory",
+        "core",
+        "admin",
+        "collaboration",
+        "worker",
+        "core,worker",
+        "all",
+    ] {
         let (profiles, _) = Profiles::parse(&[profile.to_owned()]).unwrap();
         let server =
             McpServer::new(Grafeno::in_memory().unwrap(), NS.into()).with_profiles(profiles);
@@ -754,6 +762,9 @@ fn main() {
     }
     if only.is_none() || only.as_deref() == Some("6") {
         phase_six();
+    }
+    if only.is_none() || only.as_deref() == Some("7") {
+        phase_seven();
     }
 }
 
@@ -1513,4 +1524,181 @@ fn phase_three(max: usize) {
     for agents in [1, 10, 50, 100].into_iter().filter(|n| *n <= max) {
         contended(agents);
     }
+}
+
+/// A server of these profiles, as `builder`.
+fn profiled(db: &Arc<Grafeno>, collab: &Arc<Collaboration>, profiles: &str) -> McpServer {
+    let (profiles, _) = Profiles::parse(&[profiles.to_owned()]).unwrap();
+    server(db, collab, "builder").with_profiles(profiles)
+}
+
+/// Bytes of a whole `tools/call` result (text, structured content and
+/// flags), as the client receives it.
+fn envelope(server: &McpServer, tool: &str, arguments: serde_json::Value) -> usize {
+    let out = server.call(tool, arguments).unwrap();
+    assert_ne!(out["isError"], json!(true), "{tool}: {out}");
+    serde_json::to_string(&out).unwrap().len()
+}
+
+fn phase_seven() {
+    let (db, path) = temp_db("tokens");
+    let collab = Arc::new(Collaboration::default());
+    let full = profiled(&db, &collab, "all");
+    let lean = profiled(&db, &collab, "all,lean");
+    full.call("palace_create", json!({ "name": "Grafeno" }))
+        .unwrap();
+    let room = full
+        .call(
+            "palace_create_room",
+            json!({ "palace": "Grafeno", "name": "Release" }),
+        )
+        .unwrap()["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 0..30 {
+        let memory = full.call("remember", json!({ "text": varied(i) })).unwrap();
+        full.call(
+            "palace_anchor",
+            json!({ "memory": memory["structuredContent"]["id"], "room": room }),
+        )
+        .unwrap();
+    }
+    for i in 0..20 {
+        full.call(
+            "task_create",
+            json!({ "id": format!("task-{i:02}"), "title": format!("Task number {i}"), "priority": i % 3 }),
+        )
+        .unwrap();
+    }
+    let since = full.call("changes", json!({})).unwrap()["structuredContent"]["last"]
+        .as_u64()
+        .unwrap()
+        - 20;
+    println!("\n## Answers: whole tools/call results, ~tokens (bytes / 4)");
+    println!("| Answer | Full | Lean | Brief | Brief and lean |");
+    println!("| --- | ---: | ---: | ---: | ---: |");
+    let cases = [
+        (
+            "recall (10 results)",
+            "recall",
+            json!({ "query": "decision keep measure owner" }),
+            true,
+        ),
+        (
+            "context (budget 1 500)",
+            "context",
+            json!({ "query": "decision keep measure owner" }),
+            false,
+        ),
+        (
+            "palace_enter (30 memories, budget 1 500)",
+            "palace_enter",
+            json!({ "room": room }),
+            true,
+        ),
+        (
+            "changes (20 entries)",
+            "changes",
+            json!({ "since": since, "limit": 20 }),
+            true,
+        ),
+        ("resume", "resume", json!({}), false),
+        ("task_list (20 tasks)", "task_list", json!({}), false),
+        (
+            "events_sync (20 events)",
+            "events_sync",
+            json!({ "cursor": since }),
+            false,
+        ),
+    ];
+    for (label, tool, arguments, detailed) in cases {
+        let a = envelope(&full, tool, arguments.clone());
+        let b = envelope(&lean, tool, arguments.clone());
+        let (c, d) = if detailed {
+            let mut brief = arguments.clone();
+            brief["detail"] = json!("brief");
+            (
+                (envelope(&full, tool, brief.clone()) / 4).to_string(),
+                (envelope(&lean, tool, brief) / 4).to_string(),
+            )
+        } else {
+            ("-".into(), "-".into())
+        };
+        println!("| {label} | {} | {} | {c} | {d} |", a / 4, b / 4);
+    }
+
+    // Starting work: four calls, or agent_start.
+    let rounds = 50;
+    let mut separate = (0usize, 0.0f64);
+    let mut combined = (0usize, 0.0f64);
+    for i in 0..rounds {
+        let agent = format!("agent-{i}");
+        let worker = profiled(&db, &collab, "all,lean");
+        let start = Instant::now();
+        let mut bytes = envelope(&worker, "agent_register", json!({ "agent_id": agent }));
+        bytes += envelope(
+            &worker,
+            "task_list",
+            json!({ "status": ["reserved", "in_progress"] }),
+        );
+        bytes += envelope(&worker, "task_list", json!({ "ready": true, "limit": 5 }));
+        bytes += envelope(&worker, "events_sync", json!({ "limit": 1 }));
+        separate.0 += bytes;
+        separate.1 += start.elapsed().as_secs_f64() * 1_000.0;
+        let start = Instant::now();
+        combined.0 += envelope(
+            &worker,
+            "agent_start",
+            json!({ "agent_id": format!("{agent}-b") }),
+        );
+        combined.1 += start.elapsed().as_secs_f64() * 1_000.0;
+    }
+    println!("\n## Starting work ({rounds} agents, lean answers)");
+    println!("| Way | Calls | ~Tokens of answers | ms |");
+    println!("| --- | ---: | ---: | ---: |");
+    println!(
+        "| agent_register, task_list ×2, events_sync | 4 | {} | {:.2} |",
+        separate.0 / rounds / 4,
+        separate.1 / rounds as f64
+    );
+    println!(
+        "| agent_start | 1 | {} | {:.2} |",
+        combined.0 / rounds / 4,
+        combined.1 / rounds as f64
+    );
+
+    // Twenty memories: twenty calls, or one batch.
+    let calls: Vec<serde_json::Value> = (0..20)
+        .map(|i| json!({ "tool": "remember", "arguments": { "text": format!("Batch memory {i}: {}", varied(100 + i)) } }))
+        .collect();
+    let start = Instant::now();
+    let mut bytes = 0;
+    let mut sent = 0;
+    for call in &calls {
+        sent += serde_json::to_string(&call["arguments"]).unwrap().len();
+        bytes += envelope(&lean, "remember", call["arguments"].clone());
+    }
+    let one_by_one = start.elapsed().as_secs_f64() * 1_000.0;
+    let arguments = json!({ "calls": calls });
+    let start = Instant::now();
+    let batched = envelope(&lean, "batch", arguments.clone());
+    let batch_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    println!("\n## Twenty memories (lean answers)");
+    println!("| Way | Calls | ~Tokens sent | ~Tokens of answers | ms |");
+    println!("| --- | ---: | ---: | ---: | ---: |");
+    println!(
+        "| remember ×20 | 20 | {} | {} | {one_by_one:.2} |",
+        sent / 4,
+        bytes / 4
+    );
+    println!(
+        "| batch | 1 | {} | {batched} | {batch_ms:.2} |",
+        serde_json::to_string(&arguments).unwrap().len() / 4,
+        batched = batched / 4
+    );
+    drop(full);
+    drop(lean);
+    drop(db);
+    let _ = std::fs::remove_file(path);
 }

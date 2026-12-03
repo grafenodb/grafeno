@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory) on 2026-12-03; Phase 7 (MCP and tokens) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence), 2 (task leasing), 3 (task graph and resources), 4 (knowledge synchronization) and 5 (event distribution) done on 2026-12-02, 6 (collective working memory) and 7 (MCP and tokens) on 2026-12-03; Phase 8 (distributed consistency and recovery) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -923,13 +923,75 @@ index for GQ-written checkpoints. Exposure grew: `context`,
 → 43 893 bytes, +2.5 %), and the collaboration profile has 22 tools,
 13 538 bytes (~3 380 tokens): Phase 7 is about exactly this.
 
-### Phase 7 — MCP and tokens
+### Phase 7 — MCP and tokens — **done 2026-12-03**
 
 Tasks: profiles (D9), compact answers (D10), budgets on content and
 envelope, progressive detail, combined entry tool, batch operations,
 measured tool exposure.
 Acceptance: the tokens of the initial tool exposure per profile and of
 each answer measured against the baseline; text-only clients work.
+
+What was built:
+
+- **Profiles (D9, complete)**: besides `memory` (the default, every
+  memory tool as before), `collaboration`, `all` and `read-only`:
+  `core` (14 memory tools an agent at work uses: context, recall,
+  remember, relate, update, forget, get_node, checkpoint, resume,
+  changes, feedback, palace_map, palace_enter, palace_anchor), `admin`
+  (14 that look after the memory: maintain, merge, undo_merge,
+  consolidate, summarize_communities, set_summary, review,
+  resolve_review, find_matches, contradictions, overview, timeline,
+  forget_group, palace_review) and `worker` (14 collaboration tools an
+  agent taking tasks uses). Combinable (`core,worker`); a tool outside
+  them is refused with the profiles named, in `tools/call` and in a
+  batch alike. `read-only` alone no longer adds the memory tools by
+  itself: with no group named, `memory` is the default, which is the
+  same thing.
+- **Envelope budget (`lean`)**: a modifier profile. The answer's JSON is
+  sent once, compact, in the text, and `structuredContent` is left out
+  (the tools declare no `outputSchema`, so MCP does not require it).
+  Text-only clients read the same JSON; a client that reads
+  `structuredContent` should not ask for `lean`. About half the tokens
+  of every JSON answer (§13). A remote server's answers are made lean
+  by the local process.
+- **Progressive detail**: `recall`, `palace_enter` and `changes` take
+  `detail` (`full`, the default, or `brief`): ids, names, scores and
+  first lines; the room's map reduced to its name, memory count and
+  doors; changes as sequence, operation, record and event types. Brief
+  answers are compact. The other tools already answer compactly
+  (collaboration) or as text (`context`).
+- **Budgets on content**: `context`, `palace_enter` (`budget`),
+  `recall`, `task_list`, `events_sync` (`limit`) had them; the
+  differential context of Phase 6 is the other half.
+- **Combined entry tool `agent_start`**: registers the agent (or takes
+  up its session) and answers, in the same call, the tasks it holds
+  (with lease and fencing token, read from the leases, not by listing
+  every task), the claimable ones (`ready`, 5 by default) and how many
+  events wait after the cursor it keeps. One call instead of four.
+- **`batch`**: up to 50 tool calls in one, in order, each as if called
+  alone (profile, rights, namespace and read-only checked; its own
+  transaction; not atomic as a whole), with `stop_on_error` and a
+  default namespace. A batch cannot hold a batch. Offered by every
+  profile but `memory`, so the default listing is unchanged.
+- Tests (`tests/profiles.rs`, 5): profiles listed and refused, the
+  default listing unchanged; lean answers carry their JSON once and
+  parse from the text alone; brief answers smaller than two thirds of
+  the full ones; `agent_start` with held, ready and waiting events,
+  resumed with its session; a batch with errors, a refused tool, a
+  nested batch, `stop_on_error`, limits and a read-only server.
+
+Measured (§13): the default exposure is 44 268 bytes (+375 for the
+`detail` argument of three tools, +0.9 %); `core` is 46 % of it,
+`worker` 23 %, `core,worker` 68 %. `lean` halves answers; `brief` and
+`lean` together leave `palace_enter` at 31 % and `recall` at 27 % of
+their full answers. `agent_start` answers 181 tokens instead of 266 over
+four calls.
+
+Not done in Phase 7, on purpose: shorter descriptions in the default
+listing (they are what the default clients rely on; a smaller profile
+is the way to fewer tokens); `detail` on every tool (the others answer
+compactly already); an atomic batch (each call has its own transaction,
+as the tools do; atomic writes are the REST batch's).
 
 ### Phase 8 — Distributed consistency and recovery
 
@@ -1196,6 +1258,60 @@ then one memory edited in place:
 What is held is not sent again; what changed is, alone. What remains of
 `palace_enter` is the room's map and the answer's frame (Phase 7).
 
+### Phase 7 (`examples/collab_bench.rs -- 100 7`, 2026-12-03)
+
+Exposure (`tools/list`) per profile, against the baseline's 42 822 bytes
+for every client:
+
+| Profile | Tools | Bytes | ~Tokens (bytes / 4) |
+| --- | ---: | ---: | ---: |
+| memory (default) | 39 | 44 268 | 11 067 |
+| core | 15 | 20 225 | 5 056 |
+| admin | 15 | 10 703 | 2 675 |
+| collaboration | 24 | 15 073 | 3 768 |
+| worker | 15 | 10 282 | 2 570 |
+| core,worker | 29 | 29 929 | 7 482 |
+| all | 63 | 59 340 | 14 835 |
+
+(`batch` counts in each profile but `memory`.) An agent that works on
+tasks and keeps memories (`core,worker`) is sent 7 482 tokens instead of
+the 14 835 of every tool.
+
+Whole `tools/call` results (text, structured content, flags), ~tokens:
+
+| Answer | Full | Lean | Brief | Brief and lean |
+| --- | ---: | ---: | ---: | ---: |
+| `recall` (10 results) | 2 221 | 965 | 1 135 | 589 |
+| `context` (budget 1 500) | 724 | 724 | - | - |
+| `palace_enter` (30 memories, budget 1 500) | 3 937 | 1 877 | 2 368 | 1 206 |
+| `changes` (20 entries) | 3 333 | 1 271 | 1 281 | 691 |
+| `resume` | 85 | 45 | - | - |
+| `task_list` (20 tasks) | 851 | 468 | - | - |
+| `events_sync` (20 events) | 1 642 | 886 | - | - |
+
+`context` answers text only (no structured copy), so `lean` changes
+nothing there. Against the baseline (§4.2), `palace_enter` with 30
+memories went from 14 903 bytes (~3 726 tokens) to ~1 206 tokens
+brief and lean, its frame now holding the room's tasks and conflicts.
+
+Starting work (50 agents, lean answers, means):
+
+| Way | Calls | ~Tokens of answers | ms |
+| --- | ---: | ---: | ---: |
+| `agent_register`, `task_list` ×2, `events_sync` | 4 | 266 | 2.16 |
+| `agent_start` | 1 | 181 | 2.09 |
+
+Twenty memories (lean answers):
+
+| Way | Calls | ~Tokens sent | ~Tokens of answers | ms |
+| --- | ---: | ---: | ---: | ---: |
+| `remember` ×20 | 20 | 751 | 670 | 49.50 |
+| `batch` | 1 | 919 | 542 | 39.21 |
+
+A batch sends more (each call names its tool) and gets back less; what
+it saves is model turns: twenty round trips through the model become
+one.
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -1244,3 +1360,6 @@ model in the engine; compatibility kept.
 | 2026-12-03 | Phase 6: MCP `task_checkpoint`, `task_resume`; `known` on `context` and `palace_enter`; `checkpoint` takes room, commit, tests, blockers; integration tests of a task taken up from its checkpoint and of a differential context; whole workspace passes (155 suites) | `68c08ea` |
 | 2026-12-03 | Phase 6 measured (§13): checkpoint lookup flat at 0.04 ms up to 50 000 (96 ms reading them all); `palace_enter` 2 542 → 201 tokens when nothing changed | `c073c8a` |
 | 2026-12-03 | **Phase 6 done**; pushed (Phase 5 CI and Installers green on `9ed55aa`) | `c073c8a` |
+| 2026-12-03 | Phase 7: profiles `core`, `admin`, `worker` and the `lean` modifier; `detail: "brief"` on `recall`, `palace_enter`, `changes`; `agent_start` (held tasks read from the leases, `tasks::held_by`); `batch` (up to 50 calls); `tests/profiles.rs` (5); whole workspace passes (156 suites) | `100bf0c` |
+| 2026-12-03 | Phase 7 measured (§13): default exposure 44 268 bytes (+0.9 %), `core` 46 %, `worker` 23 % of it; `lean` halves answers; `palace_enter` brief and lean 31 % of full; `agent_start` 1 call instead of 4 | `100bf0c` |
+| 2026-12-03 | **Phase 7 done**; pushed (Phase 6 Contribution checks green on `0ba3d64`) | — |
