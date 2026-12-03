@@ -1242,4 +1242,5 @@ model in the engine; compatibility kept.
 | 2026-12-02 | **Phase 5 done**; pushed (Phase 4 CI and Installers green on `a263c72`) | `bfda4b7` |
 | 2026-12-03 | Phase 6: extended checkpoints with indexes by task and by what they are about (F4); `collab::tasks::checkpoint` and `resume`; tasks in rooms; `palace_enter` open tasks and contradictions; differential context (`versions`, `known`, `known_cursor`); maintenance leaves coordination state alone (F6); 5 tests | `dc269c0` |
 | 2026-12-03 | Phase 6: MCP `task_checkpoint`, `task_resume`; `known` on `context` and `palace_enter`; `checkpoint` takes room, commit, tests, blockers; integration tests of a task taken up from its checkpoint and of a differential context; whole workspace passes (155 suites) | `68c08ea` |
-| 2026-12-03 | Phase 6 measured (§13): checkpoint lookup flat at 0.04 ms up to 50 000 (96 ms reading them all); `palace_enter` 2 542 → 201 tokens when nothing changed | _this commit_ |
+| 2026-12-03 | Phase 6 measured (§13): checkpoint lookup flat at 0.04 ms up to 50 000 (96 ms reading them all); `palace_enter` 2 542 → 201 tokens when nothing changed | `c073c8a` |
+| 2026-12-03 | **Phase 6 done**; pushed (Phase 5 CI and Installers green on `9ed55aa`) | `c073c8a` |
