@@ -25,6 +25,8 @@ pub(super) const TOOLS: &[&str] = &[
     "task_cancel",
     "task_depend",
     "task_unblock",
+    "task_checkpoint",
+    "task_resume",
     "resource_reserve",
     "resource_release",
     "knowledge_get",
@@ -45,6 +47,7 @@ pub(super) const WRITING: &[&str] = &[
     "task_cancel",
     "task_depend",
     "task_unblock",
+    "task_checkpoint",
     "resource_reserve",
     "resource_release",
     "knowledge_supersede",
@@ -205,6 +208,8 @@ impl McpServer {
             "task_cancel" => self.task_cancel(arguments),
             "task_depend" => self.task_depend(arguments),
             "task_unblock" => self.task_unblock(arguments),
+            "task_checkpoint" => self.task_checkpoint(arguments),
+            "task_resume" => self.task_resume(arguments),
             "resource_reserve" => self.resource_reserve(arguments),
             "resource_release" => self.resource_release(arguments),
             "knowledge_get" => self.knowledge_get(arguments),
@@ -1304,6 +1309,160 @@ impl McpServer {
     }
 }
 
+impl McpServer {
+    /// Saves where the work stands, by the lease's holder.
+    fn task_checkpoint(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            lease: String,
+            fence: u64,
+            summary: String,
+            #[serde(default)]
+            done: Vec<String>,
+            #[serde(default)]
+            next: Vec<String>,
+            #[serde(default)]
+            decisions: Vec<String>,
+            #[serde(default)]
+            files: Vec<String>,
+            #[serde(default)]
+            commit: Option<String>,
+            #[serde(default)]
+            tests: Vec<String>,
+            #[serde(default)]
+            blockers: Vec<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let holder = tasks::Holder {
+            account: &principal,
+            lease: &args.lease,
+            fence: args.fence,
+        };
+        let change = self
+            .db
+            .begin_read()
+            .and_then(|read| read.changes(&ns, 0, 0))
+            .map(|page| page.last)
+            .map_err(describe)?;
+        let new = grafeno_memory::NewCheckpoint {
+            summary: args.summary,
+            done: args.done,
+            next: args.next,
+            decisions: args.decisions,
+            files: args.files,
+            commit: args.commit,
+            tests: args.tests,
+            blockers: args.blockers,
+            change,
+            ..grafeno_memory::NewCheckpoint::default()
+        };
+        let outcome = self
+            .write(|tx| {
+                tasks::checkpoint(tx, &ns, &args.id, &holder, new.clone(), Timestamp::now())
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok((saved, id)) => {
+                let mut out = done(&saved);
+                out["checkpoint"] = json!(id);
+                out
+            }
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    /// What another agent needs to go on with a task.
+    fn task_resume(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            /// The checkpoint already held: not sent again if still the latest.
+            #[serde(default)]
+            known_checkpoint: Option<String>,
+            /// History events at the end (5).
+            #[serde(default)]
+            history: Option<usize>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let read = self.db.begin_read().map_err(describe)?;
+        let now = Timestamp::now();
+        let resumed = tasks::resume(&read, &ns, &args.id, args.history.unwrap_or(5).min(50))
+            .map_err(describe)?;
+        let task = &resumed.task;
+        let mut out = task_brief(task, now);
+        if let Some(description) = &task.description {
+            out["description"] = json!(description);
+        }
+        if let Some(reason) = &task.reason {
+            out["reason"] = json!(reason);
+        }
+        if let Some(last) = &task.last {
+            out["last"] = json!({ "agent": last.agent, "how": last.how.as_str() });
+        }
+        if !task.resources.is_empty() {
+            out["resources"] = needs(&task.resources);
+        }
+        if let Some(room) = task.room {
+            out["room"] = json!(room);
+        }
+        match &resumed.checkpoint {
+            Some(checkpoint)
+                if args.known_checkpoint.as_deref() == Some(checkpoint.id.to_string().as_str()) =>
+            {
+                out["checkpoint"] = json!({ "id": checkpoint.id, "unchanged": true });
+            }
+            Some(checkpoint) => {
+                let mut value = json!({
+                    "id": checkpoint.id, "at": checkpoint.at.iso(), "summary": checkpoint.summary,
+                });
+                for (key, items) in [
+                    ("done", &checkpoint.done),
+                    ("next", &checkpoint.next),
+                    ("decisions", &checkpoint.decisions),
+                    ("files", &checkpoint.files),
+                    ("tests", &checkpoint.tests),
+                    ("blockers", &checkpoint.blockers),
+                ] {
+                    if !items.is_empty() {
+                        value[key] = json!(items);
+                    }
+                }
+                for (key, text) in [("agent", &checkpoint.agent), ("commit", &checkpoint.commit)] {
+                    if let Some(text) = text {
+                        value[key] = json!(text);
+                    }
+                }
+                out["checkpoint"] = value;
+            }
+            None => {}
+        }
+        out["history"] = Value::Array(
+            resumed
+                .history
+                .iter()
+                .map(|entry| {
+                    let mut item = json!({ "event": entry.event.as_str(), "at": entry.at.iso() });
+                    if let Some(agent) = &entry.agent {
+                        item["agent"] = json!(agent);
+                    }
+                    item
+                })
+                .collect(),
+        );
+        Ok(ToolOutput::Compact(out))
+    }
+}
+
 /// The definitions of the collaboration tools: short descriptions,
 /// compact schemas.
 pub(super) fn definitions() -> Value {
@@ -1312,6 +1471,7 @@ pub(super) fn definitions() -> Value {
     let id = json!({ "type": "string", "description": "Task id." });
     let lease = json!({ "type": "string", "description": "Lease id from task_claim." });
     let fence = json!({ "type": "integer", "description": "Fencing token from task_claim." });
+    let strings = json!({ "type": "array", "items": { "type": "string" } });
     let seconds = json!({ "type": "integer", "minimum": 1, "description": "Lease length; the server bounds it." });
     let resources = json!({
         "type": "array",
@@ -1398,6 +1558,7 @@ pub(super) fn definitions() -> Value {
                         { "type": "object", "properties": { "task": { "type": "string" }, "optional": { "type": "boolean" } }, "required": ["task"] }
                     ] }, "description": "Task ids that must be completed first (optional ones only order)." },
                     "resources": resources.clone(),
+                    "room": { "type": "string", "description": "Id of the palace room the work belongs to." },
                     "namespace": namespace.clone()
                 },
                 "required": ["id", "title"]
@@ -1460,6 +1621,42 @@ pub(super) fn definitions() -> Value {
                     "namespace": namespace.clone()
                 },
                 "required": ["id", "lease", "fence"]
+            }
+        },
+        {
+            "name": "task_checkpoint",
+            "description": "Save where your task stands (holder only): enough for another agent to go on from it alone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(),
+                    "lease": lease.clone(),
+                    "fence": fence.clone(),
+                    "summary": { "type": "string" },
+                    "done": strings.clone(),
+                    "next": strings.clone(),
+                    "decisions": strings.clone(),
+                    "files": strings.clone(),
+                    "commit": { "type": "string" },
+                    "tests": strings.clone(),
+                    "blockers": strings.clone(),
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "lease", "fence", "summary"]
+            }
+        },
+        {
+            "name": "task_resume",
+            "description": "Take a task up: the task, its latest checkpoint (not again if known_checkpoint is still it) and its last events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(),
+                    "known_checkpoint": { "type": "string" },
+                    "history": { "type": "integer", "minimum": 0, "maximum": 50 },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id"]
             }
         },
         {

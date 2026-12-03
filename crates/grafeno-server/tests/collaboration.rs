@@ -49,6 +49,16 @@ fn call(server: &McpServer, name: &str, arguments: Value) -> Result<Value, Strin
     }
 }
 
+/// A tool's structured answer, compact or not, or its error text.
+fn answer(server: &McpServer, name: &str, arguments: Value) -> Result<Value, String> {
+    let out = server.call(name, arguments).unwrap();
+    if out["isError"] == json!(true) {
+        Err(out["content"][0]["text"].as_str().unwrap().to_owned())
+    } else {
+        Ok(out["structuredContent"].clone())
+    }
+}
+
 fn names(list: &Value) -> Vec<String> {
     list.as_array()
         .unwrap()
@@ -85,6 +95,8 @@ fn profiles_decide_which_tools_are_offered() {
             "task_list",
             "task_claim",
             "task_renew",
+            "task_checkpoint",
+            "task_resume",
             "task_end",
             "task_cancel",
             "task_depend",
@@ -342,7 +354,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 20);
+    assert_eq!(names(&listed["tools"]).len(), 22);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
@@ -970,4 +982,130 @@ fn a_reconnecting_agent_gets_exactly_what_it_missed_in_order() {
     assert_eq!(own["changes"][0]["type"], "agent.registered");
     // A wrong filter is an error.
     assert!(call(&tester, "events_sync", json!({ "entity": "nope" })).is_err());
+}
+
+#[test]
+fn another_agent_takes_a_task_up_from_its_checkpoint_over_mcp() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let builder = server(&db, &collab, "builder");
+    let tester = server(&db, &collab, "tester");
+    answer(&builder, "palace_create", json!({ "name": "Grafeno" })).unwrap();
+    let room = answer(
+        &builder,
+        "palace_create_room",
+        json!({ "palace": "Grafeno", "name": "Parser" }),
+    );
+    let room = room.unwrap()["id"].as_str().unwrap().to_owned();
+    call(
+        &builder,
+        "task_create",
+        json!({ "id": "parser", "title": "Rewrite the parser", "room": room }),
+    )
+    .unwrap();
+    let session = session_of(&builder, "builder");
+    let claimed = call(
+        &builder,
+        "task_claim",
+        json!({ "id": "parser", "session": session }),
+    )
+    .unwrap();
+    let saved = call(
+        &builder,
+        "task_checkpoint",
+        json!({ "id": "parser", "lease": claimed["lease"], "fence": claimed["fence"],
+                "summary": "Tokenizer done", "next": ["finish the grammar"],
+                "commit": "abc123", "tests": ["unit: 41 passed"] }),
+    )
+    .unwrap();
+    assert_eq!(saved["ok"], true);
+    // The room shows the open task.
+    let entered = answer(&tester, "palace_enter", json!({ "room": room })).unwrap();
+    assert_eq!(entered["tasks"][0]["id"], "parser");
+    assert_eq!(entered["tasks"][0]["owner"], "builder");
+    call(
+        &builder,
+        "task_end",
+        json!({ "id": "parser", "lease": claimed["lease"], "fence": claimed["fence"], "reason": "quota" }),
+    )
+    .unwrap();
+    // The tester knows only the task's id.
+    let resumed = call(&tester, "task_resume", json!({ "id": "parser" })).unwrap();
+    assert_eq!(resumed["status"], "pending");
+    assert_eq!(resumed["reason"], "quota");
+    assert_eq!(resumed["checkpoint"]["id"], saved["checkpoint"]);
+    assert_eq!(resumed["checkpoint"]["next"], json!(["finish the grammar"]));
+    assert_eq!(resumed["checkpoint"]["commit"], "abc123");
+    let events: Vec<&str> = resumed["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["created", "claimed", "checkpointed", "released"]);
+    // Asked again with the checkpoint it holds: not sent again.
+    let again = call(
+        &tester,
+        "task_resume",
+        json!({ "id": "parser", "known_checkpoint": saved["checkpoint"], "history": 0 }),
+    )
+    .unwrap();
+    assert_eq!(
+        again["checkpoint"],
+        json!({ "id": saved["checkpoint"], "unchanged": true })
+    );
+    assert!(
+        again.to_string().len() * 2 < resumed.to_string().len(),
+        "{again}"
+    );
+    // A stranger cannot write the task's checkpoint.
+    let stranger = call(
+        &tester,
+        "task_checkpoint",
+        json!({ "id": "parser", "lease": claimed["lease"], "fence": claimed["fence"], "summary": "x" }),
+    )
+    .unwrap();
+    assert_eq!(stranger["ok"], false);
+}
+
+#[test]
+fn a_differential_context_sends_only_what_changed() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let agent = server(&db, &collab, "builder");
+    for i in 0..8 {
+        answer(
+            &agent,
+            "remember",
+            json!({ "text": format!("Release decision {i}: ship the parser behind a flag number {i}") }),
+        )
+        .unwrap();
+    }
+    let first = call(
+        &agent,
+        "context",
+        json!({ "query": "release decision parser", "versions": true }),
+    )
+    .unwrap();
+    let held = first["v"].as_object().unwrap().clone();
+    assert!(held.len() >= 4, "{first}");
+    let again = call(
+        &agent,
+        "context",
+        json!({ "query": "release decision parser", "known": held, "known_cursor": first["cursor"] }),
+    )
+    .unwrap();
+    assert_eq!(again["known"].as_u64(), Some(held.len() as u64));
+    assert!(
+        again["tokens"].as_u64() < first["tokens"].as_u64(),
+        "{again}"
+    );
+    // Without the cursor, nothing is taken as held.
+    let blind = call(
+        &agent,
+        "context",
+        json!({ "query": "release decision parser", "known": held }),
+    )
+    .unwrap();
+    assert_eq!(blind["known"], 0);
 }

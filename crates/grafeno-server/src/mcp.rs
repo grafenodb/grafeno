@@ -822,6 +822,7 @@ impl McpServer {
     }
 
     fn context(&self, arguments: Value) -> ToolResult {
+        let (diff, arguments) = Differential::take(arguments)?;
         let args: QueryArgs = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
         let mut query = args.query(20)?;
@@ -833,12 +834,24 @@ impl McpServer {
         options.redundancy = Some(grafeno_memory::REDUNDANT);
         options.group = true;
         options.skip = args.skip;
+        diff.apply(&mut options)?;
         let read = self.db.begin_read().map_err(describe)?;
+        let cursor = read.changes(ns, 0, 0).map_err(describe)?.last;
         query.within = args.within(&read, ns)?;
         let context = context_for(&read, ns, &query, &options).map_err(describe)?;
         drop(read);
         let ids: Vec<NodeId> = context.items.iter().map(|item| item.node).collect();
         self.touch(ns, &ids)?;
+        if diff.active() {
+            return Ok(ToolOutput::Compact(Differential::answer(
+                &context,
+                cursor,
+                json!({
+                    "text": context.rendered.trim_end(),
+                    "tokens": context.tokens,
+                }),
+            )));
+        }
         Ok(ToolOutput::Text(if context.items.is_empty() {
             "No relevant memories found.".into()
         } else {
@@ -2168,10 +2181,24 @@ impl McpServer {
             #[serde(default)]
             agent: Option<String>,
             #[serde(default)]
+            room: Option<String>,
+            #[serde(default)]
+            commit: Option<String>,
+            #[serde(default)]
+            tests: Vec<String>,
+            #[serde(default)]
+            blockers: Vec<String>,
+            #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
+        let room = args
+            .room
+            .as_deref()
+            .map(parse_id)
+            .transpose()
+            .map_err(describe)?;
         let about = args
             .about
             .as_deref()
@@ -2197,15 +2224,17 @@ impl McpServer {
             about,
             agent,
             change,
+            room,
+            commit: args.commit,
+            tests: args.tests,
+            blockers: args.blockers,
+            ..grafeno_memory::NewCheckpoint::default()
         };
         let id = self
             .write(|tx| grafeno_memory::save_checkpoint(tx, ns, new))
             .map_err(describe)?;
         let read = self.db.begin_read().map_err(describe)?;
-        let saved = grafeno_memory::checkpoints(&read, ns, &grafeno_memory::ResumeQuery::default())
-            .map_err(describe)?
-            .into_iter()
-            .find(|checkpoint| checkpoint.id == id);
+        let saved = grafeno_memory::checkpoint::checkpoint(&read, ns, id).map_err(describe)?;
         Ok(ToolOutput::Json(json!({
             "id": id,
             "follows": saved.and_then(|checkpoint| checkpoint.previous),
@@ -3091,6 +3120,7 @@ impl McpServer {
     }
 
     fn palace_enter(&self, arguments: Value) -> ToolResult {
+        let (diff, arguments) = Differential::take(arguments)?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Args {
@@ -3113,6 +3143,9 @@ impl McpServer {
         // goes together is packed together.
         options.context.redundancy = Some(grafeno_memory::REDUNDANT);
         options.context.group = true;
+        diff.apply(&mut options.context)?;
+        let at = grafeno::Timestamp::now();
+        let cursor = read.changes(ns, 0, 0).map_err(describe)?.last;
         let entered = grafeno_memory::enter(&read, ns, room, &options).map_err(describe)?;
         drop(read);
         let ids: Vec<NodeId> = entered.context.items.iter().map(|item| item.node).collect();
@@ -3121,9 +3154,19 @@ impl McpServer {
             .context
             .items
             .iter()
-            .map(|item| json!({ "id": item.node, "name": item.name, "truncated": item.truncated }))
+            .map(|item| {
+                let mut memory =
+                    json!({ "id": item.node, "name": item.name, "truncated": item.truncated });
+                if let Some(v) = item.v {
+                    memory["v"] = json!(v);
+                }
+                memory
+            })
             .collect();
-        let left_out = entered.room.memories.saturating_sub(memories.len());
+        let left_out = entered
+            .room
+            .memories
+            .saturating_sub(memories.len() + entered.context.known.len());
         let mut output = json!({
             "palace": entered.palace.map(|id| json!({ "id": id, "name": entered.palace_name })),
             "room": entered.room,
@@ -3135,6 +3178,34 @@ impl McpServer {
             "left_out_as_repeats": entered.context.redundant.len(),
             "checkpoint": entered.checkpoint,
         });
+        if diff.active() {
+            output["cursor"] = json!(cursor);
+            output["known"] = json!(entered.context.known.len());
+        }
+        if !entered.tasks.is_empty() {
+            output["tasks"] = Value::Array(
+                entered
+                    .tasks
+                    .iter()
+                    .map(|task| {
+                        json!({
+                            "id": task.key, "title": task.title,
+                            "status": task.status_at(at).as_str(), "v": task.version,
+                            "owner": task.lease.as_ref().filter(|l| l.expires_at > at).map(|l| &l.agent),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if !entered.conflicts.is_empty() {
+            output["conflicts"] = Value::Array(
+                entered
+                    .conflicts
+                    .iter()
+                    .map(|(fact, a, b)| json!({ "conflict": fact, "between": [a, b] }))
+                    .collect(),
+            );
+        }
         if entered.checkpoint.is_none() {
             output["hint"] = json!(
                 "No checkpoint about this room. Before stopping, save one with `checkpoint` and \
@@ -3142,6 +3213,64 @@ impl McpServer {
             );
         }
         Ok(ToolOutput::Json(output))
+    }
+}
+
+/// A differential context (`context`, `palace_enter`): the versions of what
+/// is sent, and what the caller already holds left out.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Differential {
+    #[serde(default)]
+    versions: bool,
+    /// Memory id → the version held.
+    #[serde(default)]
+    known: std::collections::HashMap<String, u64>,
+    /// The `cursor` of the answer the caller got them from.
+    #[serde(default)]
+    known_cursor: Option<u64>,
+}
+
+impl Differential {
+    /// Takes its arguments out of a tool's.
+    fn take(mut arguments: Value) -> Result<(Self, Value), String> {
+        let mut mine = serde_json::Map::new();
+        if let Some(map) = arguments.as_object_mut() {
+            for key in ["versions", "known", "known_cursor"] {
+                if let Some(value) = map.remove(key) {
+                    mine.insert(key.into(), value);
+                }
+            }
+        }
+        Ok((parse_args(Value::Object(mine))?, arguments))
+    }
+
+    fn active(&self) -> bool {
+        self.versions || !self.known.is_empty()
+    }
+
+    fn apply(&self, options: &mut ContextOptions) -> Result<(), String> {
+        options.versions = self.active();
+        for (id, v) in &self.known {
+            options.known.insert(parse_id(id).map_err(describe)?, *v);
+        }
+        options.known_cursor = self.known_cursor;
+        Ok(())
+    }
+
+    /// `base` with `cursor` (the change log's position the context was read
+    /// at), the versions sent (`v`: id → version) and how many held items
+    /// were left out (`known`).
+    fn answer(context: &grafeno_memory::Context, cursor: u64, mut base: Value) -> Value {
+        let versions: serde_json::Map<String, Value> = context
+            .items
+            .iter()
+            .filter_map(|item| item.v.map(|v| (item.node.to_string(), json!(v))))
+            .collect();
+        base["cursor"] = json!(cursor);
+        base["v"] = Value::Object(versions);
+        base["known"] = json!(context.known.len());
+        base
     }
 }
 
@@ -3439,6 +3568,9 @@ fn tools() -> Value {
                     "palace": { "type": "string", "description": "Stay in this palace (its name or id): only the memories anchored in it, and what is `around` them. Meaning (`embedding`) still counts." },
                     "room": { "type": "string", "description": "Stay in this room: its id, its name with `palace`, or \"palace/room\"." },
                     "around": { "type": "integer", "minimum": 0, "description": "Relations from the palace's memories that still count as in it (1 by default, 0 for the anchored memories alone)." },
+                    "versions": { "type": "boolean", "description": "Answer {text, cursor, v: {id: version}, known} to send `known` next time." },
+                    "known": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "Memories you hold, id → v: left out while unchanged." },
+                    "known_cursor": { "type": "integer", "description": "The `cursor` of the answer you got them from." },
                     "namespace": namespace
                 },
                 "required": ["query"]
@@ -3872,6 +4004,10 @@ fn tools() -> Value {
                     "files": { "type": "array", "items": { "type": "string" }, "description": "Files or documents touched." },
                     "about": id("Id of the project or node the task is about."),
                     "agent": { "type": "string", "description": "Who saves it. Default: the name this server records writes as." },
+                    "room": id("Id of the palace room the work is in."),
+                    "commit": { "type": "string", "description": "The commit the work stands at." },
+                    "tests": { "type": "array", "items": { "type": "string" }, "description": "How the tests stand." },
+                    "blockers": { "type": "array", "items": { "type": "string" }, "description": "What stops the work." },
                     "namespace": namespace
                 },
                 "required": ["task", "summary"]
@@ -4084,13 +4220,16 @@ fn tools() -> Value {
             "description": "Rebuild the context of a room at the start of a session: its loci, \
                 its memories (the strongest first, those a newer memory supersedes after the \
                 rest and marked so) and the facts that connect them, as text within a token \
-                budget, and the latest checkpoint saved about the room.",
+                budget, the latest checkpoint saved about the room, its open tasks and open                 contradictions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "room": { "type": "string", "description": "The room: its name or its id." },
                     "palace": { "type": "string", "description": "The room's palace (name or id), needed when two palaces have a room of that name." },
                     "budget": { "type": "integer", "minimum": 50, "description": "Tokens for the memories and facts. Default: 1500." },
+                    "versions": { "type": "boolean", "description": "Give each memory its v, to send `known` next time." },
+                    "known": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "Memories you hold, id → v: left out while unchanged." },
+                    "known_cursor": { "type": "integer", "description": "The `cursor` of the answer you got them from." },
                     "namespace": namespace
                 },
                 "required": ["room"]
