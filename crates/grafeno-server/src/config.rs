@@ -89,6 +89,12 @@
 //! max_secs = 600         # rolled back at this age
 //! wait_secs = 5          # how long BEGIN waits for the writing one before
 //! max_open = 256
+//!
+//! [collaboration]        # several agents on one memory
+//! enabled = true         # false: the collaboration tools are off
+//! presence_secs = 60     # present this long after a heartbeat
+//! max_present = 10000    # sessions present at once per namespace
+//! max_sessions_per_agent = 16  # open at once; the oldest closes beyond
 //! ```
 
 use std::net::SocketAddr;
@@ -159,6 +165,12 @@ pub struct Config {
     /// Explicit transactions (16.4).
     #[serde(default, skip_serializing_if = "TransactionsConfig::is_empty")]
     pub transactions: TransactionsConfig,
+    /// Collaborative memory: agents, sessions, presence.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::collaboration::CollaborationConfig::is_empty"
+    )]
+    pub collaboration: crate::collaboration::CollaborationConfig,
     /// Membership of a cluster (phase 13.2); absent for a single server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::cluster::ClusterConfig>,

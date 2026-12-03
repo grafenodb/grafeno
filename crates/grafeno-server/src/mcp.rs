@@ -22,6 +22,8 @@ use serde_json::json;
 use crate::api::{TimeInput, parse_id};
 
 /// Supported protocol versions, newest first.
+mod collab_tools;
+
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "Grafeno is your long-term memory: a graph of nodes (memories, \
@@ -50,6 +52,69 @@ pub struct McpServer {
     remote: Option<Remote>,
     namespace: String,
     access: McpAccess,
+    /// The tools offered.
+    profiles: Profiles,
+    /// Collaborative memory's settings and the agents present (the HTTP
+    /// API's, when this server runs inside it).
+    collab: std::sync::Arc<crate::collaboration::Collaboration>,
+}
+
+/// Which groups of tools a server offers, so that an agent is not sent the
+/// definitions of tools it will not use. `memory` (the default) is every
+/// memory tool, as before profiles existed; `collaboration` the agents',
+/// tasks' and synchronization tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profiles {
+    pub memory: bool,
+    pub collaboration: bool,
+}
+
+impl Default for Profiles {
+    fn default() -> Self {
+        Self {
+            memory: true,
+            collaboration: false,
+        }
+    }
+}
+
+impl Profiles {
+    pub const ALL: Profiles = Profiles {
+        memory: true,
+        collaboration: true,
+    };
+
+    /// Reads a comma-separated list: `memory`, `collaboration`, `all`, and
+    /// `read-only` (the memory tools that read). Returns the profiles and
+    /// whether `read-only` was named.
+    pub fn parse(names: &[String]) -> Result<(Profiles, bool), String> {
+        let mut profiles = Profiles {
+            memory: false,
+            collaboration: false,
+        };
+        let mut read_only = false;
+        for name in names.iter().flat_map(|n| n.split(',')).map(str::trim) {
+            match name {
+                "" => {}
+                "memory" => profiles.memory = true,
+                "collaboration" => profiles.collaboration = true,
+                "all" => profiles = Profiles::ALL,
+                "read-only" => {
+                    profiles.memory = true;
+                    read_only = true;
+                }
+                other => {
+                    return Err(format!(
+                        "unknown tool profile {other:?}: memory, collaboration, all or read-only"
+                    ));
+                }
+            }
+        }
+        if !profiles.memory && !profiles.collaboration {
+            profiles = Profiles::default();
+        }
+        Ok((profiles, read_only))
+    }
 }
 
 /// What an agent connected over MCP may do. The process opens the database
@@ -105,7 +170,12 @@ const WRITING_TOOLS: &[&str] = &[
 
 /// Serves MCP on stdin and stdout until stdin closes.
 pub fn run(db: Grafeno, namespace: String, access: McpAccess) -> io::Result<()> {
-    run_shared(std::sync::Arc::new(db), namespace, access)
+    run_shared(
+        std::sync::Arc::new(db),
+        namespace,
+        access,
+        Profiles::default(),
+    )
 }
 
 /// [`run`] on a database this process also uses for something else: the
@@ -115,8 +185,11 @@ pub fn run_shared(
     db: std::sync::Arc<Grafeno>,
     namespace: String,
     access: McpAccess,
+    profiles: Profiles,
 ) -> io::Result<()> {
-    let server = McpServer::shared(db, namespace).with_access(access);
+    let server = McpServer::shared(db, namespace)
+        .with_access(access)
+        .with_profiles(profiles);
     eprintln!(
         "grafeno MCP server ready (namespace {:?}{}{})",
         server.namespace,
@@ -212,6 +285,9 @@ type ToolResult = Result<ToolOutput, String>;
 enum ToolOutput {
     /// Shown to the model as pretty JSON, and returned as structured content.
     Json(Value),
+    /// Shown as compact JSON (the collaboration tools), and returned as
+    /// structured content.
+    Compact(Value),
     Text(String),
 }
 
@@ -227,6 +303,8 @@ impl McpServer {
             remote: None,
             namespace,
             access: McpAccess::default(),
+            profiles: Profiles::default(),
+            collab: std::sync::Arc::default(),
         }
     }
 
@@ -245,6 +323,8 @@ impl McpServer {
             }),
             namespace,
             access: McpAccess::default(),
+            profiles: Profiles::default(),
+            collab: std::sync::Arc::default(),
         })
     }
 
@@ -262,6 +342,46 @@ impl McpServer {
     pub fn with_access(mut self, access: McpAccess) -> Self {
         self.access = access;
         self
+    }
+
+    /// Offers only the tools that read.
+    pub fn read_only(mut self) -> Self {
+        self.access.read_only = true;
+        self
+    }
+
+    /// The tools offered (by default the memory tools).
+    pub fn with_profiles(mut self, profiles: Profiles) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    /// Shares collaboration's settings and presence with the HTTP API.
+    pub fn with_collaboration(
+        mut self,
+        collab: std::sync::Arc<crate::collaboration::Collaboration>,
+    ) -> Self {
+        self.collab = collab;
+        self
+    }
+
+    /// Whether this server offers `name`: `Some(reason)` when it does not.
+    fn refused(&self, name: &str) -> Option<String> {
+        if collab_tools::TOOLS.contains(&name) {
+            if !self.profiles.collaboration {
+                return Some(format!(
+                    "{name} is in the collaboration profile, which this server does not offer"
+                ));
+            }
+            if !self.collab.settings.enabled {
+                return Some("collaboration is off on this server".into());
+            }
+        } else if !self.profiles.memory {
+            return Some(format!(
+                "{name} is not offered: this server offers the collaboration profile only"
+            ));
+        }
+        None
     }
 
     /// A write transaction made by this agent.
@@ -353,7 +473,15 @@ impl McpServer {
                 map.insert("namespace".into(), Value::String(target));
             }
         }
-        if self.access.read_only && WRITING_TOOLS.contains(&name) {
+        if let Some(reason) = self.refused(name) {
+            return Ok(json!({
+                "content": [{ "type": "text", "text": reason }],
+                "isError": true,
+            }));
+        }
+        if self.access.read_only
+            && (WRITING_TOOLS.contains(&name) || collab_tools::WRITING.contains(&name))
+        {
             return Ok(json!({
                 "content": [{ "type": "text", "text": format!("{name} writes, and this MCP server is read-only") }],
                 "isError": true,
@@ -413,11 +541,17 @@ impl McpServer {
             "palace_enter" => self.palace_enter(arguments),
             "palace_review" => self.palace_review(arguments),
             "palace_reflect" => self.palace_reflect(arguments),
+            name if collab_tools::TOOLS.contains(&name) => self.collab_tool(name, arguments),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
             Ok(ToolOutput::Json(value)) => json!({
                 "content": [{ "type": "text", "text": pretty(&value) }],
+                "structuredContent": value,
+                "isError": false,
+            }),
+            Ok(ToolOutput::Compact(value)) => json!({
+                "content": [{ "type": "text", "text": value.to_string() }],
                 "structuredContent": value,
                 "isError": false,
             }),
@@ -3160,18 +3294,25 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 impl McpServer {
     /// The tools this agent may call.
     fn tools(&self) -> Value {
-        let all = tools();
-        match all {
-            Value::Array(items) if self.access.read_only => Value::Array(
-                items
-                    .into_iter()
-                    .filter(|tool| {
-                        !WRITING_TOOLS.contains(&tool["name"].as_str().unwrap_or_default())
-                    })
-                    .collect(),
-            ),
-            other => other,
+        let mut items = Vec::new();
+        if self.profiles.memory
+            && let Value::Array(memory) = tools()
+        {
+            items.extend(memory);
         }
+        if self.profiles.collaboration
+            && self.collab.settings.enabled
+            && let Value::Array(collab) = collab_tools::definitions()
+        {
+            items.extend(collab);
+        }
+        if self.access.read_only {
+            items.retain(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                !WRITING_TOOLS.contains(&name) && !collab_tools::WRITING.contains(&name)
+            });
+        }
+        Value::Array(items)
     }
 }
 
@@ -4159,8 +4300,11 @@ pub fn run_remote(
     token: Option<String>,
     namespace: String,
     access: McpAccess,
+    profiles: Profiles,
 ) -> io::Result<()> {
-    let server = McpServer::remote(url, token, namespace)?.with_access(access);
+    let server = McpServer::remote(url, token, namespace)?
+        .with_access(access)
+        .with_profiles(profiles);
     eprintln!(
         "grafeno MCP server ready (namespace {:?}, on {url})",
         server.namespace

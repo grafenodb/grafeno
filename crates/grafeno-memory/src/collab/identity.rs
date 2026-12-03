@@ -157,15 +157,18 @@ pub(crate) fn store<T: Serialize>(
     key: &str,
     value: &T,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec(value).map_err(|error| Error::Serialization(error.to_string()))?;
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| Error::Serialization(error.to_string()))?;
     tx.put_state(ns, kind, key, &bytes)
 }
 
 fn check_text(what: &str, text: &Option<String>) -> Result<()> {
     match text {
-        Some(text) if text.len() > MAX_TEXT || text.chars().any(char::is_control) => Err(
-            Error::Invalid(format!("{what}: at most {MAX_TEXT} bytes, no control characters")),
-        ),
+        Some(text) if text.len() > MAX_TEXT || text.chars().any(char::is_control) => {
+            Err(Error::Invalid(format!(
+                "{what}: at most {MAX_TEXT} bytes, no control characters"
+            )))
+        }
         _ => Ok(()),
     }
 }
@@ -493,7 +496,11 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         assert_eq!(
-            session(&read, NS, &ids[0]).unwrap().unwrap().end_reason.as_deref(),
+            session(&read, NS, &ids[0])
+                .unwrap()
+                .unwrap()
+                .end_reason
+                .as_deref(),
             Some("evicted")
         );
         assert!(matches!(
@@ -505,10 +512,19 @@ mod tests {
             db.write(|tx| end_session(tx, NS, "bob", &ids[2], "done")),
             Err(Error::Forbidden(_))
         ));
-        assert!(db.write(|tx| end_session(tx, NS, "ana", &ids[2], "done")).unwrap());
-        assert!(!db.write(|tx| end_session(tx, NS, "ana", &ids[2], "done")).unwrap());
+        assert!(
+            db.write(|tx| end_session(tx, NS, "ana", &ids[2], "done"))
+                .unwrap()
+        );
+        assert!(
+            !db.write(|tx| end_session(tx, NS, "ana", &ids[2], "done"))
+                .unwrap()
+        );
         let read = db.begin_read().unwrap();
-        assert_eq!(agent(&read, NS, "a").unwrap().unwrap().sessions, [ids[1].clone()]);
+        assert_eq!(
+            agent(&read, NS, "a").unwrap().unwrap().sessions,
+            [ids[1].clone()]
+        );
         assert_eq!(agents(&read, NS, 10).unwrap().len(), 1);
     }
 

@@ -83,6 +83,8 @@ pub struct AppState {
     pub settings: Arc<Value>,
     /// Explicit transactions open across requests (16.4).
     pub transactions: Arc<crate::transactions::Transactions>,
+    /// Collaborative memory: settings and the agents present.
+    pub collaboration: Arc<crate::collaboration::Collaboration>,
     /// Which refusals reach the audit log, per source.
     pub audit_sampler: Arc<crate::audit::Sampler>,
     /// Room for refusals still being written to the audit log.
@@ -395,6 +397,7 @@ impl AppState {
             groups: Arc::default(),
             settings: Arc::new(json!({})),
             transactions: Arc::new(crate::transactions::Transactions::new(Default::default())),
+            collaboration: Arc::default(),
         }
     }
 
@@ -452,6 +455,15 @@ impl AppState {
         self.writer
             .cluster()
             .is_none_or(|node| node.status().role == "leader")
+    }
+
+    /// Collaborative memory's settings (`[collaboration]`).
+    pub fn with_collaboration(
+        mut self,
+        settings: crate::collaboration::CollaborationSettings,
+    ) -> Self {
+        self.collaboration = Arc::new(crate::collaboration::Collaboration::new(settings));
+        self
     }
 
     /// How long explicit transactions may live and wait (16.4).
@@ -5965,15 +5977,37 @@ fn tool_server(state: &AppState, ns: &str) -> ApiResult<crate::mcp::McpServer> {
         read_only: !writes_in(&caller, ns),
         actor: caller.actor(),
     };
-    Ok(crate::mcp::McpServer::shared(state.db.clone(), ns.to_owned()).with_access(access))
+    Ok(
+        crate::mcp::McpServer::shared(state.db.clone(), ns.to_owned())
+            .with_access(access)
+            .with_collaboration(state.collaboration.clone())
+            .with_profiles(crate::mcp::Profiles::ALL),
+    )
+}
+
+#[derive(Deserialize)]
+struct ToolsQuery {
+    /// Comma-separated profiles (`memory`, the default, `collaboration`,
+    /// `all`, `read-only`).
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 /// `GET /v1/{ns}/tools`: the memory tools the caller may use here.
 async fn memory_tools(
     State(state): State<AppState>,
     Path(ns): Path<String>,
+    Query(query): Query<ToolsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let server = tool_server(&state, &ns)?;
+    let names: Vec<String> = query.profile.into_iter().collect();
+    let (profiles, read_only) =
+        crate::mcp::Profiles::parse(&names).map_err(ApiError::bad_request)?;
+    let server = tool_server(&state, &ns)?.with_profiles(profiles);
+    let server = if read_only {
+        server.read_only()
+    } else {
+        server
+    };
     Ok(Json(json!({ "tools": server.tool_list() })))
 }
 

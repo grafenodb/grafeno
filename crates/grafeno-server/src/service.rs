@@ -48,6 +48,8 @@ pub struct ServerSettings {
     pub events: bool,
     /// Explicit transactions (16.4).
     pub transactions: crate::transactions::TransactionSettings,
+    /// Collaborative memory (`[collaboration]`).
+    pub collaboration: crate::collaboration::CollaborationSettings,
     /// How much of the audit log is kept (14.5).
     pub audit: grafeno::AuditRetention,
     /// Work that runs from the change log.
@@ -120,6 +122,7 @@ impl ServerSettings {
             changes: config.changes.retention(),
             events: config.events.enabled(),
             transactions: config.transactions.settings(),
+            collaboration: config.collaboration.settings(),
             audit: config.audit.retention(),
             background: config.background.clone(),
             maintenance: config.maintenance.effective(),
@@ -186,6 +189,12 @@ impl ServerSettings {
                 "wait_secs": self.transactions.wait.as_secs_f64(),
                 "max_open": self.transactions.max_open,
             },
+            "collaboration": {
+                "enabled": self.collaboration.enabled,
+                "presence_secs": self.collaboration.presence.ttl.as_secs(),
+                "max_present": self.collaboration.presence.max_per_namespace,
+                "max_sessions_per_agent": self.collaboration.max_sessions_per_agent,
+            },
             "changes": {
                 "enabled": self.changes.enabled,
                 "max_entries": self.changes.max_entries,
@@ -234,6 +243,7 @@ pub fn run(
         .with_background(settings.background.clone())
         .with_maintenance(settings.maintenance.clone())
         .with_transactions(settings.transactions)
+        .with_collaboration(settings.collaboration)
         .with_import_chunk(settings.import_chunk)
         .with_limits(settings.limits.clone())
         .with_max_requests(settings.max_requests)

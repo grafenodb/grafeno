@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phase 0 (audit and baseline) done on 2026-12-02; Phase 1 (identity and presence) next.**
+**Status: Phases 0 (audit and baseline) and 1 (identity and presence) done on 2026-12-02; Phase 2 (task leasing) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -46,8 +46,8 @@ Four points come before the rest:
 
 ## 1. Constraints
 
-- One engine: redb stays the only store. No Redis, Kafka, PostgreSQL or
-  any other mandatory external service; no second storage engine.
+- One engine: redb stays the only store. No external database, message
+  queue, cache or any other mandatory service; no second storage engine.
 - Reuse before building: nodes, edges, hyperedges, GQ, transactions, the
   group-commit writer, property indexes, BM25, HNSW, hybrid search, the
   change log, events, SSE, webhooks, accounts, keys, RBAC, namespaces,
@@ -348,6 +348,11 @@ stays out of the graph (D5).
   decisions in force) as weak memories.
 - **F7. Presence written to the graph would cost a durable write per
   heartbeat** (§4.2): presence must live in memory.
+- **F10. The memory tools over HTTP refuse to run on a cluster**
+  (`tool_server`: "the memory tools do not run on a cluster yet") and for
+  callers with per-label or per-record rights. Collaboration tools share
+  that path, so on a cluster they are reachable only once Phase 8 routes
+  tools through the leader.
 - **F9. Read-then-write claims are unsafe at any concurrency** (§4.2:
   789 duplicate owners for 200 tasks with 10 agents); one-transaction
   claims are safe at every scale measured (0 duplicates up to 1 000
@@ -508,7 +513,7 @@ initial benchmarks (§4), contracts (§8).
 Acceptance: every capability of the specification classified; the
 baseline measured and recorded; this document committed.
 
-### Phase 1 — Identity and presence
+### Phase 1 — Identity and presence — **done 2026-12-02**
 
 Tasks: `:Agent` identity bound to the authenticated account; sessions
 bound to the credential; declared capabilities; in-memory presence with
@@ -517,6 +522,54 @@ configurable expiry; `agent_register`, `agent_heartbeat`, `agent_list`,
 Acceptance: one agent, several sessions; an agent cannot register or act
 as another account's agent; a heartbeat writes nothing durable
 (measured); losing presence keeps identity and contributions; tests.
+
+What was built:
+
+- `grafeno-memory::collab::identity`: `register`, `agent`, `agents`,
+  `session`, `check_session`, `end_session`. The authoritative records
+  are in `state` (`collab.agent` by `agent_id`, `collab.session` by
+  session id); the `:Agent` node (`collab: "agent"`, `agent_id`,
+  `account`, provider, model, runtime, capabilities, `version`) is a
+  projection, recreated if deleted by hand. An agent is bound to the
+  principal that registered it: `account:<name>` for an authenticated
+  account (whatever key or session it uses), `as:<name>` for a local MCP
+  process started `--as`, `token` for the server's token. Sessions record
+  the credential (`key:<name>`, `session:<id>`) and what the agent
+  declared when they opened; at most `max_sessions_per_agent` (16) stay
+  open per agent, the oldest is closed (`evicted`) for a new one.
+- `grafeno-memory::collab::presence`: a bounded in-memory map per
+  namespace (`max_present`, 10 000), the server's monotonic clock, expiry
+  (`presence_secs`, 60) evaluated when read or written, nothing in the
+  background. A heartbeat of a present session takes no transaction; of
+  one not present (a restart) it reads the session record once.
+- `grafeno-server::collaboration`: `[collaboration]` settings
+  (`enabled`, `presence_secs`, `max_present`, `max_sessions_per_agent`;
+  settable with `grafeno config set collaboration.<key>`), and the
+  process's presence, shared by every request and by the MCP tools.
+- MCP tools (compact answers, D10): `agent_register` (also takes up an
+  open `session`), `agent_heartbeat`, `agent_list` (present sessions, or
+  `all` registered agents), `agent_disconnect`. `agent_status` of the
+  specification is `agent_list` with `agent`.
+- Tool profiles (first part of D9, needed so the new tools cost nothing
+  to clients that do not use them): `memory` (default: the 39 tools as
+  before), `collaboration`, `all`, `read-only`; `grafeno mcp --profile`,
+  `GRAFENO_MCP_PROFILE`, `GET /v1/{ns}/tools?profile=`. A tool outside
+  the server's profile is refused, not run. Over HTTP every tool the
+  caller's rights allow can be called; listing without `profile` is
+  unchanged.
+- Tests: 5 unit tests of identity, 2 of presence
+  (`grafeno-memory`), 5 integration tests (`tests/collaboration.rs`:
+  profiles, register/beat/resume/disconnect with 0 commits for 200
+  heartbeats, another principal refused for the agent and its session,
+  presence restored after a restart from the session record, the same
+  over HTTP with two keys and the projection read with GQ). All 65 test
+  suites of `grafeno-memory` and `grafeno-server` pass.
+
+Not done in Phase 1, on purpose: `agent.connected`/`agent.disconnected`
+events (Phase 5, with the other domain events); presence across cluster
+members (Phase 8); generic writes to `:Agent` projections are not refused
+yet (the D3 guard comes with Phase 2) — they cannot change an identity,
+which lives in `state`.
 
 ### Phase 2 — Task leasing
 
@@ -607,7 +660,38 @@ Acceptance: docs match the code; CHANGELOG; CI green.
 Every run is in Docker (§4). Results per phase are added here, compared
 with §4, with the reasons for any regression.
 
-_None yet beyond the baseline._
+### Phase 1 (`examples/collab_bench.rs`, 2026-12-02)
+
+`tools/list` per profile (estimate: bytes / 4):
+
+| Profile | Tools | Bytes | ~Tokens |
+| --- | ---: | ---: | ---: |
+| memory (default, unchanged) | 39 | 42 822 | 10 705 |
+| collaboration | 4 | 1 960 | 490 |
+| all | 43 | 44 781 | 11 195 |
+
+Registrations: 1 000 agents one after the other in 1.76 s (569 a
+second, one durable commit each, database file).
+
+Heartbeats through the MCP tool, agents as threads beating without pause
+for 3 s each step, 8 CPUs:
+
+| Agents | Heartbeats/s | p50 µs | p95 µs | p99 µs | Commits |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 664 174 | 1.2 | 1.8 | 2.4 | 0 |
+| 10 | 2 512 394 | 2.2 | 6.1 | 46.6 | 0 |
+| 50 | 1 549 329 | 2.6 | 100.9 | 292.0 | 0 |
+| 100 | 1 471 878 | 2.7 | 215.1 | 614.9 | 0 |
+| 500 | 1 277 095 | 3.1 | 1 404.3 | 3 941.7 | 0 |
+| 1 000 | 971 179 | 3.5 | 4 783.3 | 42 715.9 | 0 |
+
+Against the baseline (§4.2: presence as graph writes, 25 690 a second at
+best, one commit each), a heartbeat costs no commit and about a
+microsecond. The p95/p99 with hundreds of threads beating without pause
+(far beyond the 10–30 s interval agents use) come from 1 000 threads on 8
+CPUs contending for one mutex; at a realistic 1 000 agents every 10 s
+(100 heartbeats a second) the map is idle. Sharding the map is left
+unless a measurement at a realistic rate shows it matters.
 
 ## 14. Acceptance criteria of the initiative
 
@@ -627,6 +711,11 @@ model in the engine; compatibility kept.
 | --- | --- | --- |
 | 2026-12-02 | Phase 0 started: audit of `dd1a099`, capability classification, design, risks, phases | `3b14f2c` |
 | 2026-12-02 | Windows Application Control blocks every newly built binary (os error 4551, also after deleting them): builds, tests and measurements moved to Docker (`rust:1.99.1-bookworm`) | — |
-| 2026-12-02 | Engine baseline (`cargo bench -p grafeno --bench engine`, Docker) recorded in §4.1 | _this commit_ |
-| 2026-12-02 | `examples/collab_baseline.rs`: MCP exposure and answer sizes, claims with today's primitives (1–1 000 agents), presence as graph writes; results in §4.2 | _this commit_ |
-| 2026-12-02 | **Phase 0 done**: every capability classified (§3), design (§6–9), contracts (§8), baseline (§4) | _this commit_ |
+| 2026-12-02 | Engine baseline (`cargo bench -p grafeno --bench engine`, Docker) recorded in §4.1 | `c9772a1` |
+| 2026-12-02 | `examples/collab_baseline.rs`: MCP exposure and answer sizes, claims with today's primitives (1–1 000 agents), presence as graph writes; results in §4.2 | `c9772a1` |
+| 2026-12-02 | **Phase 0 done**: every capability classified (§3), design (§6–9), contracts (§8), baseline (§4); pushed | `c9772a1` |
+| 2026-12-02 | CI's check that docs name no other product failed on §1 (it named three external services): reworded | _this commit_ |
+| 2026-12-02 | Phase 1: `collab::identity` and `collab::presence` in `grafeno-memory`, 7 unit tests | `16794cf` |
+| 2026-12-02 | Phase 1: `[collaboration]` settings, shared presence, `agent_*` MCP tools with compact answers, tool profiles, `grafeno mcp --profile`, `GET /v1/{ns}/tools?profile=`; 5 integration tests; all `grafeno-memory` and `grafeno-server` suites pass | _this commit_ |
+| 2026-12-02 | Phase 1 measured (`examples/collab_bench.rs`, §13): heartbeats 0 commits, ~1 µs; collaboration profile ~490 tokens against ~10 700 | _this commit_ |
+| 2026-12-02 | **Phase 1 done** | _this commit_ |

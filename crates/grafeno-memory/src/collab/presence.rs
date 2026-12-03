@@ -97,6 +97,33 @@ impl Presence {
             })
     }
 
+    /// A heartbeat of a session present now: `None` when it is not (never
+    /// seen, expired, or another principal's), and the caller then checks
+    /// the session's record and calls [`Presence::beat`].
+    pub fn refresh(
+        &self,
+        ns: &str,
+        session: &str,
+        account: &str,
+        status: Option<&str>,
+        task: Option<&str>,
+    ) -> Option<Duration> {
+        let now = Instant::now();
+        let mut namespaces = self.namespaces.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = namespaces.get_mut(ns)?.get_mut(session)?;
+        if entry.account != account || now.duration_since(entry.last) >= self.options.ttl {
+            return None;
+        }
+        entry.last = now;
+        if let Some(status) = status {
+            entry.status = Some(status.to_owned());
+        }
+        if let Some(task) = task {
+            entry.task = (!task.is_empty()).then(|| task.to_owned());
+        }
+        Some(self.options.ttl)
+    }
+
     /// Marks `session` (of `agent_id`, bound to `account`) present now,
     /// with what it says it is doing. The caller has checked that the
     /// session is open and the principal's ([`super::check_session`]) or

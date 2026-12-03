@@ -95,6 +95,10 @@ enum Command {
         /// Offer only the tools that read.
         #[arg(long)]
         read_only: bool,
+        /// The groups of tools offered, comma-separated: memory (the
+        /// default), collaboration, all, read-only.
+        #[arg(long, env = "GRAFENO_MCP_PROFILE", value_delimiter = ',')]
+        profile: Vec<String>,
         /// Record the agent's writes under this name (`@recorded_by`).
         #[arg(long = "as", env = "GRAFENO_MCP_AS")]
         actor: Option<String>,
@@ -1526,6 +1530,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             namespace,
             allow,
             read_only,
+            profile,
             actor,
             own_only,
             listen,
@@ -1536,9 +1541,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(name) = &actor {
                 grafeno::check_principal_name(name)?;
             }
+            let (profiles, profile_read_only) = mcp::Profiles::parse(&profile)?;
             let access = mcp::McpAccess {
                 allow: allow.into_iter().filter(|a| !a.trim().is_empty()).collect(),
-                read_only,
+                read_only: read_only || profile_read_only,
                 actor: actor.map(|name| grafeno::Actor {
                     name,
                     own_only,
@@ -1551,14 +1557,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         "--url runs the tools on a server: --memory has no use with it".into(),
                     );
                 }
-                mcp::run_remote(&url, token, namespace, access)?;
+                mcp::run_remote(&url, token, namespace, access, profiles)?;
                 return Ok(());
             }
             let db = std::sync::Arc::new(db.open()?);
             if let Some(addr) = listen {
                 serve_beside_mcp(db.clone(), addr, token, cors_origins)?;
             }
-            mcp::run_shared(db, namespace, access)?
+            mcp::run_shared(db, namespace, access, profiles)?
         }
         Command::Shell {
             config,

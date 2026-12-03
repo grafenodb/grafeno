@@ -14,6 +14,7 @@ pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod cluster;
+pub mod collaboration;
 pub mod config;
 pub mod events;
 pub mod groups;

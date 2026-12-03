@@ -13,6 +13,24 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+Collaborative memory, in progress
+([roadmap](docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md)): several
+agents, of any provider, on one memory.
+
+- Agents and their sessions: `agent_register`, `agent_heartbeat`,
+  `agent_list`, `agent_disconnect`. An agent is bound to the account (or
+  `--as` name, or token) that registered it; nobody else can open its
+  sessions or change it. Presence is kept in memory: a heartbeat writes
+  nothing.
+- Tool profiles: `grafeno mcp --profile memory|collaboration|all|read-only`
+  (also `GRAFENO_MCP_PROFILE`, and `GET /v1/{ns}/tools?profile=`), so an
+  agent is sent only the tools it uses. The default is the memory tools,
+  as before.
+- `[collaboration]` settings: `enabled`, `presence_secs`, `max_present`,
+  `max_sessions_per_agent`.
+
 ## 0.7.1 (2026-12-02)
 
 An agent's memory kept to one project: recall and context stay in a
