@@ -442,8 +442,8 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `POST`   | `/v1/{ns}/similar`                    | `{node, limit, ef?, index?, filter?}`                   | `[{node, score}]`: nearest to the node's own vector, itself left out (16.7) |
 | `POST`   | `/v1/{ns}/recall`                     | recall query                                            | `[{node, score, signals}]`    |
 | `POST`   | `/v1/{ns}/context`                    | recall query + `{budget, fact_share, max_facts, facts, communities}` | `{overview, items, facts, tokens, rendered}`; `communities` puts that many matching community summaries first |
-| `GET`    | `/v1/{ns}/tools`                      | — | `{tools}`: the memory tools the caller may use in the namespace (those that write only with a right to write) |
-| `POST`   | `/v1/{ns}/tools/{name}`               | the tool's arguments, an object | what MCP answers: `{content, structuredContent, isError}`; run as the caller, in this namespace; rights by namespace only, not on a cluster |
+| `GET`    | `/v1/{ns}/tools`                      | `?profile=` (comma-separated: `memory`, the default, `core`, `admin`, `collaboration`, `worker`, `all`, `read-only`) | `{tools}`: the tools of those profiles the caller may use in the namespace (those that write only with a right to write) |
+| `POST`   | `/v1/{ns}/tools/{name}`               | the tool's arguments, an object | what MCP answers: `{content, structuredContent, isError}`; run as the caller, in this namespace; rights by namespace only; on a cluster, run by the leader (a follower sends the call on) |
 | `POST`   | `/v1/{ns}/batch`                      | `{ops}`                                                 | `{results, refs}`             |
 | `POST`   | `/v1/{ns}/query`                      | `{query, params?, trace?}` ([GQ](../../docs/query-language.md)) | `{columns, rows, stats}`, and `trace` with `trace: true` (16.9); a `CALL { … } IN TRANSACTIONS` commits each batch in the writer's bulk lane |
 | `POST`   | `/v1/{ns}/transactions`               | `{read_only?, timeout_secs?}`                           | 201 `{id, read_only, started_at, timeout_secs, statements, failed}`: an explicit transaction (16.4) |
@@ -472,11 +472,11 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `GET`    | `/v1/{ns}/export.graphml`             |                                                         | the namespace as GraphML (retracted facts left out) |
 | `GET`    | `/v1/{ns}/export/nodes.csv`, `/export/edges.csv`, `/export/hyperedges.csv` |                    | as CSV, with typed headers (`name:int`, `:LABEL`); hyperedges with their participants as JSON in `:PARTICIPANTS` |
 | `POST`   | `/v1/{ns}/import/graphml`, `/import/nodes.csv`, `/import/edges.csv`, `/import/hyperedges.csv` | the file (admin) | `{nodes, edges, hyperedges, failed, errors}` (`hyperedges` when some were written); Grafeno ids update, other ids map to new nodes; written 2,000 records a transaction in the writer's bulk lane (single servers only), then finished in the background as `/v1/import` (`finishing`; `?finish=false` skips) |
-| `GET`    | `/v1/{ns}/changes`                    | `?since=&limit=`; `Accept: text/event-stream` or `?stream=true` for a stream | `{changes, last, oldest, gap}`, or server-sent events (`id` = sequence number; resume with `Last-Event-ID`) |
+| `GET`    | `/v1/{ns}/changes`                    | `?since=&limit=&events=`; `Accept: text/event-stream` or `?stream=true` for a stream; `events` keeps only changes carrying those domain events, comma-separated types or families (`task,knowledge.superseded`) | `{changes, last, oldest, gap}`, or server-sent events (`id` = sequence number; resume with `Last-Event-ID`) |
 | `GET`    | `/v1/{ns}/events/{name}`              | `?since=&limit=`; `Accept: text/event-stream` or `?stream=true` for a stream | the events of a subscription with their values: `{changes, last, oldest, gap, through}` (continue after `through`), or server-sent events named `event`; needs `read` and `events` |
 | `POST`   | `/v1/{ns}/ingest`                     | NDJSON: `{"key", "node": {…}}` or `{"key", "edge": {from, label, to, …}}` per line; ends may be `$key` | `{lines, nodes, edges, duplicates, failed, errors}`; a key sent again writes nothing |
 | `GET`    | `/v1/{ns}/webhooks`                   |                                                         | the namespace's webhooks (admin) |
-| `POST`   | `/v1/{ns}/webhooks`                   | `{url, secret, labels, since}`                          | a URL that receives the changes in order, signed with `X-Grafeno-Signature: sha256=<HMAC>` |
+| `POST`   | `/v1/{ns}/webhooks`                   | `{url, secret, labels, events, since}` (`events`: as on `/changes`) | a URL that receives the changes in order, signed with `X-Grafeno-Signature: sha256=<HMAC>` |
 | `GET`    | `/v1/{ns}/webhooks/{id}`              |                                                         | its cursor, deliveries, failures and last error |
 | `DELETE` | `/v1/{ns}/webhooks/{id}`              |                                                         | stops it |
 | `GET`    | `/v1/background`                      |                                                         | what the `[background]` tasks did (owner) |
@@ -676,17 +676,21 @@ engine lacks instead of failing. The capabilities:
 | `recall`, `context`, `memory` | hybrid recall, context for a prompt, importance and accesses |
 | `recall.hubs` | `hubs` and `fanout` in recall's `expand`: well-connected nodes damped, neighbors per node capped |
 | `tools` | the memory tools over HTTP: `GET /v1/{ns}/tools` lists them, `POST /v1/{ns}/tools/{name}` runs one (palaces, reflection, timelines, routes…) |
+| `tools.profiles` | `?profile=` on `GET /v1/{ns}/tools`: the tools of some profiles only |
+| `collaboration` | several agents on one memory, as tools: agents and presence, tasks with leases and fencing tokens, dependencies, resources, knowledge by version and contradictions, `events_sync`, checkpoints under a lease ([guide](../../docs/collaboration.md)); off when `[collaboration] enabled = false` |
 | `transactions` | `BEGIN`, `COMMIT` and `ROLLBACK` across requests (16.4) |
 | `indexes.advanced` | indexes on several properties, on edges and over several labels; `NOT NULL`, type and key constraints (16.5) |
 | `query`, `query.explain`, `batches`, `traversal`, `algorithms` | GQ, `EXPLAIN`, batches, k-hop, paths, subgraphs and neighborhoods, graph algorithms |
 | `query.trace` | `TRACE` and `trace: true` on `/query`: the walk of a statement, event by event (16.9) |
 | `resolution`, `match-rules`, `extraction`, `constraints`, `communities`, `summaries`, `indexes` | keeping knowledge in shape (phase 11) |
 | `changes`, `changes.stream`, `webhooks`, `ingest` | the change log, as pages and as a stream, webhooks, NDJSON ingestion |
+| `changes.events` | `?events=` on `/changes` and `events` on a webhook: only changes carrying those domain events |
 | `events.values` | event subscriptions (`CREATE EVENT SUBSCRIPTION`) whose events carry values, read at `/v1/{ns}/events/{name}` or posted to a webhook; off unless `[events] enabled = true` (16.10) |
 | `export`, `import`, `import.csv`, `import.graphml`, `backup` | moving data in and out |
 | `metrics`, `settings` | `GET /v1/metrics`, `GET /v1/settings` |
 | `accounts`, `sessions`, `keys`, `roles`, `grants`, `policies`, `audit` | access (phase 14) |
 | `cluster`, `cluster.groups`, `query.split` | clusters (phase 13) |
+| `cluster.tools` | the tools on a cluster: any member takes the call, the leader runs it |
 
 ### Cluster
 
@@ -785,13 +789,35 @@ another group's file. See [docs/cluster-runbooks.md](../../docs/cluster-runbooks
 | `palace_route` | From a node, given relations followed in order (forwards or backwards, once or repeated), towards a goal: every route found, with its nodes and facts. |
 | `palace_review` | Proposals to arrange a palace better (split, merge, move, empty places, rooms for unplaced communities, facts recorded twice, memories related to nothing else of their room), each with its reason; nothing applied. |
 | `palace_reflect` | What is known about a topic, a room or a node, and what is not: counted by kind, origin and evidence, uncertain, stated with no source, conflicts (a change or a contradiction), out of date, gaps (open questions, and what a kind's `expected` shape lacks), what to check next; each item with its record and its sources. Writes nothing. |
-| `palace_enter` | A room's context for the start of a session: its memories and facts as text within a token budget, and the latest checkpoint about the room. |
+| `palace_enter` | A room's context for the start of a session: its memories and facts as text within a token budget, the latest checkpoint about the room, its open tasks and open contradictions; with `versions` and then `known`, what the agent holds unchanged is left out. |
 
 The `palace_*` tools arrange memories that already exist into places and
 bring them back by where they are; see
 [docs/mental-palace.md](../../docs/mental-palace.md).
 
 Every tool takes an optional `namespace`, which defaults to `--namespace`.
+
+Several agents on one memory have their own tools (agents and presence,
+tasks with leases and fencing tokens, resources, knowledge by version and
+contradictions, `events_sync`), `agent_start` to begin a session in one
+call and `batch` to run several calls in one; see
+[docs/collaboration.md](../../docs/collaboration.md). They are offered by
+profile:
+
+| Flag | Tools offered |
+| --- | --- |
+| (none) or `--profile memory` | the memory tools above, as before |
+| `--profile core` | the memory tools an agent at work uses |
+| `--profile admin` | the memory tools that look after the memory |
+| `--profile worker` | the collaboration tools an agent taking tasks uses |
+| `--profile collaboration` | every collaboration tool |
+| `--profile all` | everything |
+| `--profile …,lean` | each answer's JSON once, compact, in its text |
+
+Profiles combine (`--profile worker,core,lean`; also
+`GRAFENO_MCP_PROFILE`). A tool outside them is refused with the profiles
+named. `recall`, `palace_enter` and `changes` take `detail: "brief"`
+(ids, names and scores).
 
 `remember` and `relate` take `origin` (`stated`, `observed`, `inferred`,
 `verified`) and `certainty` (0 to 1); `get_node`, `recall` and `context`
@@ -836,8 +862,9 @@ grafeno mcp --url http://127.0.0.1:7810 --token "$AGENT_KEY" --namespace team
 The tools also run over HTTP: `GET /v1/{ns}/tools` lists those the caller
 may use, and `POST /v1/{ns}/tools/{name}` runs one with its arguments and
 answers as MCP does. Rights are by namespace (a caller with rules on
-labels, properties or records uses the API's other routes), GQ runs on
-`/v1/{ns}/query`, and the route is not available on a cluster yet.
+labels, properties or records uses the API's other routes), and GQ runs
+on `/v1/{ns}/query`. On a cluster any member takes the call and the
+leader runs it.
 
 An MCP client's configuration (the file and its place depend on the
 client):

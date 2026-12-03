@@ -62,6 +62,15 @@ pub const CAPABILITIES: &[&str] = &[
     // `POST /v1/{ns}/tools/{name}`, palaces, reflection and timelines
     // among them (cognitive memory, phase 5).
     "tools",
+    // `?profile=` on `GET /v1/{ns}/tools`: memory, core, admin,
+    // collaboration, worker, all, read-only.
+    "tools.profiles",
+    // Several agents on one memory, as tools: agents and presence, tasks
+    // with leases and fencing tokens, dependencies, resources, knowledge
+    // by version and contradictions, `events_sync`, checkpoints under a
+    // lease, `agent_start`, `batch` (collaborative memory). Off when
+    // `[collaboration] enabled = false`.
+    "collaboration",
     // Queries (phases 7 and 12): GQ, EXPLAIN, batches.
     "query",
     "query.explain",
@@ -92,6 +101,9 @@ pub const CAPABILITIES: &[&str] = &[
     "changes",
     "changes.stream",
     "webhooks",
+    // `?events=` on the change log and `events` on a webhook: only
+    // changes carrying those domain events (`task.claimed`, `knowledge`…).
+    "changes.events",
     // Subscriptions whose events carry values, off unless [events]
     // enabled (16.10).
     "events.values",
@@ -117,6 +129,8 @@ pub const CAPABILITIES: &[&str] = &[
     "cluster",
     "cluster.groups",
     "query.split",
+    // The tools on a cluster: any member takes the call, the leader runs it.
+    "cluster.tools",
 ];
 
 /// `GET /v1/about` (public).
