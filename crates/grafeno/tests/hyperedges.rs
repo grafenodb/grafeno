@@ -914,7 +914,7 @@ fn the_replication_log_carries_hyperedges() {
     // A member of the previous format refuses these entries instead of
     // losing them.
     let entry = &entries[0].1;
-    assert_eq!(entry.format, grafeno::ENTRY_FORMAT);
+    assert_eq!(entry.format, 8);
     let text = serde_json::to_string(entry).unwrap();
     assert!(text.contains("\"op\":\"hyperedge\""), "{text}");
 }

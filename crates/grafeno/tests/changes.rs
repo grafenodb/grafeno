@@ -221,3 +221,38 @@ fn domain_events_ride_on_their_records_entries() {
             .is_err()
     );
 }
+
+#[test]
+fn entries_with_domain_events_need_the_format_that_keeps_them() {
+    use grafeno::ChangeEvent;
+    let leader = Grafeno::in_memory().unwrap();
+    leader.enable_replication_log().unwrap();
+    let start = leader.begin_read().unwrap().log_position().unwrap().last;
+    let task = leader
+        .write(|tx| tx.create_node("a", NewNode::new("Task")))
+        .unwrap();
+    leader
+        .write(|tx| tx.annotate_node("a", task, ChangeEvent::new("task.claimed").v(2).key("t")))
+        .unwrap();
+    let entries = leader
+        .begin_read()
+        .unwrap()
+        .log_entries(start, usize::MAX)
+        .unwrap();
+    let formats: Vec<u32> = entries.iter().map(|(_, entry)| entry.format).collect();
+    // A member of an earlier format would drop the event silently: it
+    // refuses the entry instead, and a cluster leader does not write it
+    // until every member reads it.
+    assert_eq!(formats, [1, 9]);
+    assert_eq!(grafeno::ENTRY_FORMAT, 9);
+    // A member that reads it applies the event with its entry.
+    let fresh = Grafeno::in_memory().unwrap();
+    fresh.apply_entries(&entries).unwrap();
+    let page = fresh.begin_read().unwrap().changes("a", 0, 10).unwrap();
+    let kinds: Vec<&str> = page
+        .changes
+        .iter()
+        .flat_map(|c| c.events.iter().map(|e| e.kind.as_str()))
+        .collect();
+    assert_eq!(kinds, ["task.claimed"]);
+}

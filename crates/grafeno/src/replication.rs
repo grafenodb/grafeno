@@ -48,10 +48,11 @@ pub const FENCE: (&str, &str) = ("cluster", "moved");
 /// account attributes (14.4). 6: audit events (14.5). 7: indexes on
 /// several properties, edges or labels, keys, property rules (16.5),
 /// full-text (16.6) and vector indexes and their background builds (16.7).
-/// 8: hyperedges ([`Op::HyperEdge`]).
+/// 8: hyperedges ([`Op::HyperEdge`]). 9: change log entries with domain
+/// events ([`crate::ChangeEvent`]), which an earlier member would drop.
 /// An entry carries the oldest format that can hold it, so a member of the
 /// version before reads every entry that does not need the new one.
-pub const ENTRY_FORMAT: u32 = 8;
+pub const ENTRY_FORMAT: u32 = 9;
 
 pub(crate) const ENABLED: &str = "replication_enabled";
 const FIRST: &str = "replication_first";
@@ -623,7 +624,16 @@ impl WriteTx {
         let Some(capture) = self.capture.take() else {
             return Ok(None);
         };
-        if capture.keys.is_empty() {
+        // A transaction that only marks what happened to records it did
+        // not change (a domain event, WriteTx::annotate_node) still has
+        // change log entries for the members to copy.
+        let annotated = || {
+            self.pending_changes
+                .entries()
+                .iter()
+                .any(|(_, change)| !change.events.is_empty())
+        };
+        if capture.keys.is_empty() && !annotated() {
             return Ok(None);
         }
         let mut ops = Vec::with_capacity(capture.keys.len());
@@ -704,7 +714,17 @@ impl WriteTx {
             } => constraint.get("hyperedges").is_some(),
             _ => false,
         };
-        let format = if ops.iter().any(hyper) {
+        // Domain events (collaborative memory) would be dropped by a member
+        // of an earlier format, silently: what an agent syncs from them
+        // would differ from member to member.
+        let events = self
+            .pending_changes
+            .entries()
+            .iter()
+            .any(|(_, change)| !change.events.is_empty());
+        let format = if events {
+            9
+        } else if ops.iter().any(hyper) {
             8
         } else if values || ops.iter().any(newer_schema) {
             7
