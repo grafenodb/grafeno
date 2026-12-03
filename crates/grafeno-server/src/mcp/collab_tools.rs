@@ -1603,7 +1603,7 @@ pub(super) fn definitions() -> Value {
         },
         {
             "name": "agent_start",
-            "description": "Start or resume work in one call: registers this agent (as                 agent_register; pass `session` to take one up) and returns the tasks it holds                 (`held`, with lease and fence), the claimable ones (`ready`, default 5) and how                 many events wait after its kept cursor (`events.waiting`: read them with events_sync).",
+            "description": "Start or resume work in one call: registers this agent (as agent_register; pass `session` to take one up) and returns the tasks it holds (`held`, with lease and fence), the claimable ones (`ready`, default 5) and how many events wait after its kept cursor (`events.waiting`: read them with events_sync).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

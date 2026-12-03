@@ -4212,7 +4212,7 @@ fn tools() -> Value {
         {
             "name": "changes",
             "title": "Changes",
-            "description": "What was written since you last looked: the change log after `since` (a sequence                 number; 0 for the start), oldest first, with `last` to pass next time. Each entry says which                 node or fact was created, updated or deleted; read it with get_node. `gap` means older                 changes were pruned.",
+            "description": "What was written since you last looked: the change log after `since` (a sequence number; 0 for the start), oldest first, with `last` to pass next time. Each entry says which node or fact was created, updated or deleted; read it with get_node. `gap` means older changes were pruned.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4342,7 +4342,7 @@ fn tools() -> Value {
         {
             "name": "find_matches",
             "title": "Find matches",
-            "description": "Before creating an entity, find the nodes that may already be it, by the label's match rule                 (strong keys, fields compared by similarity, thresholds): each with a score, a decision                 (same, review, different) and every field's similarity.",
+            "description": "Before creating an entity, find the nodes that may already be it, by the label's match rule (strong keys, fields compared by similarity, thresholds): each with a score, a decision (same, review, different) and every field's similarity.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4625,7 +4625,7 @@ fn tools() -> Value {
             "description": "Rebuild the context of a room at the start of a session: its loci, \
                 its memories (the strongest first, those a newer memory supersedes after the \
                 rest and marked so) and the facts that connect them, as text within a token \
-                budget, the latest checkpoint saved about the room, its open tasks and open                 contradictions.",
+                budget, the latest checkpoint saved about the room, its open tasks and open contradictions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

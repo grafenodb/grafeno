@@ -392,3 +392,31 @@ fn a_batch_runs_each_call_as_if_alone() {
     .unwrap();
     assert_eq!(out["results"][0]["ok"], false);
 }
+
+/// Every description a client is sent reads as one sentence: no run of
+/// spaces left by a line broken inside a string, which costs tokens on
+/// every `tools/list`.
+#[test]
+fn tool_descriptions_carry_no_runs_of_spaces() {
+    fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) if text.contains("  ") => found.push(format!("{path}: {text}")),
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    walk(item, &format!("{path}[{i}]"), found);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    walk(item, &format!("{path}.{key}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let mut found = Vec::new();
+    walk(&server(&db, &collab, "all").tool_list(), "tools", &mut found);
+    assert!(found.is_empty(), "{found:#?}");
+}
