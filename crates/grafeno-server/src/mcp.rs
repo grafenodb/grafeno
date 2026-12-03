@@ -60,60 +60,187 @@ pub struct McpServer {
 }
 
 /// Which groups of tools a server offers, so that an agent is not sent the
-/// definitions of tools it will not use. `memory` (the default) is every
-/// memory tool, as before profiles existed; `collaboration` the agents',
-/// tasks' and synchronization tools.
+/// definitions of tools it will not use, and how it answers.
+///
+/// - `memory` (the default): every memory tool, as before profiles existed.
+/// - `core`: the memory tools an agent at work uses (context, recall,
+///   remember, relate, update, forget, checkpoints, the palace's entry).
+/// - `admin`: the memory tools that look after the memory (maintenance,
+///   merges, reviews, summaries, contradictions).
+/// - `collaboration`: every tool of agents, tasks, resources, knowledge
+///   by version and events, `agent_start` included.
+/// - `worker`: those an agent that takes tasks uses.
+/// - `lean` (a modifier): answers carry their JSON once, compact, in the
+///   text, with no `structuredContent` copy.
+///
+/// Combinable; `batch` is offered by every profile but `memory` alone, so
+/// the default listing is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profiles {
     pub memory: bool,
+    pub core: bool,
+    pub admin: bool,
     pub collaboration: bool,
+    pub worker: bool,
+    pub lean: bool,
 }
 
 impl Default for Profiles {
     fn default() -> Self {
-        Self {
-            memory: true,
-            collaboration: false,
-        }
+        Profiles::MEMORY
     }
 }
 
+/// The memory tools of the `core` profile.
+pub const CORE: &[&str] = &[
+    "context",
+    "recall",
+    "remember",
+    "relate",
+    "update",
+    "forget",
+    "get_node",
+    "checkpoint",
+    "resume",
+    "changes",
+    "feedback",
+    "palace_map",
+    "palace_enter",
+    "palace_anchor",
+];
+
+/// The memory tools of the `admin` profile.
+pub const ADMIN: &[&str] = &[
+    "maintain",
+    "merge",
+    "undo_merge",
+    "consolidate",
+    "summarize_communities",
+    "set_summary",
+    "review",
+    "resolve_review",
+    "find_matches",
+    "contradictions",
+    "overview",
+    "timeline",
+    "forget_group",
+    "palace_review",
+];
+
+/// The collaboration tools of the `worker` profile.
+pub const WORKER: &[&str] = &[
+    "agent_start",
+    "agent_heartbeat",
+    "agent_disconnect",
+    "task_list",
+    "task_claim",
+    "task_renew",
+    "task_checkpoint",
+    "task_resume",
+    "task_end",
+    "resource_reserve",
+    "resource_release",
+    "knowledge_get",
+    "knowledge_supersede",
+    "events_sync",
+];
+
 impl Profiles {
-    pub const ALL: Profiles = Profiles {
+    /// The memory tools, as the default.
+    pub const MEMORY: Profiles = Profiles {
         memory: true,
-        collaboration: true,
+        core: false,
+        admin: false,
+        collaboration: false,
+        worker: false,
+        lean: false,
     };
 
-    /// Reads a comma-separated list: `memory`, `collaboration`, `all`, and
-    /// `read-only` (the memory tools that read). Returns the profiles and
-    /// whether `read-only` was named.
+    pub const ALL: Profiles = Profiles {
+        memory: true,
+        core: false,
+        admin: false,
+        collaboration: true,
+        worker: false,
+        lean: false,
+    };
+
+    /// Reads a comma-separated list: `memory`, `core`, `admin`,
+    /// `collaboration`, `worker`, `all`, `lean`, and `read-only` (only the
+    /// tools that read). With no group of tools named, `memory`. Returns the
+    /// profiles and whether `read-only` was named.
     pub fn parse(names: &[String]) -> Result<(Profiles, bool), String> {
         let mut profiles = Profiles {
             memory: false,
-            collaboration: false,
+            ..Profiles::MEMORY
         };
         let mut read_only = false;
         for name in names.iter().flat_map(|n| n.split(',')).map(str::trim) {
             match name {
                 "" => {}
                 "memory" => profiles.memory = true,
+                "core" => profiles.core = true,
+                "admin" => profiles.admin = true,
                 "collaboration" => profiles.collaboration = true,
-                "all" => profiles = Profiles::ALL,
-                "read-only" => {
+                "worker" => profiles.worker = true,
+                "lean" => profiles.lean = true,
+                "all" => {
                     profiles.memory = true;
-                    read_only = true;
+                    profiles.collaboration = true;
                 }
+                "read-only" => read_only = true,
                 other => {
                     return Err(format!(
-                        "unknown tool profile {other:?}: memory, collaboration, all or read-only"
+                        "unknown tool profile {other:?}: memory, core, admin, collaboration, \
+                         worker, all, lean or read-only"
                     ));
                 }
             }
         }
-        if !profiles.memory && !profiles.collaboration {
-            profiles = Profiles::default();
+        if !profiles.any_tools() {
+            profiles.memory = true;
         }
         Ok((profiles, read_only))
+    }
+
+    fn any_tools(&self) -> bool {
+        self.memory || self.core || self.admin || self.collaboration || self.worker
+    }
+
+    /// Whether the tool `name` is in these profiles.
+    pub fn offers(&self, name: &str) -> bool {
+        if name == "batch" {
+            self.core || self.admin || self.collaboration || self.worker
+        } else if collab_tools::TOOLS.contains(&name) {
+            self.collaboration || (self.worker && WORKER.contains(&name))
+        } else {
+            self.memory
+                || (self.core && CORE.contains(&name))
+                || (self.admin && ADMIN.contains(&name))
+        }
+    }
+
+    /// The profiles named, as `parse` reads them.
+    pub fn names(&self) -> String {
+        let mut names = Vec::new();
+        for (on, name) in [
+            (self.memory, "memory"),
+            (self.core, "core"),
+            (self.admin, "admin"),
+            (self.collaboration, "collaboration"),
+            (self.worker, "worker"),
+            (self.lean, "lean"),
+        ] {
+            if on {
+                names.push(name);
+            }
+        }
+        names.join(",")
+    }
+
+    /// Whether these profiles offer collaboration tools.
+    fn collaborates(&self) -> bool {
+        self.collaboration || self.worker
     }
 }
 
@@ -170,12 +297,7 @@ const WRITING_TOOLS: &[&str] = &[
 
 /// Serves MCP on stdin and stdout until stdin closes.
 pub fn run(db: Grafeno, namespace: String, access: McpAccess) -> io::Result<()> {
-    run_shared(
-        std::sync::Arc::new(db),
-        namespace,
-        access,
-        Profiles::default(),
-    )
+    run_shared(std::sync::Arc::new(db), namespace, access, Profiles::MEMORY)
 }
 
 /// [`run`] on a database this process also uses for something else: the
@@ -303,7 +425,7 @@ impl McpServer {
             remote: None,
             namespace,
             access: McpAccess::default(),
-            profiles: Profiles::default(),
+            profiles: Profiles::MEMORY,
             collab: std::sync::Arc::default(),
         }
     }
@@ -323,7 +445,7 @@ impl McpServer {
             }),
             namespace,
             access: McpAccess::default(),
-            profiles: Profiles::default(),
+            profiles: Profiles::MEMORY,
             collab: std::sync::Arc::default(),
         })
     }
@@ -367,19 +489,14 @@ impl McpServer {
 
     /// Whether this server offers `name`: `Some(reason)` when it does not.
     fn refused(&self, name: &str) -> Option<String> {
-        if collab_tools::TOOLS.contains(&name) {
-            if !self.profiles.collaboration {
-                return Some(format!(
-                    "{name} is in the collaboration profile, which this server does not offer"
-                ));
-            }
-            if !self.collab.settings.enabled {
-                return Some("collaboration is off on this server".into());
-            }
-        } else if !self.profiles.memory {
+        if !self.profiles.offers(name) {
             return Some(format!(
-                "{name} is not offered: this server offers the collaboration profile only"
+                "{name} is not in this server's tool profiles ({})",
+                self.profiles.names()
             ));
+        }
+        if collab_tools::TOOLS.contains(&name) && !self.collab.settings.enabled {
+            return Some("collaboration is off on this server".into());
         }
         None
     }
@@ -499,8 +616,17 @@ impl McpServer {
         }
         if let Some(remote) = &self.remote {
             let ns = wanted.to_owned();
-            return Ok(remote.call(&ns, name, arguments));
+            return Ok(self.lean(remote.call(&ns, name, arguments)));
         }
+        let brief = match take_detail(name, &mut arguments) {
+            Ok(brief) => brief,
+            Err(message) => {
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                }));
+            }
+        };
         let outcome = match name {
             "remember" => self.remember(arguments),
             "recall" => self.recall(arguments),
@@ -541,10 +667,17 @@ impl McpServer {
             "palace_enter" => self.palace_enter(arguments),
             "palace_review" => self.palace_review(arguments),
             "palace_reflect" => self.palace_reflect(arguments),
+            "batch" => self.batch(arguments),
             name if collab_tools::TOOLS.contains(&name) => self.collab_tool(name, arguments),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
-        Ok(match outcome {
+        let outcome = match outcome {
+            Ok(ToolOutput::Json(value)) if brief => {
+                Ok(ToolOutput::Compact(brief_answer(name, value)))
+            }
+            outcome => outcome,
+        };
+        Ok(self.lean(match outcome {
             Ok(ToolOutput::Json(value)) => json!({
                 "content": [{ "type": "text", "text": pretty(&value) }],
                 "structuredContent": value,
@@ -563,7 +696,96 @@ impl McpServer {
                 "content": [{ "type": "text", "text": message }],
                 "isError": true,
             }),
-        })
+        }))
+    }
+
+    /// With the `lean` profile, a result's JSON once, compact, in its text:
+    /// no `structuredContent` copy. Text-only clients read the same JSON.
+    fn lean(&self, mut result: Value) -> Value {
+        if !self.profiles.lean {
+            return result;
+        }
+        if let Some(structured) = result
+            .as_object_mut()
+            .and_then(|map| map.remove("structuredContent"))
+        {
+            result["content"] = json!([{ "type": "text", "text": structured.to_string() }]);
+        }
+        result
+    }
+
+    /// Runs several tools in one call, each as if called alone (its
+    /// profile, rights and namespace checked), in order; each has its own
+    /// transaction. Answers each one's result or error.
+    fn batch(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Call {
+            tool: String,
+            #[serde(default)]
+            arguments: Option<Value>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            calls: Vec<Call>,
+            /// Stop at the first error; the rest is not run.
+            #[serde(default)]
+            stop_on_error: bool,
+            /// The namespace of calls that name none.
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        if args.calls.is_empty() || args.calls.len() > MAX_BATCH {
+            return Err(format!("a batch holds 1 to {MAX_BATCH} calls"));
+        }
+        let mut results = Vec::with_capacity(args.calls.len());
+        let mut stopped = false;
+        for call in args.calls {
+            if stopped {
+                results.push(json!({ "ok": false, "skipped": true }));
+                continue;
+            }
+            if call.tool == "batch" {
+                results.push(json!({ "ok": false, "error": "a batch cannot hold a batch" }));
+                stopped = args.stop_on_error;
+                continue;
+            }
+            let mut arguments = call.arguments.unwrap_or_else(|| json!({}));
+            if let (Some(ns), Some(map)) = (&args.namespace, arguments.as_object_mut()) {
+                map.entry("namespace").or_insert_with(|| json!(ns));
+            }
+            let answer = match self.call_tool(&json!({ "name": call.tool, "arguments": arguments }))
+            {
+                Ok(result) => result,
+                Err((_, message)) => json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                }),
+            };
+            let text = || {
+                answer["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            if answer["isError"].as_bool().unwrap_or(false) {
+                results.push(json!({ "ok": false, "error": text() }));
+                stopped = args.stop_on_error;
+            } else {
+                let value = match answer.get("structuredContent") {
+                    Some(value) => value.clone(),
+                    // Lean, or a text answer: JSON when it is JSON.
+                    None => {
+                        let text = text();
+                        serde_json::from_str(&text).unwrap_or(Value::String(text))
+                    }
+                };
+                results.push(json!({ "ok": true, "result": value }));
+            }
+        }
+        Ok(ToolOutput::Compact(json!({ "results": results })))
     }
 
     fn ns<'a>(&'a self, namespace: &'a Option<String>) -> &'a str {
@@ -3216,6 +3438,150 @@ impl McpServer {
     }
 }
 
+/// At most this many calls in a `batch`.
+pub const MAX_BATCH: usize = 50;
+
+/// The tools that take `detail`.
+const DETAILED: &[&str] = &["recall", "palace_enter", "changes"];
+
+/// Takes `detail` (`full`, the default, or `brief`) out of the arguments of
+/// a tool that takes it: whether the answer is to be brief.
+fn take_detail(name: &str, arguments: &mut Value) -> Result<bool, String> {
+    if !DETAILED.contains(&name) {
+        return Ok(false);
+    }
+    match arguments
+        .as_object_mut()
+        .and_then(|map| map.remove("detail"))
+    {
+        None => Ok(false),
+        Some(Value::String(detail)) if detail == "full" => Ok(false),
+        Some(Value::String(detail)) if detail == "brief" => Ok(true),
+        Some(other) => Err(format!("detail is full or brief, not {other}")),
+    }
+}
+
+/// The first `max` characters of `text`, marked when cut.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// A tool's answer with `detail: brief`: ids, names and what tells them
+/// apart; the rest is a `get_node` (or a full answer) away.
+fn brief_answer(name: &str, full: Value) -> Value {
+    match name {
+        "recall" => {
+            let results: Vec<Value> = full["results"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|item| {
+                    let score = item["score"].as_f64().unwrap_or_default();
+                    json!({
+                        "id": item["id"], "name": item["name"],
+                        "score": (score * 1000.0).round() / 1000.0,
+                        "text": cut(item["text"].as_str().unwrap_or_default(), 160),
+                    })
+                })
+                .collect();
+            json!({ "results": results })
+        }
+        "palace_enter" => {
+            let mut out = full.clone();
+            let room = &full["room"];
+            let mut brief_room = json!({
+                "id": room["id"], "name": room["name"], "memories": room["memories"],
+            });
+            if let Some(doors) = room["doors"].as_array().filter(|d| !d.is_empty()) {
+                brief_room["doors"] = doors.iter().map(|door| door["path"].clone()).collect();
+            }
+            out["room"] = brief_room;
+            out["memories"] = full["memories"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|memory| memory["id"].clone())
+                .collect();
+            if let Some(checkpoint) = full["checkpoint"].as_object() {
+                let mut kept = serde_json::Map::new();
+                for key in ["id", "task", "summary", "next"] {
+                    if let Some(value) = checkpoint.get(key) {
+                        kept.insert(key.into(), value.clone());
+                    }
+                }
+                out["checkpoint"] = Value::Object(kept);
+            }
+            if let Some(map) = out.as_object_mut() {
+                for key in ["hint", "tokens_estimated", "palace"] {
+                    map.remove(key);
+                }
+                if map.get("left_out_as_repeats") == Some(&json!(0)) {
+                    map.remove("left_out_as_repeats");
+                }
+                if map.get("checkpoint") == Some(&Value::Null) {
+                    map.remove("checkpoint");
+                }
+            }
+            out
+        }
+        "changes" => {
+            let mut out = full.clone();
+            out["changes"] = full["changes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|change| {
+                    let id = ["node", "edge", "hyperedge"]
+                        .iter()
+                        .find_map(|key| change.get(*key))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut item = json!({ "seq": change["seq"], "op": change["op"], "id": id });
+                    if let Some(labels) = change["labels"].as_array().filter(|l| !l.is_empty()) {
+                        item["labels"] = json!(labels);
+                    }
+                    if let Some(events) = change["events"].as_array().filter(|e| !e.is_empty()) {
+                        item["events"] = events.iter().map(|e| e["type"].clone()).collect();
+                    }
+                    item
+                })
+                .collect();
+            out
+        }
+        _ => full,
+    }
+}
+
+fn batch_definition() -> Value {
+    json!({
+        "name": "batch",
+        "description": "Run up to 50 tool calls in one, in order, each as if called alone \
+            (its own transaction). Returns {results: [{ok, result} or {ok: false, error}]}.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "array", "minItems": 1, "maxItems": MAX_BATCH,
+                    "items": {
+                        "type": "object",
+                        "properties": { "tool": { "type": "string" }, "arguments": { "type": "object" } },
+                        "required": ["tool"]
+                    }
+                },
+                "stop_on_error": { "type": "boolean", "description": "Skip the rest after an error." },
+                "namespace": { "type": "string", "description": "Namespace of calls that name none." }
+            },
+            "required": ["calls"]
+        }
+    })
+}
+
 /// A differential context (`context`, `palace_enter`): the versions of what
 /// is sent, and what the caller already holds left out.
 #[derive(Default, Deserialize)]
@@ -3424,17 +3790,28 @@ impl McpServer {
     /// The tools this agent may call.
     fn tools(&self) -> Value {
         let mut items = Vec::new();
-        if self.profiles.memory
-            && let Value::Array(memory) = tools()
-        {
+        if let Value::Array(memory) = tools() {
             items.extend(memory);
         }
-        if self.profiles.collaboration
+        if self.profiles.collaborates()
             && self.collab.settings.enabled
             && let Value::Array(collab) = collab_tools::definitions()
         {
             items.extend(collab);
         }
+        items.push(batch_definition());
+        for tool in &mut items {
+            if DETAILED.contains(&tool["name"].as_str().unwrap_or_default()) {
+                tool["inputSchema"]["properties"]["detail"] = json!({
+                    "type": "string", "enum": ["full", "brief"],
+                    "description": "brief: ids, names and scores; full (default): everything."
+                });
+            }
+        }
+        items.retain(|tool| {
+            self.profiles
+                .offers(tool["name"].as_str().unwrap_or_default())
+        });
         if self.access.read_only {
             items.retain(|tool| {
                 let name = tool["name"].as_str().unwrap_or_default();

@@ -13,6 +13,7 @@ use super::{McpServer, ToolOutput, ToolResult, describe, parse_args};
 /// The tools of the `collaboration` profile.
 pub(super) const TOOLS: &[&str] = &[
     "agent_register",
+    "agent_start",
     "agent_heartbeat",
     "agent_list",
     "agent_disconnect",
@@ -39,6 +40,7 @@ pub(super) const TOOLS: &[&str] = &[
 /// Those that write.
 pub(super) const WRITING: &[&str] = &[
     "agent_register",
+    "agent_start",
     "agent_disconnect",
     "task_create",
     "task_claim",
@@ -196,6 +198,7 @@ impl McpServer {
         }
         match name {
             "agent_register" => self.agent_register(arguments),
+            "agent_start" => self.agent_start(arguments),
             "agent_heartbeat" => self.agent_heartbeat(arguments),
             "agent_list" => self.agent_list(arguments),
             "agent_disconnect" => self.agent_disconnect(arguments),
@@ -303,6 +306,88 @@ impl McpServer {
         if let Some(evicted) = registered.evicted {
             out["evicted"] = json!(evicted);
         }
+        Ok(ToolOutput::Compact(out))
+    }
+
+    /// `agent_register`, then what the agent needs to start: the tasks it
+    /// holds, the claimable ones, and how many events wait after the
+    /// cursor it keeps. One call instead of four.
+    fn agent_start(&self, mut arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Mine {
+            /// How many claimable tasks to list (0 to 50).
+            #[serde(default)]
+            ready: Option<usize>,
+            /// The name of the events cursor to count from ("main").
+            #[serde(default)]
+            cursor_name: Option<String>,
+        }
+        let mut mine = serde_json::Map::new();
+        if let Some(map) = arguments.as_object_mut() {
+            for key in ["ready", "cursor_name"] {
+                if let Some(value) = map.remove(key) {
+                    mine.insert(key.into(), value);
+                }
+            }
+        }
+        let mine: Mine = parse_args(Value::Object(mine))?;
+        let ns = self
+            .ns(&arguments["namespace"].as_str().map(str::to_owned))
+            .to_owned();
+        let ToolOutput::Compact(mut out) = self.agent_register(arguments)? else {
+            return Err("agent_register answered in another form".into());
+        };
+        let agent = out["agent"].as_str().unwrap_or_default().to_owned();
+        let name = mine.cursor_name.unwrap_or_else(|| "main".into());
+        collab::check_key("cursor name", &name).map_err(describe)?;
+        let (principal, _) = self.principal();
+        let now = Timestamp::now();
+        let due = tasks::next_expiry(&self.db.begin_read().map_err(describe)?, &ns)
+            .map_err(describe)?
+            .is_some_and(|at| at <= now);
+        if due && !self.access.read_only {
+            self.write(|tx| tasks::expire_due(tx, &ns, now, 256))
+                .map_err(describe)?;
+        }
+        let read = self.db.begin_read().map_err(describe)?;
+        let (held, cut) = tasks::held_by(&read, &ns, &agent, 50, now).map_err(describe)?;
+        out["held"] = held
+            .iter()
+            .map(|task| {
+                let mut brief = task_brief(task, now);
+                if let Some(lease) = task.live_lease(now) {
+                    brief["lease"] = json!(lease.id);
+                    brief["fence"] = json!(lease.fence);
+                }
+                if let Some(checkpoint) = &task.checkpoint {
+                    brief["checkpoint"] = json!(checkpoint);
+                }
+                brief
+            })
+            .collect();
+        if cut {
+            out["held_more"] = json!(true);
+        }
+        let ready = mine.ready.unwrap_or(5).min(50);
+        if ready > 0 {
+            out["ready"] = tasks::ready(&read, &ns, ready)
+                .map_err(describe)?
+                .iter()
+                .map(|task| task_brief(task, now))
+                .collect();
+        }
+        let since = events::cursor(&read, &ns, &principal, &name).map_err(describe)?;
+        let waiting = events::sync(&read, &ns, since, &events::Filter::default(), 100, now)
+            .map_err(describe)?;
+        let mut pending = json!({ "cursor": since, "waiting": waiting.items.len() });
+        if waiting.more {
+            pending["more"] = json!(true);
+        }
+        if waiting.gap {
+            pending["gap"] = json!(true);
+        }
+        out["events"] = pending;
         Ok(ToolOutput::Compact(out))
     }
 
@@ -1497,6 +1582,25 @@ pub(super) fn definitions() -> Value {
                     "runtime": { "type": "string" },
                     "capabilities": { "type": "array", "items": { "type": "string" }, "description": "Such as rust, testing." },
                     "session": session.clone(),
+                    "namespace": namespace.clone()
+                },
+                "required": ["agent_id"]
+            }
+        },
+        {
+            "name": "agent_start",
+            "description": "Start or resume work in one call: registers this agent (as                 agent_register; pass `session` to take one up) and returns the tasks it holds                 (`held`, with lease and fence), the claimable ones (`ready`, default 5) and how                 many events wait after its kept cursor (`events.waiting`: read them with events_sync).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Stable id of this agent." },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "runtime": { "type": "string" },
+                    "capabilities": strings.clone(),
+                    "session": session.clone(),
+                    "ready": { "type": "integer", "minimum": 0, "maximum": 50 },
+                    "cursor_name": { "type": "string", "description": "Events cursor; default main." },
                     "namespace": namespace.clone()
                 },
                 "required": ["agent_id"]

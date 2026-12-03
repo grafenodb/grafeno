@@ -96,7 +96,8 @@ enum Command {
         #[arg(long)]
         read_only: bool,
         /// The groups of tools offered, comma-separated: memory (the
-        /// default), collaboration, all, read-only.
+        /// default), core, admin, collaboration, worker, all; lean (answers
+        /// once, compact); read-only.
         #[arg(long, env = "GRAFENO_MCP_PROFILE", value_delimiter = ',')]
         profile: Vec<String>,
         /// Record the agent's writes under this name (`@recorded_by`).

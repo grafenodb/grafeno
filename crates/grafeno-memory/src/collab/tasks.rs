@@ -1882,6 +1882,39 @@ pub fn resume(read: &ReadTx, ns: &str, key: &str, history_len: usize) -> Result<
 }
 
 /// When the next lease of the namespace runs out, if any is held.
+/// Up to `limit` tasks whose live lease `agent` holds at `now`, read from
+/// the expiry index (the leases granted), at most [`HELD_SCAN`] entries of
+/// it; the flag says the scan stopped there.
+pub fn held_by(
+    read: &ReadTx,
+    ns: &str,
+    agent: &str,
+    limit: usize,
+    now: Timestamp,
+) -> Result<(Vec<Task>, bool)> {
+    let entries = read.state_entries(ns, kinds::EXPIRY, "", HELD_SCAN + 1)?;
+    let cut = entries.len() > HELD_SCAN;
+    let mut out = Vec::new();
+    for (_, key) in entries.into_iter().take(HELD_SCAN) {
+        let key = String::from_utf8_lossy(&key);
+        if let Some(task) = load::<Task>(read, ns, kinds::TASK, &key)?
+            && task
+                .live_lease(now)
+                .is_some_and(|lease| lease.agent == agent)
+            && !out.iter().any(|held: &Task| held.key == task.key)
+        {
+            out.push(task);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok((out, cut))
+}
+
+/// At most this many leases read by [`held_by`].
+pub const HELD_SCAN: usize = 10_000;
+
 pub fn next_expiry(read: &ReadTx, ns: &str) -> Result<Option<Timestamp>> {
     Ok(read
         .state_entries(ns, kinds::EXPIRY, "", 1)?

@@ -6040,8 +6040,8 @@ fn tool_server(state: &AppState, ns: &str) -> ApiResult<crate::mcp::McpServer> {
 
 #[derive(Deserialize)]
 struct ToolsQuery {
-    /// Comma-separated profiles (`memory`, the default, `collaboration`,
-    /// `all`, `read-only`).
+    /// Comma-separated profiles (`memory`, the default, `core`, `admin`,
+    /// `collaboration`, `worker`, `all`, `lean`, `read-only`).
     #[serde(default)]
     profile: Option<String>,
 }

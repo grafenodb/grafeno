@@ -24,10 +24,20 @@ agents, of any provider, on one memory.
   `--as` name, or token) that registered it; nobody else can open its
   sessions or change it. Presence is kept in memory: a heartbeat writes
   nothing.
-- Tool profiles: `grafeno mcp --profile memory|collaboration|all|read-only`
-  (also `GRAFENO_MCP_PROFILE`, and `GET /v1/{ns}/tools?profile=`), so an
-  agent is sent only the tools it uses. The default is the memory tools,
-  as before.
+- Tool profiles: `grafeno mcp --profile` (also `GRAFENO_MCP_PROFILE`, and
+  `GET /v1/{ns}/tools?profile=`), so an agent is sent only the tools it
+  uses: `memory` (the default: the memory tools, as before), `core` (the
+  memory tools an agent at work uses), `admin` (maintenance),
+  `collaboration`, `worker` (what an agent taking tasks uses), `all`,
+  combinable, and `read-only`. `lean` sends each answer's JSON once,
+  compact, in its text, without the `structuredContent` copy (about half
+  the tokens of an answer).
+- `recall`, `palace_enter` and `changes` take `detail: "brief"`: ids,
+  names and scores instead of the whole answer.
+- `agent_start` registers an agent (or takes up its session) and returns
+  in the same answer the tasks it holds, the claimable ones and how many
+  events wait for it. `batch` runs up to 50 tool calls in one, each as if
+  called alone; it is offered by every profile but `memory`.
 - Tasks with leases: `task_create`, `task_get`, `task_list`, `task_claim`,
   `task_renew`, `task_end` (release, complete or fail), `task_cancel`.
   A claim is decided in one write transaction, so two agents never hold a

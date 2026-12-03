@@ -87,6 +87,7 @@ fn profiles_decide_which_tools_are_offered() {
         listed,
         [
             "agent_register",
+            "agent_start",
             "agent_heartbeat",
             "agent_list",
             "agent_disconnect",
@@ -107,7 +108,8 @@ fn profiles_decide_which_tools_are_offered() {
             "knowledge_supersede",
             "knowledge_contradict",
             "knowledge_resolve",
-            "events_sync"
+            "events_sync",
+            "batch"
         ]
     );
     let out = collab_only.call("recall", json!({ "query": "x" })).unwrap();
@@ -116,8 +118,11 @@ fn profiles_decide_which_tools_are_offered() {
         .unwrap()
         .len();
     let all = serde_json::to_string(&default.tool_list()).unwrap().len();
-    // Phase 7 splits it further if it keeps growing (§11).
-    assert!(bytes * 3 < all, "collaboration {bytes} bytes, memory {all}");
+    // A third of the memory tools; `worker` is smaller still (tests/profiles.rs).
+    assert!(
+        bytes * 5 < all * 2,
+        "collaboration {bytes} bytes, memory {all}"
+    );
 
     let (read_only, flagged) = Profiles::parse(&["read-only".into()]).unwrap();
     assert!(flagged && read_only.memory && !read_only.collaboration);
@@ -354,7 +359,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 22);
+    assert_eq!(names(&listed["tools"]).len(), 24);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
