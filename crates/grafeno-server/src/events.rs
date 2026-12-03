@@ -55,6 +55,30 @@ pub struct Feed {
     /// The events of this subscription, with their values (16.10),
     /// instead of the whole change log.
     pub subscription: Option<String>,
+    /// Only changes carrying one of these domain events (types or
+    /// families: `task`, `knowledge.superseded`); all when empty.
+    pub types: Vec<String>,
+}
+
+/// Whether `change` carries a domain event of one of `types` (any change
+/// when `types` is empty).
+pub fn carries(change: &Change, types: &[String]) -> bool {
+    types.is_empty()
+        || change
+            .events
+            .iter()
+            .any(|event| types.iter().any(|t| event.is(t)))
+}
+
+/// `task,knowledge.superseded` → its types, blanks left out.
+pub fn types_param(param: Option<&str>) -> Vec<String> {
+    param
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl Feed {
@@ -95,6 +119,9 @@ impl Feed {
                 "change"
             };
             for change in page.changes {
+                if !carries(&change, &self.types) {
+                    continue;
+                }
                 let data = serde_json::to_string(&change).unwrap_or_default();
                 self.queue.push_back(
                     Event::default()
@@ -127,6 +154,10 @@ pub struct Webhook {
     /// empty); the others are skipped.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Only changes carrying one of these domain events (`task`,
+    /// `knowledge.superseded`); all when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
     /// The last change delivered (or skipped).
     pub cursor: u64,
     pub created_at: Timestamp,
@@ -154,7 +185,8 @@ impl Webhook {
     }
 
     fn wants(&self, change: &Change) -> bool {
-        self.labels.is_empty() || change.labels.iter().any(|l| self.labels.contains(l))
+        (self.labels.is_empty() || change.labels.iter().any(|l| self.labels.contains(l)))
+            && carries(change, &self.events)
     }
 }
 

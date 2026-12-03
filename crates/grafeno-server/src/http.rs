@@ -647,6 +647,23 @@ pub async fn serve_on(
             }
         });
     }
+    // Leases past their time end on their own (`task.expired` on the
+    // change log), on the leader, when collaborative memory is on. A
+    // namespace with no lease costs one read of its expiry index.
+    if state.collaboration.settings.enabled {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                every.tick().await;
+                if !state.leading() {
+                    continue;
+                }
+                let state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || expire_leases(&state)).await;
+            }
+        });
+    }
     // Vector indexes created to be built in the background (16.7): a chunk
     // at a time, on the leader of a cluster (each chunk replicates).
     {
@@ -673,6 +690,26 @@ pub async fn serve_on(
 
 /// One round of background index builds: a chunk of each index pending,
 /// each in a write of its own, so other writes go between them.
+/// Ends the leases past their time, in every namespace that has one.
+fn expire_leases(state: &AppState) -> grafeno::Result<()> {
+    use grafeno_memory::collab::tasks;
+    let now = grafeno::Timestamp::now();
+    let read = state.db.begin_read()?;
+    let mut due = Vec::new();
+    for ns in read.namespaces()? {
+        if tasks::next_expiry(&read, &ns.name)?.is_some_and(|at| at <= now) {
+            due.push(ns.name);
+        }
+    }
+    drop(read);
+    for ns in due {
+        state
+            .writer
+            .write(move |tx| tasks::expire_due(tx, &ns, grafeno::Timestamp::now(), 256))?;
+    }
+    Ok(())
+}
+
 fn build_indexes(state: &AppState) -> grafeno::Result<()> {
     let read = state.db.begin_read()?;
     let mut pending = Vec::new();
@@ -4988,6 +5025,9 @@ struct ChangesParams {
     /// Keep the response open and send changes as they are committed
     /// (server-sent events); also with `Accept: text/event-stream`.
     stream: Option<bool>,
+    /// Only changes carrying these domain events, comma-separated
+    /// (`task,knowledge.superseded`).
+    events: Option<String>,
 }
 
 /// The namespace's change log after `since`: a page of JSON, or a stream
@@ -5010,10 +5050,17 @@ async fn changes(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     let since = resume.or(params.since).unwrap_or(0);
+    let types = crate::events::types_param(params.events.as_deref());
     if !wants_stream {
         let limit = params.limit.unwrap_or(500).min(MAX_PAGE);
+        let filter = types.clone();
         let page = blocking(&state, move |db| {
-            db.begin_read()?.changes(&ns, since, limit)
+            let mut page = db.begin_read()?.changes(&ns, since, limit)?;
+            // Continue after `through`: what was read, filtered out too.
+            page.through = page.next(since);
+            page.changes
+                .retain(|change| crate::events::carries(change, &filter));
+            Ok(page)
         })
         .await?;
         return Ok(Json(page).into_response());
@@ -5027,6 +5074,7 @@ async fn changes(
         gap_told: false,
         view: auth::current().view(),
         subscription: None,
+        types,
     };
     let stream = futures_util::stream::unfold(feed, |feed| async move {
         feed.next()
@@ -5083,6 +5131,7 @@ async fn subscription_events(
         gap_told: false,
         view,
         subscription: Some(name),
+        types: Vec::new(),
     };
     let stream = futures_util::stream::unfold(feed, |feed| async move {
         feed.next()
@@ -5190,6 +5239,9 @@ struct WebhookInput {
     secret: Option<String>,
     #[serde(default)]
     labels: Vec<String>,
+    /// Only changes carrying these domain events (`task`, `knowledge`).
+    #[serde(default)]
+    events: Vec<String>,
     /// Deliver from after this change; from now when not given.
     #[serde(default)]
     since: Option<u64>,
@@ -5241,6 +5293,7 @@ async fn create_webhook(
         url: input.url,
         secret: input.secret.filter(|s| !s.is_empty()),
         labels: input.labels,
+        events: input.events,
         cursor: since,
         created_at: Timestamp::now(),
         delivered: 0,

@@ -94,7 +94,8 @@ fn profiles_decide_which_tools_are_offered() {
             "knowledge_get",
             "knowledge_supersede",
             "knowledge_contradict",
-            "knowledge_resolve"
+            "knowledge_resolve",
+            "events_sync"
         ]
     );
     let out = collab_only.call("recall", json!({ "query": "x" })).unwrap();
@@ -341,7 +342,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 19);
+    assert_eq!(names(&listed["tools"]).len(), 20);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
@@ -863,4 +864,110 @@ fn two_agents_replacing_one_version_never_overwrite_each_other() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_reconnecting_agent_gets_exactly_what_it_missed_in_order() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::new(CollaborationSettings {
+        leases: grafeno_memory::collab::LeasePolicy {
+            default_secs: 60,
+            min_secs: 1,
+            max_secs: 3_600,
+        },
+        ..CollaborationSettings::default()
+    }));
+    let builder = server(&db, &collab, "builder");
+    let tester = server(&db, &collab, "tester");
+    let session = session_of(&builder, "builder");
+    for id in ["t1", "t2", "t3"] {
+        call(&builder, "task_create", json!({ "id": id, "title": id })).unwrap();
+    }
+    // The tester catches up and acknowledges.
+    let first = call(&tester, "events_sync", json!({ "types": ["task"] })).unwrap();
+    let created: Vec<&str> = first["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(created, ["t1", "t2", "t3"]);
+    call(
+        &tester,
+        "events_sync",
+        json!({ "cursor": first["cursor"], "limit": 1 }),
+    )
+    .unwrap();
+    // Away: the builder works on two tasks; one lease runs out.
+    for id in ["t1", "t2"] {
+        let claimed = call(
+            &builder,
+            "task_claim",
+            json!({ "id": id, "session": session, "lease_seconds": 60 }),
+        )
+        .unwrap();
+        call(
+            &builder,
+            "task_end",
+            json!({ "id": id, "lease": claimed["lease"], "fence": claimed["fence"], "how": "complete" }),
+        )
+        .unwrap();
+    }
+    call(
+        &builder,
+        "task_claim",
+        json!({ "id": "t3", "session": session, "lease_seconds": 1 }),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    // Back: no cursor given, the one kept is used; the expired lease is
+    // there to read.
+    let missed = call(&tester, "events_sync", json!({ "types": ["task"] })).unwrap();
+    let got: Vec<(String, String, u64)> = missed["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["type"].as_str().unwrap().to_owned(),
+                c["key"].as_str().unwrap().to_owned(),
+                c["v"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let kinds: Vec<(&str, &str)> = got
+        .iter()
+        .map(|(t, k, _)| (t.as_str(), k.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("task.claimed", "t1"),
+            ("task.completed", "t1"),
+            ("task.claimed", "t2"),
+            ("task.completed", "t2"),
+            ("task.claimed", "t3"),
+            ("task.expired", "t3"),
+        ]
+    );
+    assert!(
+        got.windows(2)
+            .all(|w| w[0].0 == w[1].0 || w[0].1 != w[1].1 || w[0].2 < w[1].2)
+    );
+    assert_eq!(missed["changes"][0]["agent"], "builder");
+    // Acknowledged: nothing new is exactly a cursor and no changes.
+    let done = call(
+        &tester,
+        "events_sync",
+        json!({ "cursor": missed["cursor"] }),
+    )
+    .unwrap();
+    assert_eq!(done, json!({ "cursor": missed["cursor"], "changes": [] }));
+    let again = call(&tester, "events_sync", json!({})).unwrap();
+    assert_eq!(again, done, "the cursor was kept");
+    // Cursors are per principal and name: the builder's own starts at 0.
+    let own = call(&builder, "events_sync", json!({ "types": ["agent"] })).unwrap();
+    assert_eq!(own["changes"][0]["type"], "agent.registered");
+    // A wrong filter is an error.
+    assert!(call(&tester, "events_sync", json!({ "entity": "nope" })).is_err());
 }

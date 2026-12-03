@@ -1,9 +1,10 @@
 //! The collaboration tools (profile `collaboration`): agents, sessions,
-//! presence, tasks and the resources they hold, and knowledge kept by
-//! version. Answers are compact: ids, versions and states, no prose.
+//! presence, tasks and the resources they hold, knowledge kept by version,
+//! and what happened since a cursor (`events_sync`). Answers are compact:
+//! ids, versions and states, no prose.
 
 use grafeno::Timestamp;
-use grafeno_memory::collab::{self, AgentSpec, knowledge, tasks};
+use grafeno_memory::collab::{self, AgentSpec, events, knowledge, tasks};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -30,6 +31,7 @@ pub(super) const TOOLS: &[&str] = &[
     "knowledge_supersede",
     "knowledge_contradict",
     "knowledge_resolve",
+    "events_sync",
 ];
 
 /// Those that write.
@@ -209,6 +211,7 @@ impl McpServer {
             "knowledge_supersede" => self.knowledge_supersede(arguments),
             "knowledge_contradict" => self.knowledge_contradict(arguments),
             "knowledge_resolve" => self.knowledge_resolve(arguments),
+            "events_sync" => self.events_sync(arguments),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -1207,6 +1210,100 @@ impl McpServer {
     }
 }
 
+impl McpServer {
+    /// What happened since a cursor, filtered. Handing a cursor back keeps
+    /// it on the server (the reader handled everything up to it); without
+    /// one, the cursor kept is where reading starts. Leases past their time
+    /// end first, so their `task.expired` is there to read.
+    fn events_sync(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            cursor: Option<u64>,
+            /// The cursor's name, one per reader of a principal ("main").
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            types: Vec<String>,
+            #[serde(default)]
+            task: Option<String>,
+            #[serde(default)]
+            entity: Option<String>,
+            #[serde(default)]
+            room: Option<String>,
+            #[serde(default)]
+            changes: bool,
+            #[serde(default)]
+            limit: Option<usize>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let name = args.name.unwrap_or_else(|| "main".into());
+        collab::check_key("cursor name", &name).map_err(describe)?;
+        let filter = events::Filter {
+            types: args.types,
+            task: args.task,
+            entity: args
+                .entity
+                .as_deref()
+                .map(crate::api::parse_id)
+                .transpose()
+                .map_err(describe)?
+                .map(|id| id.as_u128()),
+            room: args
+                .room
+                .as_deref()
+                .map(crate::api::parse_id)
+                .transpose()
+                .map_err(describe)?,
+            changes: args.changes,
+        };
+        let (principal, _) = self.principal();
+        let now = Timestamp::now();
+        if !self.access.read_only {
+            let due = tasks::next_expiry(&self.db.begin_read().map_err(describe)?, &ns)
+                .map_err(describe)?
+                .is_some_and(|at| at <= now);
+            if due {
+                self.write(|tx| tasks::expire_due(tx, &ns, now, 256))
+                    .map_err(describe)?;
+            }
+            if let Some(cursor) = args.cursor {
+                self.write(|tx| events::set_cursor(tx, &ns, &principal, &name, cursor, now))
+                    .map_err(describe)?;
+            }
+        }
+        let read = self.db.begin_read().map_err(describe)?;
+        let since = match args.cursor {
+            Some(cursor) => cursor,
+            None => events::cursor(&read, &ns, &principal, &name).map_err(describe)?,
+        };
+        let limit = args.limit.unwrap_or(100);
+        let synced = events::sync(&read, &ns, since, &filter, limit, now).map_err(describe)?;
+        let items: Vec<Value> = synced
+            .items
+            .iter()
+            .map(|item| {
+                let mut value = json!(item);
+                value["at"] = json!(item.at.iso());
+                value
+            })
+            .collect();
+        let mut out = json!({ "cursor": synced.cursor, "changes": items });
+        if synced.more {
+            out["more"] = json!(true);
+        }
+        if synced.gap {
+            out["gap"] = json!(true);
+            out["snapshot"] = json!(synced.snapshot);
+        }
+        Ok(ToolOutput::Compact(out))
+    }
+}
+
 /// The definitions of the collaboration tools: short descriptions,
 /// compact schemas.
 pub(super) fn definitions() -> Value {
@@ -1511,9 +1608,29 @@ pub(super) fn definitions() -> Value {
                     "outcome": { "type": "string", "enum": ["first", "second", "both", "neither"] },
                     "reason": { "type": "string" },
                     "evidence": { "type": "array", "items": { "type": "string" } },
-                    "namespace": namespace
+                    "namespace": namespace.clone()
                 },
                 "required": ["conflict", "outcome"]
+            }
+        },
+        {
+            "name": "events_sync",
+            "description": "What happened since your cursor, oldest first: {cursor, changes:[{seq, type, id, v, key, agent, other}], more}. \
+                Pass back the cursor you got once you handled it: it is kept for you (by name), and you get exactly what came after. \
+                gap: the log no longer holds it; snapshot is the open tasks now.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cursor": { "type": "integer", "minimum": 0, "description": "Handled up to here; default: the cursor kept." },
+                    "name": { "type": "string", "description": "Your cursor's name (default main), e.g. your agent id." },
+                    "types": { "type": "array", "items": { "type": "string" }, "description": "Types or families: task, task.claimed, knowledge, agent." },
+                    "task": { "type": "string", "description": "Only this task's events." },
+                    "entity": { "type": "string", "description": "Only events of or naming this id." },
+                    "room": { "type": "string", "description": "Only records anchored in this room or palace (id)." },
+                    "changes": { "type": "boolean", "description": "Also ordinary changes (type change)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "namespace": namespace
+                }
             }
         }
     ])
