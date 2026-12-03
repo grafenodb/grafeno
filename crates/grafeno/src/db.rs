@@ -1335,7 +1335,11 @@ impl ReadTx {
             return Ok(None);
         }
         let node: Option<Node> = read_record(&self.nodes, ns, id.as_u128())?;
-        Ok(node.and_then(|node| self.seen_node(ns, node)))
+        let node = node.and_then(|node| self.seen_node(ns, node));
+        if node.is_some() {
+            crate::live::node(&self.shared.live, ns, id);
+        }
+        Ok(node)
     }
 
     pub fn edge(&self, ns: &str, id: EdgeId) -> Result<Option<Edge>> {

@@ -164,6 +164,18 @@ impl ReadTx {
         direction: Direction,
         filter: &EdgeFilter,
     ) -> Result<Vec<Adjacent>> {
+        let entries = self.adjacent_unwatched(ns, node, direction, filter)?;
+        crate::live::expand(&self.shared.live, ns, node, &entries);
+        Ok(entries)
+    }
+
+    fn adjacent_unwatched(
+        &self,
+        ns: &str,
+        node: NodeId,
+        direction: Direction,
+        filter: &EdgeFilter,
+    ) -> Result<Vec<Adjacent>> {
         let entries = adjacent(&self.out, &self.inn, ns, node, direction, filter)?;
         let Some(view) = filter.view().or(self.view.as_deref()) else {
             return Ok(entries);
@@ -259,7 +271,7 @@ impl ReadTx {
             }
             if view.per_record(ns) {
                 return Ok(self
-                    .adjacent(ns, node, direction, filter)?
+                    .adjacent_unwatched(ns, node, direction, filter)?
                     .len()
                     .min(at_most));
             }
@@ -430,7 +442,9 @@ impl WriteTx {
     ) -> Result<Vec<(EdgeId, NodeId)>> {
         let out = self.tx.open_table(ADJ_OUT).map_err(storage)?;
         let inn = self.tx.open_table(ADJ_IN).map_err(storage)?;
-        Ok(adjacent(&out, &inn, ns, node, direction, filter)?
+        let entries = adjacent(&out, &inn, ns, node, direction, filter)?;
+        crate::live::expand(&self.shared.live, ns, node, &entries);
+        Ok(entries
             .into_iter()
             .map(|entry| (entry.edge, entry.other))
             .collect())

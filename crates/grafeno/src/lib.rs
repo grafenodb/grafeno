@@ -40,6 +40,7 @@ mod hyperedge_codec;
 mod index;
 mod indexing;
 mod interchange;
+pub mod live;
 mod memory;
 mod merge;
 mod migrations;

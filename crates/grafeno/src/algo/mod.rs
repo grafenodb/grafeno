@@ -564,6 +564,8 @@ pub(crate) struct Shared {
     projection_budget: std::sync::atomic::AtomicUsize,
     /// The change log's window and commit listeners.
     pub(crate) changes: crate::changes::Hub,
+    /// Who watches the walks of reads (live traversal); nothing is stored.
+    pub(crate) live: Arc<crate::live::Hub>,
     /// The planner's statistics per namespace.
     pub(crate) planner: crate::planstats::Cache,
     /// The database, for work that reads it in the background (planner
@@ -622,6 +624,7 @@ impl Default for Shared {
             aliases: Mutex::default(),
             projection_budget: std::sync::atomic::AtomicUsize::new(DEFAULT_PROJECTION_CACHE),
             changes: crate::changes::Hub::default(),
+            live: Arc::default(),
             audit_retention: crate::audit::Retention::default(),
             planner: crate::planstats::Cache::default(),
             replication: std::sync::atomic::AtomicBool::new(false),
