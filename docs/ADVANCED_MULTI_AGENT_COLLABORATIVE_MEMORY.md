@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phase 0 (audit and baseline) in progress since 2026-12-02.**
+**Status: Phase 0 (audit and baseline) done on 2026-12-02; Phase 1 (identity and presence) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -167,7 +167,7 @@ Verified in the code of `main` at `dd1a099` (Grafeno 0.7.1, 2026-12-02).
 
 - Protocol versions 2025-06-18, 2025-03-26 and 2024-11-05; stdio and
   remote (the tools run on a server, as an account).
-- 43 tools, all listed to every client except that a read-only access
+- 39 tools, all listed to every client except that a read-only access
   hides the writing ones. No profiles.
 - Every JSON answer is sent twice: pretty-printed in `content` text and
   again in `structuredContent`.
@@ -243,13 +243,88 @@ laptop (AMD Ryzen 7 7435HS, 16 threads, 32 GB, Docker Desktop on
 Windows 11), release builds, the database files on the container's own
 disk. Comparisons are only made between runs in that environment.
 
+Other containers (unrelated services) were running on the same Docker
+host during the runs: numbers vary by about ±20 % and only larger
+differences count.
+
 ### 4.1 Engine (`cargo bench -p grafeno --bench engine`)
 
-_Pending: running._
+Databases in memory (no fsync); criterion, median with its interval.
+These are the numbers every later phase is compared with, with
+collaboration off and on.
+
+| Operation | Baseline (`dd1a099`) |
+| --- | ---: |
+| Write 100 nodes with text in one transaction | 11.5 ms (10.7–12.3) |
+| Write 1 node with text and a 64-d vector (2k nodes) | 3.34 ms (3.18–3.45) |
+| Write 1 edge (own transaction) | 115 µs (109–121) |
+| Get a node (10k nodes) | 0.77 µs |
+| Neighbors, both directions (10k nodes, 40k edges) | 24.1 µs |
+| k-hop, depth 2 | 10.2 µs |
+| Shortest path, at most 6 hops | 1.84 ms |
+| BM25, 3-word query, top 10 (10k notes) | 223 µs |
+| HNSW top 10, 10k × 128-d, `ef` 32 / 64 / 128 | 0.57 / 0.98 / 1.73 ms |
 
 ### 4.2 Collaboration baseline (`examples/collab_baseline.rs`)
 
-_Pending: running._
+`cargo run --release -p grafeno-server --example collab_baseline -- 1000`
+
+**MCP exposure.** `tools/list` holds 39 tools in 42 822 bytes, about
+**10 700 tokens** (estimate: bytes / 4, not a tokenizer count), sent to
+every client at the start of every session. Largest definitions:
+`remember` 3 213 bytes, `palace_walk` 2 205, `recall` 2 057,
+`palace_reflect` 2 022, `relate` 2 019; median 879.
+
+**MCP answers** (bytes of the `content` text / of `structuredContent`;
+a client receives both today):
+
+| Answer | Text | Structured | Both |
+| --- | ---: | ---: | ---: |
+| `checkpoint` | 69 | 60 | 129 |
+| `resume` | 517 | 374 | 891 |
+| `changes`, nothing new | 86 | 65 | 151 |
+| `changes`, 20 entries | 5 717 | 3 650 | 9 367 |
+| `palace_enter`, budget 1 500, 30 memories in the room | 8 037 | 6 866 | 14 903 |
+
+Pretty-printing makes the text 14–57 % larger than the same JSON compact,
+and the JSON is then sent a second time.
+
+**Claiming tasks with today's primitives.** 200 tasks, agents as
+threads, each walking the tasks from its own offset and trying the ones
+it reads as pending, through the group-commit writer, database file with
+immediate durability. *Claims/s* is successful claims over the run's
+wall time (every agent's reads of tasks already taken included);
+latency is per attempt.
+
+| Agents | Way | Claims/s | p50 ms | p95 ms | p99 ms | Owners recorded | **Duplicate owners** |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | read-then-write | 669 | 1.24 | 3.40 | 4.58 | 200 | 0 |
+| 1 | one transaction | 681 | 1.28 | 2.91 | 3.33 | 200 | 0 |
+| 10 | read-then-write | 3 366 | 2.53 | 5.69 | 8.87 | 989 | **789** |
+| 10 | one transaction | 717 | 2.61 | 5.31 | 7.57 | 200 | 0 |
+| 50 | read-then-write | 4 477 | 8.10 | 15.02 | 16.19 | 363 | **163** |
+| 50 | one transaction | 2 711 | 6.30 | 13.66 | 16.21 | 200 | 0 |
+| 100 | read-then-write | 3 648 | 8.96 | 14.48 | 15.90 | 294 | **94** |
+| 100 | one transaction | 2 619 | 9.26 | 25.27 | 27.84 | 200 | 0 |
+| 500 | read-then-write | 720 | 18.02 | 58.18 | 60.78 | 290 | **90** |
+| 500 | one transaction | 449 | 16.60 | 117.92 | 131.01 | 200 | 0 |
+| 1 000 | read-then-write | 476 | 14.99 | 46.53 | 50.80 | 407 | **207** |
+| 1 000 | one transaction | 230 | 12.44 | 144.91 | 175.51 | 200 | 0 |
+
+A client that reads and then writes (REST `GET` then `PATCH`) gives one
+task to several agents as soon as there are two of them; a check and a
+write in one transaction never does, at any scale, and is what Phase 2
+builds on. Its tail latency grows with the agents waiting for the one
+writer (p99 175 ms with 1 000): that is the number Phase 2 must keep or
+improve. Its "claims/s" is lower only because it records no false
+claims.
+
+**Presence as a graph write per heartbeat** (each agent updating its
+node as fast as it can): 4 164 heartbeats/s with 10 agents, 14 677 with
+100, 25 690 with 1 000. With 1 000 agents beating every 10 s that is 100
+writes/s, a durable commit and a change log entry each, for no lasting
+information, and at the rate above it takes the writer whole: presence
+stays out of the graph (D5).
 
 ## 5. Findings
 
@@ -266,12 +341,17 @@ _Pending: running._
   decision superseded; a domain event type and the entity's version in
   the entry fix that, compatibly (optional serde fields).
 - **F4. Checkpoint lookup is linear** in the namespace's checkpoints.
-- **F5. MCP exposure is heavy**: every client gets every tool; every JSON
-  answer is sent twice, pretty-printed (measured in §4.2).
+- **F5. MCP exposure is heavy**: every client gets all 39 tools, about
+  10 700 tokens (estimate), and every JSON answer is sent twice, the text
+  pretty-printed (§4.2).
 - **F6. Maintenance can archive coordination state** (checkpoints, tasks,
   decisions in force) as weak memories.
 - **F7. Presence written to the graph would cost a durable write per
-  heartbeat** (measured in §4.2): presence must live in memory.
+  heartbeat** (§4.2): presence must live in memory.
+- **F9. Read-then-write claims are unsafe at any concurrency** (§4.2:
+  789 duplicate owners for 200 tasks with 10 agents); one-transaction
+  claims are safe at every scale measured (0 duplicates up to 1 000
+  agents), with a p99 that grows with the queue for the single writer.
 - **F8. The `state` table** (per-namespace key-value, transactional,
   replicated, backed up, not exported, invisible to GQ) is the right home
   for counters (fencing tokens) and for small operational indexes; it
@@ -421,7 +501,7 @@ Compact by default, stable names, `detail` = `compact` | `standard` |
 
 ## 11. Phases, tasks and acceptance criteria
 
-### Phase 0 — Audit and baseline
+### Phase 0 — Audit and baseline — **done 2026-12-02**
 
 Tasks: audit (§2–3), reusable components, technical design (§6–9),
 initial benchmarks (§4), contracts (§8).
@@ -545,5 +625,8 @@ model in the engine; compatibility kept.
 
 | Date | Step | Commit |
 | --- | --- | --- |
-| 2026-12-02 | Phase 0 started: audit of `dd1a099`, capability classification, design, risks, phases | _this commit_ |
-| 2026-12-02 | Windows Application Control blocks every newly built binary (os error 4551, also after deleting them): builds and measurements moved to Docker | — |
+| 2026-12-02 | Phase 0 started: audit of `dd1a099`, capability classification, design, risks, phases | `3b14f2c` |
+| 2026-12-02 | Windows Application Control blocks every newly built binary (os error 4551, also after deleting them): builds, tests and measurements moved to Docker (`rust:1.99.1-bookworm`) | — |
+| 2026-12-02 | Engine baseline (`cargo bench -p grafeno --bench engine`, Docker) recorded in §4.1 | _this commit_ |
+| 2026-12-02 | `examples/collab_baseline.rs`: MCP exposure and answer sizes, claims with today's primitives (1–1 000 agents), presence as graph writes; results in §4.2 | _this commit_ |
+| 2026-12-02 | **Phase 0 done**: every capability classified (§3), design (§6–9), contracts (§8), baseline (§4) | _this commit_ |
