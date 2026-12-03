@@ -92,6 +92,28 @@ fn the_file_is_edited_in_place() {
     assert!(!settings::unset(&path, "indexing.mode").unwrap());
 }
 
+/// Collaborative memory's settings are set by command like the rest, and
+/// checked as the server reads them.
+#[test]
+fn collaboration_settings_are_set_by_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grafeno.toml");
+    std::fs::write(&path, FILE).unwrap();
+    settings::set(&path, "collaboration.lease_default_secs", &json!(600)).unwrap();
+    settings::set(&path, "collaboration.enabled", &json!(false)).unwrap();
+    assert_eq!(
+        settings::get(&path, "collaboration.lease_default_secs").unwrap(),
+        Some(json!(600))
+    );
+    let config = grafeno_server::config::Config::load(&path).unwrap();
+    assert_eq!(config.collaboration.lease_default_secs, Some(600));
+    assert_eq!(config.collaboration.enabled, Some(false));
+    // A value the server would not take is refused.
+    assert!(settings::set(&path, "collaboration.lease_default_secs", &json!("soon")).is_err());
+    assert!(settings::set(&path, "collaboration.nonsense", &json!(1)).is_err());
+    assert!(settings::unset(&path, "collaboration.enabled").unwrap());
+}
+
 #[tokio::test]
 async fn owners_change_the_settings_with_gq() {
     let dir = tempfile::tempdir().unwrap();

@@ -15,8 +15,8 @@ kept first.
 
 ## Unreleased
 
-Collaborative memory, in progress
-([roadmap](docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md)): several
+Collaborative memory ([guide](docs/collaboration.md),
+[roadmap](docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md)): several
 agents, of any provider, on one memory.
 
 - Agents and their sessions: `agent_register`, `agent_heartbeat`,
@@ -106,7 +106,15 @@ agents, of any provider, on one memory.
   `:Task` nodes are not affected.
 - `[collaboration]` settings: `enabled`, `presence_secs`, `max_present`,
   `max_sessions_per_agent`, `lease_default_secs`, `lease_min_secs`,
-  `lease_max_secs`.
+  `lease_max_secs`; set by command like every setting
+  (`grafeno config set collaboration.lease_default_secs 600`).
+- `GET /v1/about` lists the capabilities `collaboration`,
+  `tools.profiles`, `changes.events` and `cluster.tools`, so a client can
+  check for them before offering them.
+- A guide: [docs/collaboration.md](docs/collaboration.md).
+- **Fixed**: the descriptions of `changes`, `find_matches`,
+  `palace_enter` and `agent_start` carried runs of spaces, sent to every
+  client on each `tools/list`.
 
 ## 0.7.1 (2026-12-02)
 

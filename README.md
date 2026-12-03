@@ -153,6 +153,10 @@ It listens on `127.0.0.1:7810` by default. Data in `--memory` is lost when
 the process exits. For persistent, authenticated
 configuration, follow the [server guide](docs/install.md#settings).
 
+Several agents working at once on one memory, each with its own key, take
+tasks under leases and keep up with each other through one server: see
+[collaborative memory](docs/collaboration.md).
+
 ## Repository structure
 
 | Directory | Responsibility |
@@ -188,6 +192,7 @@ Node: only those tests use it.
 - [Batched reads: contract, tests and reproducible measurements](docs/read-many.md).
 - [Security](docs/security.md): what the engine protects, what the operator does, and the review of November 2026.
 - [Mental Palace](docs/mental-palace.md): memories arranged into rooms and found again by where they are, over MCP.
+- [Collaborative memory](docs/collaboration.md): several agents on one memory, with task leases, fencing tokens, resources, knowledge by version and incremental sync.
 - [Graph expansion](docs/graph-expansion.md): batched neighborhoods (the endpoint the Studio's graph view uses).
 - [Development history](docs/development-history.md): every phase built so far, in detail.
 
