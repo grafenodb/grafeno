@@ -15,10 +15,13 @@
 //! - [`tasks`]: tasks reserved by leases with fencing tokens: one holder
 //!   at a time, and nothing done with an old lease counts; dependencies,
 //!   the claimable tasks by priority, block, unblock and hand-off.
+//! - [`knowledge`]: versions of a memory written one at a time against
+//!   the version read, and contradictions settled explicitly.
 //! - [`resources`]: what a task's lease holds, exclusive or shared, taken
 //!   all at once or not at all.
 
 pub mod identity;
+pub mod knowledge;
 pub mod presence;
 pub mod resources;
 pub mod tasks;
@@ -57,6 +60,8 @@ pub(crate) mod kinds {
     pub const DEPENDENT: &str = "collab.task.dependent";
     /// `resource key` → [`super::resources::Resource`].
     pub const RESOURCE: &str = "collab.resource";
+    /// `contradicts fact id` → [`super::knowledge::Resolution`].
+    pub const RESOLUTION: &str = "collab.resolution";
 }
 
 /// Checks an identifier given by an agent (an agent id, a task key): 1 to
