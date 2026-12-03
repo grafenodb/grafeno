@@ -329,6 +329,22 @@ pub fn register(
     agent.sessions.push(session.id.clone());
     store(tx, ns, kinds::SESSION, &session.id, &session)?;
     store(tx, ns, kinds::AGENT, &agent.agent_id, &agent)?;
+    let kind = if created {
+        "agent.registered"
+    } else if changed {
+        "agent.updated"
+    } else {
+        "agent.connected"
+    };
+    tx.annotate_node(
+        ns,
+        agent.node,
+        grafeno::ChangeEvent::new(kind)
+            .v(agent.version)
+            .key(agent.agent_id.clone())
+            .agent(Some(&agent.agent_id))
+            .other(session.id.clone()),
+    )?;
     Ok(Registered {
         agent,
         session,
@@ -412,6 +428,17 @@ pub fn end_session(
     if let Some(mut agent) = load::<Agent>(tx, ns, kinds::AGENT, &session.agent_id)? {
         agent.sessions.retain(|open| open != id);
         store(tx, ns, kinds::AGENT, &agent.agent_id, &agent)?;
+        if tx.node(ns, agent.node)?.is_some() {
+            tx.annotate_node(
+                ns,
+                agent.node,
+                grafeno::ChangeEvent::new("agent.disconnected")
+                    .v(agent.version)
+                    .key(agent.agent_id.clone())
+                    .agent(Some(&agent.agent_id))
+                    .other(id),
+            )?;
+        }
     }
     Ok(true)
 }

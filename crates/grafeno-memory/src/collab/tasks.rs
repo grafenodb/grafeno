@@ -563,6 +563,15 @@ fn save(
             Ok(())
         }
     })?;
+    // What happened, on the task's entry of the change log (Phase 5).
+    let mut said = grafeno::ChangeEvent::new(format!("task.{}", event.as_str()))
+        .v(task.version)
+        .key(task.key.clone())
+        .agent(step.agent);
+    if let Some(other) = step.other {
+        said = said.other(other);
+    }
+    tx.annotate_node(ns, task.node, said)?;
     let ready = ready_key(task);
     if task.is_ready() {
         tx.put_state(ns, kinds::READY, &ready, task.key.as_bytes())?;

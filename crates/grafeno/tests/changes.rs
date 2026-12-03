@@ -173,3 +173,51 @@ fn listeners_hear_each_commit() {
         [("a".to_owned(), 1), ("b".to_owned(), 2)]
     );
 }
+
+#[test]
+fn domain_events_ride_on_their_records_entries() {
+    use grafeno::{Change, ChangeEvent};
+    let db = Grafeno::in_memory().unwrap();
+    let (task, other) = db
+        .write(|tx| {
+            let task = tx.create_node("a", NewNode::new("Task"))?;
+            let other = tx.create_node("a", NewNode::new("Note"))?;
+            // On the entry the transaction made: no entry of its own.
+            tx.annotate_node("a", task, ChangeEvent::new("task.created").v(1).key("t"))?;
+            Ok((task, other))
+        })
+        .unwrap();
+    // A record the transaction did not change gets an `updated` entry with
+    // no parts; two events of one record stay on its one entry, in order.
+    db.write(|tx| {
+        tx.annotate_node("a", other, ChangeEvent::new("note.seen"))?;
+        tx.annotate_node(
+            "a",
+            other,
+            ChangeEvent::new("note.seen.again").agent(Some("x")),
+        )
+    })
+    .unwrap();
+    let page = db.begin_read().unwrap().changes("a", 0, 10).unwrap();
+    assert_eq!(page.changes.len(), 3);
+    assert_eq!(page.changes[0].node, Some(task));
+    assert_eq!(page.changes[0].events[0].kind, "task.created");
+    assert!(page.changes[1].events.is_empty());
+    let seen = &page.changes[2];
+    assert_eq!((seen.op, seen.parts.len()), (ChangeOp::Updated, 0));
+    let kinds: Vec<&str> = seen.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["note.seen", "note.seen.again"]);
+    assert!(seen.events[0].is("note") && !seen.events[0].is("not"));
+    // Entries without events are written as before; old entries read.
+    let plain = serde_json::to_value(&page.changes[1]).unwrap();
+    assert!(plain.get("events").is_none());
+    let mut old = plain.clone();
+    old.as_object_mut().unwrap().remove("values");
+    let back: Change = serde_json::from_value(old).unwrap();
+    assert!(back.events.is_empty());
+    // No such record: an error; no log: nothing.
+    assert!(
+        db.write(|tx| tx.annotate_node("a", grafeno::NodeId::new(), ChangeEvent::new("x")))
+            .is_err()
+    );
+}

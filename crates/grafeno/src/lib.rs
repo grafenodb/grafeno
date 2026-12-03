@@ -71,7 +71,7 @@ pub use access::{
     Account, AccountKind, ApiKey, Grant, KeyScope, Principal, Role, Session, check_principal_name,
 };
 pub use backup::{BackupStats, CompactOptions, Compaction, Vacuumed};
-pub use changes::{Change, ChangeOp, ChangePage, Part, Retention};
+pub use changes::{Change, ChangeEvent, ChangeOp, ChangePage, Part, Retention};
 pub use check::{CheckReport, CompactReport, RebuildReport, VectorHealth};
 pub use compress::{Compression, DictionaryInfo, StoredKind, TrainOptions};
 pub use constraints::{

@@ -19,7 +19,10 @@
 //!   the version read, and contradictions settled explicitly.
 //! - [`resources`]: what a task's lease holds, exclusive or shared, taken
 //!   all at once or not at all.
+//! - [`events`]: what happened since a cursor the agent keeps, filtered:
+//!   the domain events the transitions above put on the change log.
 
+pub mod events;
 pub mod identity;
 pub mod knowledge;
 pub mod presence;
@@ -62,6 +65,8 @@ pub(crate) mod kinds {
     pub const RESOURCE: &str = "collab.resource";
     /// `contradicts fact id` → [`super::knowledge::Resolution`].
     pub const RESOLUTION: &str = "collab.resolution";
+    /// `reader, 0x1f, name` → [`super::events::Cursor`].
+    pub const CURSOR: &str = "collab.cursor";
 }
 
 /// Checks an identifier given by an agent (an agent id, a task key): 1 to

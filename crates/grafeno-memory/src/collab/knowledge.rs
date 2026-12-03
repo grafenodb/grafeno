@@ -414,6 +414,17 @@ pub fn supersede(
     )? {
         crate::palace::anchor(tx, ns, id, locus, None)?;
     }
+    tx.annotate_node(
+        ns,
+        id,
+        grafeno::ChangeEvent::new(match change {
+            Change::Supersession => "knowledge.superseded",
+            Change::Correction => "knowledge.corrected",
+        })
+        .v(at.version + 1)
+        .agent(Some(by))
+        .other(old.to_string()),
+    )?;
     Ok(Ok(Superseded {
         old,
         new: id,
@@ -457,7 +468,13 @@ pub fn contradict(
         fact = fact.prop(REASON, reason);
     }
     fact.sources = evidence.to_vec();
-    Ok((tx.create_edge(ns, fact)?, true))
+    let fact = tx.create_edge(ns, fact)?;
+    tx.annotate_edge(
+        ns,
+        fact,
+        grafeno::ChangeEvent::new("knowledge.contradicted").agent(Some(by)),
+    )?;
+    Ok((fact, true))
 }
 
 /// How a contradiction is settled.
@@ -472,6 +489,17 @@ pub enum Outcome {
     Both,
     /// Neither holds.
     Neither,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::First => "first",
+            Outcome::Second => "second",
+            Outcome::Both => "both",
+            Outcome::Neither => "neither",
+        }
+    }
 }
 
 /// A contradiction settled, as recorded.
@@ -568,6 +596,13 @@ pub fn resolve(
         archived,
     };
     store(tx, ns, kinds::RESOLUTION, &fact.to_string(), &resolution)?;
+    tx.annotate_edge(
+        ns,
+        fact,
+        grafeno::ChangeEvent::new("knowledge.resolved")
+            .agent(Some(by))
+            .key(outcome.as_str()),
+    )?;
     Ok((resolution, true))
 }
 

@@ -10,6 +10,11 @@
 //! keeps a window ([`Retention`]): at most so many entries per namespace,
 //! none older than so many seconds. A follower that falls behind the
 //! window learns it (`ChangePage::gap`) and starts over from the graph.
+//!
+//! An entry may also carry domain events ([`ChangeEvent`]): what a write
+//! meant (`task.claimed`, `knowledge.superseded`) and the entity's version
+//! after it, so followers can filter on what happened instead of reading
+//! every record. Readers that do not know them ignore them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -81,6 +86,74 @@ pub struct Change {
     /// The values event subscriptions asked for (16.10); none otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<crate::subscriptions::ChangeValues>,
+    /// What the change meant, in order, when the writer said so
+    /// ([`WriteTx::annotate_node`]); none for an ordinary write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<ChangeEvent>,
+}
+
+/// A domain event carried by a change: its type (`task.claimed`), the
+/// entity's version after it, and who and what else it concerns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The entity's version after the event, when it has versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u64>,
+    /// The entity's key, when it has one besides its id (a task's key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The agent that caused it, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Another entity it concerns (the version replaced, the agent a task
+    /// was handed to), by id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+impl ChangeEvent {
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            v: None,
+            key: None,
+            agent: None,
+            other: None,
+        }
+    }
+
+    pub fn v(mut self, v: u64) -> Self {
+        self.v = Some(v);
+        self
+    }
+
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    pub fn agent(mut self, agent: Option<&str>) -> Self {
+        self.agent = agent.map(str::to_owned);
+        self
+    }
+
+    pub fn other(mut self, other: impl Into<String>) -> Self {
+        self.other = Some(other.into());
+        self
+    }
+
+    /// Whether its type is `pattern`, or under it (`task` or `task.`
+    /// matches `task.claimed`).
+    pub fn is(&self, pattern: &str) -> bool {
+        let pattern = pattern.trim_end_matches('.');
+        self.kind == pattern
+            || self
+                .kind
+                .strip_prefix(pattern)
+                .is_some_and(|rest| rest.starts_with('.'))
+    }
 }
 
 /// What [`ReadTx::changes`] returns.
@@ -290,6 +363,16 @@ impl Pending {
         if !change.nodes.is_empty() {
             entry.nodes = change.nodes;
         }
+        entry.events.extend(change.events);
+    }
+
+    /// Adds an event to the record's entry, if it has one.
+    fn add_event(&mut self, ns: &str, id: u128, is_edge: bool, event: &ChangeEvent) -> bool {
+        let Some(at) = self.find(ns, id, is_edge) else {
+            return false;
+        };
+        self.entries[at].1.events.push(event.clone());
+        true
     }
 }
 
@@ -317,6 +400,7 @@ impl WriteTx {
             by: self.actor.as_ref().map(|actor| actor.name.clone()),
             via: self.origin.as_ref().and_then(|origin| origin.via.clone()),
             values: None,
+            events: Vec::new(),
         };
         self.pending_changes
             .add(ns, node.id.as_u128(), false, change);
@@ -345,6 +429,7 @@ impl WriteTx {
             by: self.actor.as_ref().map(|actor| actor.name.clone()),
             via: self.origin.as_ref().and_then(|origin| origin.via.clone()),
             values: None,
+            events: Vec::new(),
         };
         self.pending_changes
             .add(ns, edge.id.as_u128(), true, change);
@@ -376,6 +461,7 @@ impl WriteTx {
             by: self.actor.as_ref().map(|actor| actor.name.clone()),
             via: self.origin.as_ref().and_then(|origin| origin.via.clone()),
             values: None,
+            events: Vec::new(),
         };
         self.pending_changes
             .add(ns, edge.id.as_u128(), true, change);
@@ -393,6 +479,45 @@ impl WriteTx {
         if let Some(node) = self.node(ns, id)? {
             self.log_node(ns, &node, ChangeOp::Updated, Some(part));
         }
+        Ok(())
+    }
+
+    /// Says what this transaction's change to node `id` meant: the event
+    /// rides on the node's entry in the log (one is added, `updated` with
+    /// no parts, if the node did not change). Nothing when the log is off;
+    /// an error if there is no such node.
+    pub fn annotate_node(&mut self, ns: &str, id: NodeId, event: ChangeEvent) -> Result<()> {
+        if !self.logging()
+            || self
+                .pending_changes
+                .add_event(ns, id.as_u128(), false, &event)
+        {
+            return Ok(());
+        }
+        let node = self
+            .node(ns, id)?
+            .ok_or_else(|| grafeno_core::Error::Invalid(format!("no node {id}")))?;
+        self.log_node(ns, &node, ChangeOp::Updated, None);
+        self.pending_changes
+            .add_event(ns, id.as_u128(), false, &event);
+        Ok(())
+    }
+
+    /// [`WriteTx::annotate_node`] for an edge.
+    pub fn annotate_edge(&mut self, ns: &str, id: EdgeId, event: ChangeEvent) -> Result<()> {
+        if !self.logging()
+            || self
+                .pending_changes
+                .add_event(ns, id.as_u128(), true, &event)
+        {
+            return Ok(());
+        }
+        let edge = self
+            .edge(ns, id)?
+            .ok_or_else(|| grafeno_core::Error::Invalid(format!("no edge {id}")))?;
+        self.log_edge(ns, &edge, ChangeOp::Updated);
+        self.pending_changes
+            .add_event(ns, id.as_u128(), true, &event);
         Ok(())
     }
 
