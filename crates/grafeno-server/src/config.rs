@@ -95,6 +95,9 @@
 //! presence_secs = 60     # present this long after a heartbeat
 //! max_present = 10000    # sessions present at once per namespace
 //! max_sessions_per_agent = 16  # open at once; the oldest closes beyond
+//! lease_default_secs = 900     # a task lease that names no length
+//! lease_min_secs = 5
+//! lease_max_secs = 86400       # longer requests get this
 //! ```
 
 use std::net::SocketAddr;

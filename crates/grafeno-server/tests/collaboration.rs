@@ -79,7 +79,14 @@ fn profiles_decide_which_tools_are_offered() {
             "agent_register",
             "agent_heartbeat",
             "agent_list",
-            "agent_disconnect"
+            "agent_disconnect",
+            "task_create",
+            "task_get",
+            "task_list",
+            "task_claim",
+            "task_renew",
+            "task_end",
+            "task_cancel"
         ]
     );
     let out = collab_only.call("recall", json!({ "query": "x" })).unwrap();
@@ -88,10 +95,7 @@ fn profiles_decide_which_tools_are_offered() {
         .unwrap()
         .len();
     let all = serde_json::to_string(&default.tool_list()).unwrap().len();
-    assert!(
-        bytes * 10 < all,
-        "collaboration {bytes} bytes, memory {all}"
-    );
+    assert!(bytes * 4 < all, "collaboration {bytes} bytes, memory {all}");
 
     let (read_only, flagged) = Profiles::parse(&["read-only".into()]).unwrap();
     assert!(flagged && read_only.memory && !read_only.collaboration);
@@ -328,7 +332,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 4);
+    assert_eq!(names(&listed["tools"]).len(), 11);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
@@ -392,4 +396,234 @@ async fn agents_over_http_are_bound_to_their_keys() {
     let text = rows.to_string();
     assert!(text.contains("backend-agent"), "{text}");
     assert!(text.contains("account:"), "{text}");
+}
+
+// ------------------------------------------------------------- tasks
+
+fn session_of(server: &McpServer, agent: &str) -> String {
+    call(server, "agent_register", json!({ "agent_id": agent })).unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn simultaneous_claims_over_mcp_have_exactly_one_winner() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let lead = server(&db, &collab, "lead");
+    call(
+        &lead,
+        "task_create",
+        json!({ "id": "task-001", "title": "Shared work" }),
+    )
+    .unwrap();
+    let agents: Vec<(McpServer, String)> = ["grok", "agy", "codex"]
+        .iter()
+        .cycle()
+        .take(30)
+        .enumerate()
+        .map(|(i, name)| {
+            let server = server(&db, &collab, &format!("{name}-{i}"));
+            let session = session_of(&server, &format!("{name}-{i}"));
+            (server, session)
+        })
+        .collect();
+    let barrier = Arc::new(std::sync::Barrier::new(agents.len()));
+    let handles: Vec<_> = agents
+        .into_iter()
+        .map(|(server, session)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                call(
+                    &server,
+                    "task_claim",
+                    json!({ "id": "task-001", "session": session }),
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+    let answers: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let won: Vec<&Value> = answers.iter().filter(|a| a["ok"] == true).collect();
+    assert_eq!(won.len(), 1, "{answers:?}");
+    assert_eq!(won[0]["fence"], 1);
+    for lost in answers.iter().filter(|a| a["ok"] == false) {
+        assert_eq!(lost["error"], "unavailable");
+        assert!(lost["owner"].is_string());
+        // Compact: a refusal is a handful of fields.
+        assert!(lost.to_string().len() < 200, "{lost}");
+    }
+}
+
+#[test]
+fn a_release_hands_the_task_on_and_the_old_lease_is_refused() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let codex = server(&db, &collab, "codex");
+    let agy = server(&db, &collab, "agy");
+    let (c, a) = (session_of(&codex, "codex"), session_of(&agy, "agy"));
+    call(
+        &codex,
+        "task_create",
+        json!({ "id": "task-001", "title": "Auth" }),
+    )
+    .unwrap();
+    let claimed = call(
+        &codex,
+        "task_claim",
+        json!({ "id": "task-001", "session": c, "lease_seconds": 900, "expected_version": 1 }),
+    )
+    .unwrap();
+    assert_eq!(claimed["ok"], true);
+    let (lease, fence) = (claimed["lease"].clone(), claimed["fence"].clone());
+    let refused = call(
+        &agy,
+        "task_claim",
+        json!({ "id": "task-001", "session": a }),
+    )
+    .unwrap();
+    assert_eq!(refused["error"], "unavailable");
+    assert_eq!(refused["owner"], "codex");
+    // Another agent cannot end codex's lease, even knowing it.
+    let stolen = call(
+        &agy,
+        "task_end",
+        json!({ "id": "task-001", "lease": lease, "fence": fence }),
+    )
+    .unwrap();
+    assert_eq!(stolen["error"], "not_holder");
+    let started = call(
+        &codex,
+        "task_renew",
+        json!({ "id": "task-001", "lease": lease, "fence": fence, "start": true }),
+    )
+    .unwrap();
+    assert_eq!(started["status"], "in_progress");
+    let released = call(
+        &codex,
+        "task_end",
+        json!({ "id": "task-001", "lease": lease, "fence": fence,
+                "reason": "quota_exhausted", "checkpoint": "checkpoint-004" }),
+    )
+    .unwrap();
+    assert_eq!(released["status"], "pending");
+    let taken = call(
+        &agy,
+        "task_claim",
+        json!({ "id": "task-001", "session": a }),
+    )
+    .unwrap();
+    assert_eq!(taken["ok"], true);
+    assert!(taken["fence"].as_u64() > fence.as_u64());
+    for how in ["release", "complete", "fail"] {
+        let stale = call(
+            &codex,
+            "task_end",
+            json!({ "id": "task-001", "lease": lease, "fence": fence, "how": how }),
+        )
+        .unwrap();
+        assert_eq!(stale["ok"], false, "{how}");
+        assert_eq!(stale["error"], "stale", "{how}");
+    }
+    let got = call(&agy, "task_get", json!({ "id": "task-001", "history": 0 })).unwrap();
+    assert_eq!(got["owner"], "agy");
+    assert_eq!(got["checkpoint"], "checkpoint-004");
+    assert_eq!(got["last"]["agent"], "codex");
+    let events: Vec<&str> = got["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        ["created", "claimed", "started", "released", "claimed"]
+    );
+    let listed = call(&agy, "task_list", json!({ "status": ["reserved"] })).unwrap();
+    assert_eq!(listed["tasks"][0]["id"], "task-001");
+    // Only the creator (or an administrator) cancels.
+    let refused = call(&agy, "task_cancel", json!({ "id": "task-001" })).unwrap_err();
+    assert!(refused.contains("creator"), "{refused}");
+    let cancelled = call(&codex, "task_cancel", json!({ "id": "task-001" })).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn gq_rest_and_batch_cannot_change_a_task() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let state = AppState::new(db.clone(), Some(OWNER));
+    let collab = state.collaboration.clone();
+    let app = router(state);
+    let lead = server(&db, &collab, "lead");
+    call(
+        &lead,
+        "task_create",
+        json!({ "id": "t1", "title": "Guarded" }),
+    )
+    .unwrap();
+    let node = db
+        .begin_read()
+        .unwrap()
+        .nodes_with_label(NS, "Task")
+        .unwrap()[0];
+
+    let (ok, body) = request(
+        &app,
+        "POST",
+        OWNER,
+        "/v1/team/query",
+        json!({ "query": "MATCH (t:Task) SET t.status = 'completed' RETURN t" }),
+    )
+    .await;
+    assert!(!ok, "GQ changed a task: {body}");
+    let (ok, body) = request(
+        &app,
+        "PATCH",
+        OWNER,
+        &format!("/v1/team/nodes/{node}"),
+        json!({ "props": { "owner": "mallory" } }),
+    )
+    .await;
+    assert!(!ok, "REST changed a task: {body}");
+    let (ok, body) = request(
+        &app,
+        "POST",
+        OWNER,
+        "/v1/team/batch",
+        json!({ "ops": [{ "op": "create_node", "node": { "labels": ["Task"], "props": { "@collab": "task", "task": "forged" } } }] }),
+    )
+    .await;
+    assert!(!ok, "a batch forged a task: {body}");
+    let (ok, body) = request(
+        &app,
+        "POST",
+        OWNER,
+        "/v1/team/query",
+        json!({ "query": "MATCH (t:Task) DETACH DELETE t" }),
+    )
+    .await;
+    assert!(!ok, "GQ deleted a task: {body}");
+    // Reading is not restricted.
+    let (ok, rows) = request(
+        &app,
+        "POST",
+        OWNER,
+        "/v1/team/query",
+        json!({ "query": "MATCH (t:Task) RETURN t.status AS status, t.version AS v" }),
+    )
+    .await;
+    assert!(ok, "{rows}");
+    assert!(rows.to_string().contains("pending"), "{rows}");
+    // A user's own Task nodes stay theirs.
+    let (ok, body) = request(
+        &app,
+        "POST",
+        OWNER,
+        "/v1/team/query",
+        json!({ "query": "CREATE (t:Task {name: 'mine'}) SET t.status = 'done' RETURN t" }),
+    )
+    .await;
+    assert!(ok, "{body}");
 }

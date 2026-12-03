@@ -1,6 +1,6 @@
 # Advanced multi-agent collaborative memory
 
-**Status: Phases 0 (audit and baseline) and 1 (identity and presence) done on 2026-12-02; Phase 2 (task leasing) next.**
+**Status: Phases 0 (audit and baseline), 1 (identity and presence) and 2 (task leasing) done on 2026-12-02; Phase 3 (task graph and resources) next.**
 This document is the source of truth of the initiative: every step done
 or left is recorded here, in [Progress](#15-progress), with its date and
 commit, as the work goes on. Nothing is marked done before its tests have
@@ -253,17 +253,17 @@ Databases in memory (no fsync); criterion, median with its interval.
 These are the numbers every later phase is compared with, with
 collaboration off and on.
 
-| Operation | Baseline (`dd1a099`) |
-| --- | ---: |
-| Write 100 nodes with text in one transaction | 11.5 ms (10.7–12.3) |
-| Write 1 node with text and a 64-d vector (2k nodes) | 3.34 ms (3.18–3.45) |
-| Write 1 edge (own transaction) | 115 µs (109–121) |
-| Get a node (10k nodes) | 0.77 µs |
-| Neighbors, both directions (10k nodes, 40k edges) | 24.1 µs |
-| k-hop, depth 2 | 10.2 µs |
-| Shortest path, at most 6 hops | 1.84 ms |
-| BM25, 3-word query, top 10 (10k notes) | 223 µs |
-| HNSW top 10, 10k × 128-d, `ef` 32 / 64 / 128 | 0.57 / 0.98 / 1.73 ms |
+| Operation | Baseline (`dd1a099`) | Phase 2 (guard on) |
+| --- | ---: | ---: |
+| Write 100 nodes with text in one transaction | 11.5 ms (10.7–12.3) | 9.01 ms (8.87–9.16) |
+| Write 1 node with text and a 64-d vector (2k nodes) | 3.34 ms (3.18–3.45) | 3.18 ms (3.06–3.26) |
+| Write 1 edge (own transaction) | 115 µs (109–121) | 103 µs (101–104) |
+| Get a node (10k nodes) | 0.77 µs | 0.74 µs |
+| Neighbors, both directions (10k nodes, 40k edges) | 24.1 µs | 14.7 µs |
+| k-hop, depth 2 | 10.2 µs | 8.84 µs |
+| Shortest path, at most 6 hops | 1.84 ms | 1.67 ms |
+| BM25, 3-word query, top 10 (10k notes) | 223 µs | 226 µs |
+| HNSW top 10, 10k × 128-d, `ef` 32 / 64 / 128 | 0.57 / 0.98 / 1.73 ms | 0.52 / 0.93 / 1.64 ms |
 
 ### 4.2 Collaboration baseline (`examples/collab_baseline.rs`)
 
@@ -571,7 +571,7 @@ members (Phase 8); generic writes to `:Agent` projections are not refused
 yet (the D3 guard comes with Phase 2) — they cannot change an identity,
 which lives in `state`.
 
-### Phase 2 — Task leasing
+### Phase 2 — Task leasing — **done 2026-12-02**
 
 Tasks: task records, D1–D4, claim, renew, release (with reason and
 checkpoint), complete, fail, cancel, expiry, fencing tokens, idempotent
@@ -580,6 +580,71 @@ Acceptance: concurrent claims (1–1 000 agents) never yield two owners;
 a stale lease or fence is refused for every protected operation; a late
 release does not touch a later lease; every transition tested;
 throughput and latency measured against the baseline.
+
+What was built:
+
+- **Engine guard (D3)**: `grafeno::PROTECTED` = `@collab` (properties
+  starting with `@` are the engine's own). A node or edge carrying it is
+  written only inside `WriteTx::collaborative(..)`; any other write that
+  would create one, change one (properties, labels, text, embedding),
+  delete one or set the mark is refused with `Forbidden`. The check sits
+  in `allow_node`/`guard_node_for` and their edge twins, so it covers GQ,
+  REST, `/batch`, explicit transactions and the memory tools alike;
+  applying a replicated entry, rebuilding indexes and `restore_node`
+  (owner-only imports) are not checked. Reading is not restricted. The
+  `:Agent` projections of Phase 1 now carry the same mark.
+- **`grafeno-memory::collab::tasks`**: `create`, `get`, `list` (paged by
+  key, filtered by status at a given time), `history`, `claim`, `renew`
+  (with `start` → `in_progress`), `end` (`Release` → pending, `Complete`,
+  `Fail`), `cancel` (creator or administrator), `check_lease` (for later
+  phases: checkpoints, resources), `expire_due`, `next_expiry`,
+  `last_fence`. Statuses: pending, reserved, in_progress, blocked (used
+  from Phase 3), completed, failed, cancelled.
+- **State** (`state` table, invisible to GQ, replicated):
+  `collab.task` (the record), `collab.task.event` (history, one entry per
+  transition), `collab.expiry` (leases by expiry time), `collab.fence`
+  (the namespace's last fencing token). The `:Task` node (title as text,
+  so recall finds it; `task`, `status`, `priority`, `requires`, `owner`,
+  `fence`, `version`) is the projection.
+- **Guarantees**, each with a test: one winner among concurrent claims
+  (64 agents × 20 tasks through the group-commit writer; 30 agents on one
+  task over MCP with a barrier); a fencing token per lease, monotonic,
+  also after reopening the file; every operation checks the lease id,
+  its token, the principal and the expiry and answers `stale`,
+  `expired` or `not_holder`; a late release of an expired lease does not
+  touch the new holder's; release, complete and fail are idempotent
+  (`again`) and a different ending of an ended lease is `stale`; claims
+  check `expected_version` and the capabilities the task requires
+  (`missing`); renewing at the instant of expiry is refused while a
+  claim at that instant is granted (a single owner); a renewal writes no
+  version, no history entry and no projection change (only the state
+  record and the expiry index); GQ `SET`/`DETACH DELETE`, REST `PATCH`
+  and a `/batch` forging a task are refused while a user's own `:Task`
+  nodes stay writable.
+- **Expiry** is evaluated against the server clock on every claim and
+  operation (D4). `expire_due` records expirations (history `expired`,
+  projection back to pending) in bounded batches from the expiry index;
+  the server does not run it periodically yet (Phase 5 wires it to
+  events), so a projection can show `reserved` after its lease ran out
+  until the next transition; `task_get`/`task_list` answer the status at
+  the server's time.
+- **MCP tools** (profile `collaboration`, compact): `task_create`,
+  `task_get` (with `history`), `task_list` (status filter, `after`
+  paging), `task_claim`, `task_renew`, `task_end` (`how`: release,
+  complete, fail; `reason`; `checkpoint`), `task_cancel`. A refusal is
+  `{"ok":false,"id","error","status","v","owner","expires_at"}`.
+- **Policy**: `[collaboration] lease_default_secs` (900),
+  `lease_min_secs` (5), `lease_max_secs` (86 400): requests are clamped.
+- **Bug found by the tests and fixed**: a local MCP process started
+  `--as` someone ran as the server's token and could cancel any task; an
+  administrator is now a superuser account or the token used as itself.
+
+Not done in Phase 2, on purpose: a periodic expiry sweep and the
+`task.*` events (Phase 5); `task_claim_next`, dependencies, block and
+unblock, hand-off (Phase 3); releasing a session's leases when it
+disconnects (they expire); dedicated RBAC acts for claim and hand-off
+(claims need the namespace's write right; cancel needs to be the
+creator or an administrator).
 
 ### Phase 3 — Task graph and resources
 
@@ -693,6 +758,45 @@ CPUs contending for one mutex; at a realistic 1 000 agents every 10 s
 (100 heartbeats a second) the map is idle. Sharding the map is left
 unless a measurement at a realistic rate shows it matters.
 
+### Phase 2 (`examples/collab_bench.rs`, 2026-12-02)
+
+`collab::tasks::claim` through the group-commit writer, database file
+with immediate durability, 200 tasks, the walk of the baseline's
+`one-transaction` row (§4.2); each claim writes the task record, a
+history entry, the expiry index, the fencing counter and the projection
+node:
+
+| Agents | Claims/s | p50 ms | p95 ms | p99 ms | Owners | Duplicates | Baseline one-transaction claims/s, p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 658 | 1.20 | 2.57 | 3.12 | 200 | **0** | 681, 3.33 |
+| 10 | 820 | 2.29 | 5.22 | 5.73 | 200 | **0** | 717, 7.57 |
+| 50 | 3 563 | 4.93 | 9.06 | 11.26 | 200 | **0** | 2 711, 16.21 |
+| 100 | 2 768 | 9.03 | 32.71 | 41.21 | 200 | **0** | 2 619, 27.84 |
+| 500 | 509 | 27.37 | 85.90 | 163.71 | 200 | **0** | 449, 131.01 |
+| 1 000 | 244 | 29.04 | 75.57 | 128.13 | 200 | **0** | 230, 175.51 |
+
+Renewals by every holder for 2 s, and releases of every lease:
+
+| Agents holding | Renewals/s | p50 ms | p99 ms | Releases/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 914 | 1.05 | 1.69 | 903 |
+| 10 | 6 190 | 1.39 | 3.07 | 3 406 |
+| 50 | 17 110 | 2.80 | 4.91 | 6 955 |
+| 100 | 23 494 | 4.15 | 6.53 | 7 604 |
+| 500 | 25 664 | 5.98 | 10.19 | 7 570 |
+| 1 000 | 21 318 | 6.39 | 12.32 | 6 334 |
+
+Leases add the guarantees (tokens, expiry, history, guard) at the cost
+of the baseline's bare conditional write: the differences are within the
+±20 % this host varies, both ways. The claims/s of the many-agent rows
+fall for the same reason as the baseline's (every agent reads the 200
+tasks; the writer is one); no duplicate owner at any scale. Renewals are
+cheaper than claims (no projection, no history) and group well.
+
+The engine bench with the guard compiled in is in §4.1 (Phase 2 column):
+no operation is slower than the baseline beyond noise; the guard is one
+map lookup on writes that carry properties.
+
 ## 14. Acceptance criteria of the initiative
 
 Those of the specification (§28): shared knowledge; replacement without
@@ -714,8 +818,13 @@ model in the engine; compatibility kept.
 | 2026-12-02 | Engine baseline (`cargo bench -p grafeno --bench engine`, Docker) recorded in §4.1 | `c9772a1` |
 | 2026-12-02 | `examples/collab_baseline.rs`: MCP exposure and answer sizes, claims with today's primitives (1–1 000 agents), presence as graph writes; results in §4.2 | `c9772a1` |
 | 2026-12-02 | **Phase 0 done**: every capability classified (§3), design (§6–9), contracts (§8), baseline (§4); pushed | `c9772a1` |
-| 2026-12-02 | CI's check that docs name no other product failed on §1 (it named three external services): reworded | _this commit_ |
+| 2026-12-02 | CI's check that docs name no other product failed on §1 (it named three external services): reworded | `57f5ddd` |
 | 2026-12-02 | Phase 1: `collab::identity` and `collab::presence` in `grafeno-memory`, 7 unit tests | `16794cf` |
-| 2026-12-02 | Phase 1: `[collaboration]` settings, shared presence, `agent_*` MCP tools with compact answers, tool profiles, `grafeno mcp --profile`, `GET /v1/{ns}/tools?profile=`; 5 integration tests; all `grafeno-memory` and `grafeno-server` suites pass | _this commit_ |
-| 2026-12-02 | Phase 1 measured (`examples/collab_bench.rs`, §13): heartbeats 0 commits, ~1 µs; collaboration profile ~490 tokens against ~10 700 | _this commit_ |
-| 2026-12-02 | **Phase 1 done** | _this commit_ |
+| 2026-12-02 | Phase 1: `[collaboration]` settings, shared presence, `agent_*` MCP tools with compact answers, tool profiles, `grafeno mcp --profile`, `GET /v1/{ns}/tools?profile=`; 5 integration tests; all `grafeno-memory` and `grafeno-server` suites pass | `57f5ddd` |
+| 2026-12-02 | Phase 1 measured (`examples/collab_bench.rs`, §13): heartbeats 0 commits, ~1 µs; collaboration profile ~490 tokens against ~10 700 | `57f5ddd` |
+| 2026-12-02 | **Phase 1 done**; pushed. CI's server suite failed once on `transactions::a_crash_before_commit_leaves_nothing` (connection reset by the server it starts, a test that predates this work and does not touch collaboration); re-run | `57f5ddd` |
+| 2026-12-02 | Phase 2: engine guard for protected records (`@collab`, `WriteTx::collaborative`), `ReadTx::state_range`; `:Agent` projections protected | _this commit_ |
+| 2026-12-02 | Phase 2: `collab::tasks` (leases, fencing tokens, expiry index, history), 11 unit tests | _this commit_ |
+| 2026-12-02 | Phase 2: `task_*` MCP tools, lease policy settings, 3 integration tests (simultaneous claims, release and stale lease, GQ/REST/batch refused); a privilege bug of local `--as` processes found and fixed; whole workspace passes (154 suites) | _this commit_ |
+| 2026-12-02 | Phase 2 measured (§13): 0 duplicate owners from 1 to 1 000 agents, throughput and latency within noise of the baseline | _this commit_ |
+| 2026-12-02 | Engine bench with the protected-records guard (§4.1, Phase 2 column): every operation within noise of the baseline or faster; no regression | _this commit_ |

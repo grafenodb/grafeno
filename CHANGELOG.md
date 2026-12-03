@@ -28,8 +28,20 @@ agents, of any provider, on one memory.
   (also `GRAFENO_MCP_PROFILE`, and `GET /v1/{ns}/tools?profile=`), so an
   agent is sent only the tools it uses. The default is the memory tools,
   as before.
+- Tasks with leases: `task_create`, `task_get`, `task_list`, `task_claim`,
+  `task_renew`, `task_end` (release, complete or fail), `task_cancel`.
+  A claim is decided in one write transaction, so two agents never hold a
+  task at once; each lease carries a fencing token that only grows, and an
+  agent whose lease expired or was taken over is refused with `stale` or
+  `expired`. Leases expire by the server's clock; each task keeps its
+  history.
+- Records kept by collaborative memory (the `:Agent` and `:Task` nodes it
+  projects into the graph) can no longer be changed or deleted with GQ,
+  the REST API or a batch; they are changed with their tools. A user's own
+  `:Task` nodes are not affected.
 - `[collaboration]` settings: `enabled`, `presence_secs`, `max_present`,
-  `max_sessions_per_agent`.
+  `max_sessions_per_agent`, `lease_default_secs`, `lease_min_secs`,
+  `lease_max_secs`.
 
 ## 0.7.1 (2026-12-02)
 

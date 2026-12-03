@@ -194,6 +194,9 @@ impl ServerSettings {
                 "presence_secs": self.collaboration.presence.ttl.as_secs(),
                 "max_present": self.collaboration.presence.max_per_namespace,
                 "max_sessions_per_agent": self.collaboration.max_sessions_per_agent,
+                "lease_default_secs": self.collaboration.leases.default_secs,
+                "lease_min_secs": self.collaboration.leases.min_secs,
+                "lease_max_secs": self.collaboration.leases.max_secs,
             },
             "changes": {
                 "enabled": self.changes.enabled,

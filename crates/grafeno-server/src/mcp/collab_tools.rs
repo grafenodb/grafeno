@@ -1,7 +1,8 @@
 //! The collaboration tools (profile `collaboration`): agents, sessions and
 //! presence. Answers are compact: ids, versions and states, no prose.
 
-use grafeno_memory::collab::{self, AgentSpec};
+use grafeno::Timestamp;
+use grafeno_memory::collab::{self, AgentSpec, tasks};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -13,10 +14,62 @@ pub(super) const TOOLS: &[&str] = &[
     "agent_heartbeat",
     "agent_list",
     "agent_disconnect",
+    "task_create",
+    "task_get",
+    "task_list",
+    "task_claim",
+    "task_renew",
+    "task_end",
+    "task_cancel",
 ];
 
 /// Those that write.
-pub(super) const WRITING: &[&str] = &["agent_register", "agent_disconnect"];
+pub(super) const WRITING: &[&str] = &[
+    "agent_register",
+    "agent_disconnect",
+    "task_create",
+    "task_claim",
+    "task_renew",
+    "task_end",
+    "task_cancel",
+];
+
+/// A task in a few fields: what an agent needs to decide, not the record.
+fn task_brief(task: &tasks::Task, now: Timestamp) -> Value {
+    let mut out = json!({
+        "id": task.key, "title": task.title,
+        "status": task.status_at(now).as_str(), "v": task.version,
+    });
+    if task.priority != 0 {
+        out["priority"] = json!(task.priority);
+    }
+    if let Some(lease) = task.live_lease(now) {
+        out["owner"] = json!(lease.agent);
+        out["expires_at"] = json!(lease.expires_at.iso());
+    }
+    out
+}
+
+/// A refused transition: the reason and what the caller needs to act on it.
+fn refused(key: &str, refusal: &tasks::Refusal) -> Value {
+    let mut out = json!({
+        "ok": false, "id": key, "error": refusal.code,
+        "status": refusal.status.as_str(), "v": refusal.version,
+    });
+    if let Some(owner) = &refusal.owner {
+        out["owner"] = json!(owner);
+    }
+    if let Some(at) = refusal.expires_at {
+        out["expires_at"] = json!(at.iso());
+    }
+    if let Some(fence) = refusal.fence {
+        out["fence"] = json!(fence);
+    }
+    if !refusal.missing.is_empty() {
+        out["missing"] = json!(refusal.missing);
+    }
+    out
+}
 
 impl McpServer {
     /// Who calls, as collaboration binds identities: the account the server
@@ -40,6 +93,16 @@ impl McpServer {
         (principal, via)
     }
 
+    /// An administrator: a superuser account, or the server's token used
+    /// as itself (a local process started `--as` someone is that someone).
+    fn is_admin(&self) -> bool {
+        let caller = crate::auth::current();
+        match caller {
+            crate::auth::Caller::Account { .. } => caller.is_owner(),
+            _ => caller.is_owner() && self.access.actor.is_none(),
+        }
+    }
+
     pub(super) fn collab_tool(&self, name: &str, arguments: Value) -> ToolResult {
         if !self.collab.settings.enabled {
             return Err("collaboration is off on this server".into());
@@ -49,6 +112,13 @@ impl McpServer {
             "agent_heartbeat" => self.agent_heartbeat(arguments),
             "agent_list" => self.agent_list(arguments),
             "agent_disconnect" => self.agent_disconnect(arguments),
+            "task_create" => self.task_create(arguments),
+            "task_get" => self.task_get(arguments),
+            "task_list" => self.task_list(arguments),
+            "task_claim" => self.task_claim(arguments),
+            "task_renew" => self.task_renew(arguments),
+            "task_end" => self.task_end(arguments),
+            "task_cancel" => self.task_cancel(arguments),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -299,11 +369,350 @@ impl McpServer {
     }
 }
 
+impl McpServer {
+    fn task_create(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(flatten)]
+            task: tasks::NewTask,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        // `id` is the key, as the answers name it.
+        let mut arguments = arguments;
+        if let Some(map) = arguments.as_object_mut()
+            && let Some(id) = map.remove("id")
+        {
+            map.insert("key".into(), id);
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let task = self
+            .write(|tx| tasks::create(tx, &ns, &principal, &args.task))
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(
+            json!({ "ok": true, "id": task.key, "v": task.version }),
+        ))
+    }
+
+    fn task_get(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            /// Also the history, after this entry (0: from the start).
+            #[serde(default)]
+            history: Option<u64>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let read = self.db.begin_read().map_err(describe)?;
+        let task = tasks::get(&read, &ns, &args.id)
+            .map_err(describe)?
+            .ok_or_else(|| format!("no task {:?}", args.id))?;
+        let now = Timestamp::now();
+        let mut out = task_brief(&task, now);
+        if let Some(lease) = task.live_lease(now) {
+            out["fence"] = json!(lease.fence);
+        }
+        if let Some(description) = &task.description {
+            out["description"] = json!(description);
+        }
+        if !task.requires.is_empty() {
+            out["requires"] = json!(task.requires);
+        }
+        if let Some(checkpoint) = &task.checkpoint {
+            out["checkpoint"] = json!(checkpoint);
+        }
+        if let Some(reason) = &task.reason {
+            out["reason"] = json!(reason);
+        }
+        if let Some(last) = &task.last {
+            out["last"] =
+                json!({ "agent": last.agent, "how": last.how.as_str(), "fence": last.fence });
+        }
+        if let Some(after) = args.history {
+            let entries = tasks::history(&read, &ns, &task.key, after, 100).map_err(describe)?;
+            out["history"] = Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        let mut item = json!({
+                            "seq": entry.seq, "event": entry.event.as_str(),
+                            "at": entry.at.iso(), "v": entry.version,
+                        });
+                        for (key, value) in [
+                            ("agent", &entry.agent),
+                            ("reason", &entry.reason),
+                            ("checkpoint", &entry.checkpoint),
+                        ] {
+                            if let Some(value) = value {
+                                item[key] = json!(value);
+                            }
+                        }
+                        if let Some(fence) = entry.fence {
+                            item["fence"] = json!(fence);
+                        }
+                        item
+                    })
+                    .collect(),
+            );
+        }
+        Ok(ToolOutput::Compact(out))
+    }
+
+    fn task_list(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            /// Only these statuses (as they are now).
+            #[serde(default)]
+            status: Vec<tasks::Status>,
+            /// Continue after this task id (the previous page's `next`).
+            #[serde(default)]
+            after: Option<String>,
+            #[serde(default)]
+            limit: Option<usize>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let limit = args.limit.unwrap_or(20).clamp(1, 200);
+        let read = self.db.begin_read().map_err(describe)?;
+        let now = Timestamp::now();
+        let found = tasks::list(
+            &read,
+            &ns,
+            &args.status,
+            args.after.as_deref(),
+            limit + 1,
+            now,
+        )
+        .map_err(describe)?;
+        let more = found.len() > limit;
+        let items: Vec<Value> = found
+            .iter()
+            .take(limit)
+            .map(|t| task_brief(t, now))
+            .collect();
+        let mut out = json!({ "tasks": items });
+        if more {
+            out["next"] = json!(found[limit - 1].key);
+        }
+        Ok(ToolOutput::Compact(out))
+    }
+
+    fn task_claim(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            session: String,
+            #[serde(default)]
+            lease_seconds: Option<u64>,
+            #[serde(default)]
+            expected_version: Option<u64>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let policy = self.collab.settings.leases;
+        let outcome = self
+            .write(|tx| {
+                tasks::claim(
+                    tx,
+                    &ns,
+                    &principal,
+                    &args.id,
+                    &tasks::ClaimRequest {
+                        session: &args.session,
+                        lease_secs: args.lease_seconds,
+                        expected_version: args.expected_version,
+                    },
+                    &policy,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(done) => {
+                let lease = done.task.lease.as_ref().expect("granted");
+                let mut out = json!({
+                    "ok": true, "id": done.task.key, "lease": lease.id, "fence": lease.fence,
+                    "expires_at": lease.expires_at.iso(), "v": done.task.version,
+                });
+                if done.again {
+                    out["again"] = json!(true);
+                }
+                out
+            }
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn task_renew(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            lease: String,
+            fence: u64,
+            #[serde(default)]
+            lease_seconds: Option<u64>,
+            /// Also mark the task in progress.
+            #[serde(default)]
+            start: bool,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let policy = self.collab.settings.leases;
+        let holder = tasks::Holder {
+            account: &principal,
+            lease: &args.lease,
+            fence: args.fence,
+        };
+        let outcome = self
+            .write(|tx| {
+                tasks::renew(
+                    tx,
+                    &ns,
+                    &args.id,
+                    &holder,
+                    args.lease_seconds,
+                    args.start,
+                    &policy,
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(done) => {
+                let lease = done.task.lease.as_ref().expect("held");
+                json!({
+                    "ok": true, "id": done.task.key, "expires_at": lease.expires_at.iso(),
+                    "status": done.task.status.as_str(), "v": done.task.version,
+                })
+            }
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn task_end(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            lease: String,
+            fence: u64,
+            /// release (default), complete or fail.
+            #[serde(default)]
+            how: Option<String>,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            checkpoint: Option<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let how = match args.how.as_deref().unwrap_or("release") {
+            "release" => tasks::End::Release,
+            "complete" => tasks::End::Complete,
+            "fail" => tasks::End::Fail,
+            other => return Err(format!("how: release, complete or fail, not {other:?}")),
+        };
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let holder = tasks::Holder {
+            account: &principal,
+            lease: &args.lease,
+            fence: args.fence,
+        };
+        let outcome = self
+            .write(|tx| {
+                tasks::end(
+                    tx,
+                    &ns,
+                    &args.id,
+                    &holder,
+                    how,
+                    args.reason.as_deref(),
+                    args.checkpoint.as_deref(),
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(done) => {
+                let mut out = json!({
+                    "ok": true, "id": done.task.key,
+                    "status": done.task.status.as_str(), "v": done.task.version,
+                });
+                if done.again {
+                    out["again"] = json!(true);
+                }
+                out
+            }
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+
+    fn task_cancel(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let admin = self.is_admin();
+        let outcome = self
+            .write(|tx| {
+                tasks::cancel(
+                    tx,
+                    &ns,
+                    &principal,
+                    admin,
+                    &args.id,
+                    args.reason.as_deref(),
+                    Timestamp::now(),
+                )
+            })
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(done) => json!({
+                "ok": true, "id": done.task.key, "status": "cancelled", "v": done.task.version,
+            }),
+            Err(refusal) => refused(&args.id, &refusal),
+        }))
+    }
+}
+
 /// The definitions of the collaboration tools: short descriptions,
 /// compact schemas.
 pub(super) fn definitions() -> Value {
     let namespace = json!({ "type": "string", "description": "Namespace; default: the server's." });
     let session = json!({ "type": "string", "description": "Session id from agent_register." });
+    let id = json!({ "type": "string", "description": "Task id." });
+    let lease = json!({ "type": "string", "description": "Lease id from task_claim." });
+    let fence = json!({ "type": "integer", "description": "Fencing token from task_claim." });
+    let seconds = json!({ "type": "integer", "minimum": 1, "description": "Lease length; the server bounds it." });
+    let statuses = json!({ "type": "string", "enum": ["pending", "reserved", "in_progress", "blocked", "completed", "failed", "cancelled"] });
     json!([
         {
             "name": "agent_register",
@@ -357,11 +766,111 @@ pub(super) fn definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session": session,
+                    "session": session.clone(),
+                    "reason": { "type": "string" },
+                    "namespace": namespace.clone()
+                },
+                "required": ["session"]
+            }
+        },
+        {
+            "name": "task_create",
+            "description": "Create a pending task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Stable task id, such as task-001." },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "priority": { "type": "integer", "description": "Higher first. Default 0." },
+                    "requires": { "type": "array", "items": { "type": "string" }, "description": "Capabilities a claimant must have." },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "title"]
+            }
+        },
+        {
+            "name": "task_get",
+            "description": "A task: status, version, owner, checkpoint; with history, its events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(),
+                    "history": { "type": "integer", "minimum": 0, "description": "Include history entries after this one (0: all)." },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "task_list",
+            "description": "Tasks in id order, a page at a time (next).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "array", "items": statuses },
+                    "after": { "type": "string", "description": "The previous page's next." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "namespace": namespace.clone()
+                }
+            }
+        },
+        {
+            "name": "task_claim",
+            "description": "Reserve a task for your session. One holder at a time: answers {lease, fence, expires_at} \
+                or {ok:false, error, owner}. Pass lease and fence to every later task call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(),
+                    "session": session.clone(),
+                    "lease_seconds": seconds.clone(),
+                    "expected_version": { "type": "integer", "description": "Refuse if the task changed since." },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "session"]
+            }
+        },
+        {
+            "name": "task_renew",
+            "description": "Extend your lease before expires_at; start marks it in progress.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(), "lease": lease.clone(), "fence": fence.clone(),
+                    "lease_seconds": seconds,
+                    "start": { "type": "boolean" },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "lease", "fence"]
+            }
+        },
+        {
+            "name": "task_end",
+            "description": "End your lease: release (give it back), complete or fail; name the checkpoint to resume from.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id.clone(), "lease": lease, "fence": fence,
+                    "how": { "type": "string", "enum": ["release", "complete", "fail"] },
+                    "reason": { "type": "string", "description": "Such as done, blocked, quota_exhausted." },
+                    "checkpoint": { "type": "string", "description": "Checkpoint id to resume from." },
+                    "namespace": namespace.clone()
+                },
+                "required": ["id", "lease", "fence"]
+            }
+        },
+        {
+            "name": "task_cancel",
+            "description": "Cancel a task (its creator or an administrator); any lease on it ends.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id,
                     "reason": { "type": "string" },
                     "namespace": namespace
                 },
-                "required": ["session"]
+                "required": ["id"]
             }
         }
     ])
