@@ -1121,7 +1121,21 @@ impl McpServer {
             out["branches"] = json!(at.branches);
         }
         if !at.conflicts.is_empty() {
-            out["conflicts"] = json!(at.conflicts);
+            // Each side with its text: knowledge_resolve's first and second.
+            let side = |id| -> Result<Value, String> {
+                let text = read.text(&ns, id).map_err(describe)?.unwrap_or_default();
+                Ok(json!({ "id": id, "text": text }))
+            };
+            let mut conflicts = Vec::new();
+            for fact in &at.conflicts {
+                let Some(edge) = read.edge(&ns, *fact).map_err(describe)? else {
+                    continue;
+                };
+                conflicts.push(json!({
+                    "conflict": fact, "first": side(edge.from)?, "second": side(edge.to)?,
+                }));
+            }
+            out["conflicts"] = Value::Array(conflicts);
         }
         if args.line {
             let steps = knowledge::line(&read, &ns, id, now).map_err(describe)?;
@@ -1900,7 +1914,7 @@ pub(super) fn definitions() -> Value {
         },
         {
             "name": "knowledge_resolve",
-            "description": "Settle a contradiction: first or second holds (the other is archived as wrong), \
+            "description": "Settle a contradiction (knowledge_get names its first and second): first or second holds (the other is archived as wrong), \
                 both hold, or neither. Recorded with who decided and why.",
             "inputSchema": {
                 "type": "object",

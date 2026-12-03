@@ -64,7 +64,8 @@ agents, of any provider, on one memory.
   only if the memory is still the current version and, when given, at
   the version the agent read; otherwise it answers the current version.
   `knowledge_get` gives a memory's version and its line's current one
-  (`line`: every version, why and by whom). `knowledge_contradict` and
+  (`line`: every version, why and by whom) and its open contradictions,
+  each side with its text. `knowledge_contradict` and
   `knowledge_resolve` keep a contradiction open until someone settles it
   (first, second, both or neither), archiving what was wrong.
 - Events of collaborative memory: task, knowledge and agent changes are

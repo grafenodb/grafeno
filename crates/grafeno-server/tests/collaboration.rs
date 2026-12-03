@@ -855,7 +855,15 @@ fn two_agents_replacing_one_version_never_overwrite_each_other() {
     .unwrap();
     let got = call(&builder, "knowledge_get", json!({ "id": id, "line": true })).unwrap();
     assert_eq!(got["current"], won["id"]);
-    assert_eq!(got["conflicts"], json!([conflict["conflict"]]));
+    // Each side is named with its text, so whoever resolves it knows which is first.
+    assert_eq!(
+        got["conflicts"],
+        json!([{
+            "conflict": conflict["conflict"],
+            "first": { "id": won["id"], "text": "Tokens expire after 15 minutes" },
+            "second": { "id": other.to_string(), "text": "Tokens never expire" },
+        }])
+    );
     let line: Vec<(u64, Option<&str>)> = got["line"]
         .as_array()
         .unwrap()
