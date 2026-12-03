@@ -851,6 +851,7 @@ impl Grafeno {
             commit_at: None,
             past_fences: false,
             origin: None,
+            protected: false,
         })
     }
 
@@ -1859,9 +1860,45 @@ pub struct WriteTx {
     pub(crate) past_fences: bool,
     /// Where its writes come from (14.5).
     pub(crate) origin: Option<Origin>,
+    /// Inside [`WriteTx::collaborative`]: records marked [`PROTECTED`] may
+    /// be written.
+    pub(crate) protected: bool,
+}
+
+/// The property that marks a node or an edge kept by collaborative memory
+/// (a task, an agent, a lease's projection). Such records are written only
+/// inside [`WriteTx::collaborative`], by the functions that keep their
+/// guarantees (leases, fencing tokens, versions): a generic write (GQ,
+/// REST, a batch, an import) that would create, change or delete one, or
+/// set the mark, is refused. Reading them is not restricted.
+pub const PROTECTED: &str = "@collab";
+
+fn protected_props(props: &crate::Props) -> bool {
+    props.contains_key(PROTECTED)
 }
 
 impl WriteTx {
+    /// Runs `work` with writes to records marked [`PROTECTED`] allowed: for
+    /// collaborative memory's own transitions, which check what generic
+    /// writes cannot (who holds a lease, its fencing token, a version).
+    pub fn collaborative<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let was = std::mem::replace(&mut self.protected, true);
+        let result = work(self);
+        self.protected = was;
+        result
+    }
+
+    /// Refuses a generic write to a protected record.
+    fn guard_protected(&self, props: &crate::Props, what: impl FnOnce() -> String) -> Result<()> {
+        if self.protected || self.applying || !protected_props(props) {
+            return Ok(());
+        }
+        Err(Error::Forbidden(format!(
+            "{} is kept by collaborative memory: change it with its tools",
+            what()
+        )))
+    }
+
     /// Writes from now on are made by `actor` (until it is changed again):
     /// new nodes and edges record its name, and with `own_only` changes to
     /// records of others fail with [`Error::Forbidden`].
@@ -1928,6 +1965,7 @@ impl WriteTx {
     /// May the actor do `action` to `node` as it is now (to change or delete
     /// it)?
     pub(crate) fn guard_node_for(&self, action: crate::Act, ns: &str, node: &Node) -> Result<()> {
+        self.guard_protected(&node.props, || format!("node {:?}", node.display_name()))?;
         self.guard(node.recorded_by.as_deref(), || {
             format!("node {:?}", node.display_name())
         })?;
@@ -1946,6 +1984,7 @@ impl WriteTx {
         node: &Node,
         keys: &[&str],
     ) -> Result<()> {
+        self.guard_protected(&node.props, || format!("node {:?}", node.display_name()))?;
         match self.view() {
             Some(view) => view.may_change_node(action, ns, None, Some(node), keys),
             None => Ok(()),
@@ -1953,6 +1992,9 @@ impl WriteTx {
     }
 
     pub(crate) fn guard_edge(&self, edge: &Edge) -> Result<()> {
+        self.guard_protected(&edge.props, || {
+            format!("the {} fact {}", edge.label, edge.id)
+        })?;
         self.guard(edge.recorded_by.as_deref(), || {
             format!("the {} fact {}", edge.label, edge.id)
         })
@@ -1975,6 +2017,9 @@ impl WriteTx {
         edge: &Edge,
         keys: &[&str],
     ) -> Result<()> {
+        self.guard_protected(&edge.props, || {
+            format!("the {} fact {}", edge.label, edge.id)
+        })?;
         match self.view() {
             Some(view) => view.may_change_edge(action, ns, None, Some(edge), keys, |id| {
                 self.sees_node(ns, id)

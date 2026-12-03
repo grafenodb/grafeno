@@ -24,8 +24,9 @@ use super::{check_key, kinds};
 
 /// The label of the agents' projection nodes.
 pub const AGENT: &str = "Agent";
-/// The property that marks a node as one of this module's projections.
-pub const MARK: &str = "collab";
+/// The property that marks a node as one of this module's projections:
+/// the engine's [`grafeno::PROTECTED`], so generic writes cannot change it.
+pub const MARK: &str = grafeno::PROTECTED;
 
 const MAX_CAPABILITIES: usize = 64;
 const MAX_TEXT: usize = 128;
@@ -294,7 +295,7 @@ pub fn register(
     };
     let node_gone = !created && tx.node(ns, agent.node)?.is_none();
     if created || changed || node_gone {
-        project(tx, ns, &mut agent)?;
+        tx.collaborative(|tx| project(tx, ns, &mut agent))?;
     }
     let session = Session {
         id: NodeId::new().to_string(),
@@ -529,12 +530,34 @@ mod tests {
     }
 
     #[test]
-    fn a_projection_deleted_by_hand_comes_back() {
+    fn a_projection_is_protected_and_comes_back_if_lost() {
         let db = Grafeno::in_memory().unwrap();
         let first = db
             .write(|tx| register(tx, NS, "ana", None, &spec("a"), 4))
             .unwrap();
-        db.write(|tx| tx.delete_node(NS, first.agent.node)).unwrap();
+        // Generic writes cannot change or delete it.
+        let id = first.agent.node;
+        assert!(matches!(
+            db.write(|tx| tx.delete_node(NS, id)),
+            Err(Error::Forbidden(_))
+        ));
+        let mut props = serde_json::Map::new();
+        props.insert("account".into(), json!("mallory"));
+        assert!(matches!(
+            db.write(|tx| tx.set_node_props(NS, id, props.clone())),
+            Err(Error::Forbidden(_))
+        ));
+        // Nor can they forge one.
+        let mut forged = NewNode::new(AGENT);
+        forged.props.insert(MARK.into(), json!("agent"));
+        assert!(matches!(
+            db.write(|tx| tx.create_node(NS, forged.clone())),
+            Err(Error::Forbidden(_))
+        ));
+        // Lost all the same (a restore without it): the next registration
+        // puts it back.
+        db.write(|tx| tx.collaborative(|tx| tx.delete_node(NS, id)))
+            .unwrap();
         let again = db
             .write(|tx| register(tx, NS, "ana", None, &spec("a"), 4))
             .unwrap();

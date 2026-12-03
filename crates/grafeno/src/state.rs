@@ -33,7 +33,39 @@ fn entries(
     Ok(out)
 }
 
+/// Up to `limit` entries of `kind` from the key `start` on, in key order.
+fn range(
+    table: &impl ReadableTable<StateKey, &'static [u8]>,
+    ns: &str,
+    kind: &str,
+    start: &str,
+    limit: usize,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for item in table.range((ns, kind, start)..).map_err(storage)? {
+        let (key, value) = item.map_err(storage)?;
+        let (key_ns, key_kind, key) = key.value();
+        if key_ns != ns || key_kind != kind || out.len() >= limit {
+            break;
+        }
+        out.push((key.to_owned(), value.value().to_vec()));
+    }
+    Ok(out)
+}
+
 impl ReadTx {
+    /// Up to `limit` entries of `kind` whose key is `start` or after it, in
+    /// key order (to page through a kind).
+    pub fn state_range(
+        &self,
+        ns: &str,
+        kind: &str,
+        start: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        range(&self.state, ns, kind, start, limit)
+    }
+
     pub fn state(&self, ns: &str, kind: &str, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .state
