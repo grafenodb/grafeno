@@ -726,8 +726,9 @@ ALTER SERVER RESET maintenance;
 ```
 
 Both keep the file's comments and refuse a value the server would not
-take, leaving the file as it was. The maintenance is taken by a running
-server at once; other settings when it restarts. `ALTER SERVER` is for
+take, leaving the file as it was. `ALTER SERVER` changes the maintenance
+of a running server at once; `grafeno config set` writes only the file, so
+a running server takes it, like every other setting, when it restarts. `ALTER SERVER` is for
 owners; the token is never shown and is changed with `grafeno config token
 --rotate`.
 

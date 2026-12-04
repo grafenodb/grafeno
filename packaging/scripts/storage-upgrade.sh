@@ -56,8 +56,10 @@ if [ "$yes" != 1 ]; then
     esac
 fi
 
+# Without systemd (a container, a chroot) there is no service to stop:
+# the server must already be stopped.
 running=0
-if systemctl is-active --quiet "$unit"; then
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
     running=1
     systemctl stop "$unit"
 fi

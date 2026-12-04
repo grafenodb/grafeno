@@ -759,9 +759,10 @@ ALTER SERVER RESET maintenance;
 ```
 
 Ambos conservan los comentarios del archivo y rechazan un valor que el
-servidor no aceptaría, dejando el archivo como estaba. Un servidor en
-marcha toma el mantenimiento al instante; los demás ajustes, al
-reiniciarse. `ALTER SERVER` es para propietarios; el token nunca se muestra
+servidor no aceptaría, dejando el archivo como estaba. `ALTER SERVER`
+cambia el mantenimiento de un servidor en marcha al instante; `grafeno
+config set` solo escribe el archivo, así que un servidor en marcha lo toma,
+como cualquier otro ajuste, al reiniciarse. `ALTER SERVER` es para propietarios; el token nunca se muestra
 y se cambia con `grafeno config token --rotate`.
 
 Un servidor en marcha también planifica y ejecuta migraciones en
