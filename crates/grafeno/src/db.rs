@@ -1052,6 +1052,7 @@ fn migrate_to_6(tx: &WriteTransaction) -> Result<()> {
         language: None,
         // An earlier release's namespace: manual until migrated.
         indexing: None,
+        text_version: None,
     })?;
     for name in &names {
         if registry.get(name.as_str()).map_err(storage)?.is_none() {
@@ -1639,9 +1640,9 @@ impl ReadTx {
     /// Full-text search ranked by BM25, best first.
     pub fn search_text(&self, ns: &str, query: &str, limit: usize) -> Result<Vec<Hit>> {
         self.visible_hits(ns, limit, |ask| {
-            let language =
-                crate::namespace::read_meta(&self.registry, ns)?.and_then(|meta| meta.language);
-            text::search(&self.postings, &self.text_stats, ns, language, query, ask)
+            let analysis =
+                text::Analysis::of(crate::namespace::read_meta(&self.registry, ns)?.as_ref());
+            text::search(&self.postings, &self.text_stats, ns, analysis, query, ask)
         })
     }
 
@@ -1659,13 +1660,13 @@ impl ReadTx {
         if labels.is_empty() {
             return self.search_text(ns, query, limit);
         }
-        let language =
-            crate::namespace::read_meta(&self.registry, ns)?.and_then(|meta| meta.language);
+        let analysis =
+            text::Analysis::of(crate::namespace::read_meta(&self.registry, ns)?.as_ref());
         let all = text::search(
             &self.postings,
             &self.text_stats,
             ns,
-            language,
+            analysis,
             query,
             usize::MAX,
         )?;

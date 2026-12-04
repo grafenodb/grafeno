@@ -890,6 +890,30 @@ CALL db.searchIndex('notes', '"graph memory" +agent -draft', 10) YIELD node, sco
   `rebuild`, checked by `check`, exported, replicated and dropped as any
   index (`SHOW INDEXES` shows `kind` `fulltext`).
 
+**Node texts.** A node's own text is lowercased, its accents removed and
+its common words left out; in a namespace with a `language` (`en` or
+`es`) its words are reduced to their stem too. A numbered part that a
+text names is a term of its own: `Art. 4`, `artículo 4`, `article 4` and
+`arts. 4` all give `art_4`, and so `artículo 4` finds the text that says
+`Art. 4.-` and not the one that says `artículo 40` or only `4`. The kinds
+are article (`art`), section (`sec`), chapter (`cap`), title (`tit`),
+number (`num`), letter (`lit`, one letter: `literal a`) and paragraph
+(`par`); chapters, sections and titles also take Roman numerals
+(`Capítulo II` is `cap_2`), and `art. 20.1` gives `art_20_1`. The word
+stays a term as well, but a question that names a part (`¿qué dice el
+artículo 4?`) asks for the part and not for every text with that word.
+
+The first document ingested into an empty namespace without a language
+(`ingest`, `POST /v1/{ns}/tools/ingest`) sets the language when its words
+tell it clearly: English or Spanish, from their common words. Code is not
+looked at, and a namespace that holds anything keeps what it has.
+
+A namespace made by 0.7.1 or an earlier release keeps indexing its texts
+as it did, without parts, until they are indexed again: setting its
+language (`PATCH /v1/namespaces/{ns}` with `{"language": "es"}`, the same one
+again too), `POST /v1/{ns}/rebuild`, or `grafeno storage apply
+--reindex-existing`. A replica does the same.
+
 **Text, vector or both.** `db.search(text, {…})` and `POST
 /v1/{ns}/search` take a `mode`:
 

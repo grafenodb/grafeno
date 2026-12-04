@@ -125,7 +125,9 @@ pub use rights::{
 };
 pub use stats::{NamespaceInfo, NamespaceStats};
 pub use subscriptions::{ChangeValues, Delivery, EventTarget, Subscription};
-pub use text::{Language, tokenize, tokenize_in};
+pub use text::{
+    Analysis, Language, detect_language, tokenize, tokenize_in, tokenize_with_references,
+};
 pub use traverse::{Direction, EdgeFilter, Neighbor, Path, Subgraph};
 pub use usage::{NamespaceUsage, StorageTables, StorageUsage, TableUsage};
 pub use vector::Similarity;

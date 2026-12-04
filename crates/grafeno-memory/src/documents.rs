@@ -411,6 +411,17 @@ fn ingest_document_now(tx: &mut WriteTx, ns: &str, new: NewDocument) -> Result<I
     if pieces.is_empty() {
         return Err(grafeno::Error::Invalid("there is nothing to ingest".into()));
     }
+    // The first text of an empty namespace with no language decides it, so
+    // its words are found in any of their forms ("decisiones" for
+    // "decisión"). A namespace that holds something keeps what it has.
+    if new.kind != Kind::Code
+        && let Some(info) = tx.namespace(ns)?
+        && info.language.is_none()
+        && info.nodes == 0
+        && let Some(language) = grafeno::detect_language(&new.content)
+    {
+        tx.set_namespace_language(ns, Some(language))?;
+    }
     let label = new.kind.label();
     let title = new
         .title

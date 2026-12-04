@@ -1046,7 +1046,8 @@ impl WriteTx {
                     .tx
                     .open_table(crate::namespace::NAMESPACES)
                     .map_err(storage)?;
-                let before = crate::namespace::read_meta(&table, ns)?.and_then(|m| m.language);
+                let before =
+                    crate::text::Analysis::of(crate::namespace::read_meta(&table, ns)?.as_ref());
                 match meta {
                     Some(value) => {
                         table
@@ -1057,11 +1058,13 @@ impl WriteTx {
                         table.remove(ns.as_str()).map_err(storage)?;
                     }
                 }
-                let after = crate::namespace::read_meta(&table, ns)?.and_then(|m| m.language);
+                let after =
+                    crate::text::Analysis::of(crate::namespace::read_meta(&table, ns)?.as_ref());
                 drop(table);
-                // Another language: this copy's texts are indexed again in
-                // it, as the source's were.
-                if before != after {
+                // Another language or text-index version: this copy's
+                // texts are indexed again so, as the source's were (a
+                // dropped namespace has none left).
+                if before != after && meta.is_some() {
                     crate::text::reindex_namespace(&self.tx, ns, after)?;
                 }
             }

@@ -144,6 +144,33 @@ agents, of any provider, on one memory.
   `palace_enter` and `agent_start` carried runs of spaces, sent to every
   client on each `tools/list`.
 
+Text search finds numbered parts: "artículo 4" finds `Art. 4.-`.
+
+- A node's text indexes the numbered parts it names as terms of their
+  own: `Art. 4`, `artículo 4`, `article 4` and `arts. 4` all give
+  `art_4`, and `art. 20.1` gives `art_20_1`. Articles, sections,
+  chapters, titles, numbers, letters (`literal a`) and paragraphs;
+  chapters, sections and titles also take Roman numerals (`Capítulo II`
+  is `cap_2`). A question that names a part asks for the part and not
+  for every text with the word, so a law's reform notes that repeat
+  "artículo" no longer come first. Over a law of 203 articles, a
+  question by article number found it first 93% of the time (23%
+  before), and among the first five 100% (77%); questions by topic
+  found it among the first five 85% of the time (80%).
+- The first document ingested into an empty namespace without a
+  language sets it (`en` or `es`) when its common words tell it clearly,
+  so its words are stemmed from then on. Code is not looked at, and a
+  namespace that holds anything keeps what it has.
+- `grafeno::detect_language`, `grafeno::Analysis` and
+  `grafeno::tokenize_with_references` in the engine.
+- Compatibility: a namespace's text index has a version. One made by
+  0.7.1 or an earlier release keeps indexing as it did, without parts,
+  until its texts are indexed again: by setting its language
+  (`PATCH /v1/namespaces/{ns}`, the same one again too), by
+  `POST /v1/{ns}/rebuild`, or by `grafeno storage apply
+  --reindex-existing`; a replica does the same. `check` finds such an
+  index consistent before and after.
+
 ## 0.7.1 (2026-12-02)
 
 An agent's memory kept to one project: recall and context stay in a

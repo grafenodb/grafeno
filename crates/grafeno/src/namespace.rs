@@ -53,6 +53,11 @@ pub(crate) struct NamespaceMeta {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) indexing: Option<crate::IndexingPolicy>,
+    /// The version of its text index ([`crate::text::TEXT_VERSION`]); none
+    /// (1) for a namespace an earlier release made, until its texts are
+    /// indexed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_version: Option<u32>,
 }
 
 pub(crate) fn read_meta(
@@ -63,6 +68,24 @@ pub(crate) fn read_meta(
         Some(guard) => decode(guard.value()).map(Some),
         None => Ok(None),
     }
+}
+
+/// Marks `ns`'s text index as of the current version
+/// ([`crate::text::TEXT_VERSION`]), for a rebuild that indexes its texts
+/// again. Returns whether it was older.
+pub(crate) fn upgrade_text_version(tx: &WriteTransaction, ns: &str) -> Result<bool> {
+    let mut table = tx.open_table(NAMESPACES).map_err(storage)?;
+    let Some(mut meta) = read_meta(&table, ns)? else {
+        return Ok(false);
+    };
+    if meta.text_version.unwrap_or(1) >= crate::text::TEXT_VERSION {
+        return Ok(false);
+    }
+    meta.text_version = Some(crate::text::TEXT_VERSION);
+    table
+        .insert(ns, encode(&meta)?.as_slice())
+        .map_err(storage)?;
+    Ok(true)
 }
 
 /// Registers `ns` if it is not registered yet (any write to a namespace
@@ -79,6 +102,7 @@ pub(crate) fn ensure(tx: &WriteTransaction, ns: &str) -> Result<()> {
             description: None,
             language: None,
             indexing: Some(crate::IndexingPolicy::default()),
+            text_version: Some(crate::text::TEXT_VERSION),
         };
         table
             .insert(ns, encode(&meta)?.as_slice())
@@ -189,6 +213,7 @@ impl WriteTx {
                 .map(str::to_owned),
             language: None,
             indexing: Some(crate::IndexingPolicy::default()),
+            text_version: Some(crate::text::TEXT_VERSION),
         };
         table
             .insert(ns, encode(&meta)?.as_slice())
@@ -213,6 +238,10 @@ impl WriteTx {
             description,
             // Its texts stay indexed in the language they were.
             language: existing.as_ref().and_then(|meta| meta.language),
+            text_version: match &existing {
+                Some(meta) => meta.text_version,
+                None => Some(crate::text::TEXT_VERSION),
+            },
             indexing: match existing {
                 Some(meta) => meta.indexing,
                 None => Some(crate::IndexingPolicy::default()),
@@ -275,15 +304,20 @@ impl WriteTx {
         let mut table = self.tx.open_table(NAMESPACES).map_err(storage)?;
         let mut meta =
             read_meta(&table, ns)?.ok_or_else(|| Error::NamespaceNotFound(ns.to_owned()))?;
-        if meta.language == language {
+        // The same language on an index of the current version: nothing
+        // to do. Otherwise the texts are indexed again, which also brings
+        // an earlier release's index to the current version.
+        if meta.language == language && meta.text_version.unwrap_or(1) >= crate::text::TEXT_VERSION
+        {
             return Ok(0);
         }
         meta.language = language;
+        meta.text_version = Some(crate::text::TEXT_VERSION);
         table
             .insert(ns, encode(&meta)?.as_slice())
             .map_err(storage)?;
         drop(table);
-        crate::text::reindex_namespace(&self.tx, ns, language)
+        crate::text::reindex_namespace(&self.tx, ns, crate::text::Analysis::of(Some(&meta)))
     }
 
     /// Deletes a namespace and everything in it: nodes, edges, hyperedges, texts,

@@ -526,8 +526,8 @@ impl ReadTx {
             }
         }
 
-        let language =
-            crate::namespace::read_meta(&self.registry, ns)?.and_then(|meta| meta.language);
+        let analysis =
+            text::Analysis::of(crate::namespace::read_meta(&self.registry, ns)?.as_ref());
         let texts = text::check(
             &self.texts,
             self.text_values.as_ref(),
@@ -535,7 +535,7 @@ impl ReadTx {
             &self.postings,
             &self.text_stats,
             ns,
-            language,
+            analysis,
             &ids,
             &mut problems,
         )?;
@@ -839,6 +839,8 @@ impl WriteTx {
             .map_err(storage)?
             .remove(ns)
             .map_err(storage)?;
+        // The texts are indexed again in the current text-index version.
+        crate::namespace::upgrade_text_version(tx, ns)?;
         tx.open_table(VECTOR_META)
             .map_err(storage)?
             .remove(ns)
@@ -991,6 +993,77 @@ mod tests {
     use crate::store::{
         ADJ_IN, HNSW_LINKS, LABEL_COUNTS, NODE_LABELS, NS_COUNTS, POSTINGS, TEXT_LENGTHS,
     };
+
+    /// A namespace as an earlier release made it: its metadata says no
+    /// text-index version, and its texts are indexed without references.
+    fn earlier_namespace(db: &Grafeno, ns: &str, texts: &[&str]) {
+        db.write(|tx| {
+            tx.create_namespace(ns, None)?;
+            {
+                let mut table = tx.tx.open_table(crate::namespace::NAMESPACES).unwrap();
+                let mut meta = crate::namespace::read_meta(&table, ns)?.unwrap();
+                meta.text_version = None;
+                table
+                    .insert(ns, crate::store::encode(&meta)?.as_slice())
+                    .unwrap();
+            }
+            for text in texts {
+                tx.create_node(ns, NewNode::new("Note").text(*text))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_earlier_text_index_stays_consistent_until_rebuilt() {
+        let db = Grafeno::in_memory().unwrap();
+        earlier_namespace(
+            &db,
+            "old",
+            &["Art. 4.- Conformación", "Una nota sobre la sede"],
+        );
+        let read = db.begin_read().unwrap();
+        // Indexed as before: checking finds nothing wrong, and the
+        // reference is not a term.
+        assert!(read.check("old").unwrap().is_ok());
+        assert!(read.search_text("old", "artículo 4", 5).unwrap().is_empty());
+        drop(read);
+        // Removing and adding texts keeps it consistent.
+        db.write(|tx| {
+            tx.create_node("old", NewNode::new("Note").text("Capítulo II. Sede"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.begin_read().unwrap().check("old").unwrap().is_ok());
+        // A rebuild brings it to the current version: references are found.
+        db.write(|tx| tx.rebuild_indexes("old").map(|_| ()))
+            .unwrap();
+        let read = db.begin_read().unwrap();
+        assert!(read.check("old").unwrap().is_ok());
+        assert_eq!(read.search_text("old", "artículo 4", 5).unwrap().len(), 1);
+        assert_eq!(read.search_text("old", "capítulo 2", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn setting_the_language_again_brings_an_earlier_index_up_to_date() {
+        let db = Grafeno::in_memory().unwrap();
+        earlier_namespace(&db, "old", &["Art. 4.- Conformación"]);
+        let indexed = db
+            .write(|tx| tx.set_namespace_language("old", None))
+            .unwrap();
+        assert_eq!(indexed, 1);
+        let read = db.begin_read().unwrap();
+        assert!(read.check("old").unwrap().is_ok());
+        assert_eq!(read.search_text("old", "artículo 4", 5).unwrap().len(), 1);
+        drop(read);
+        // Once current, the same language again does nothing.
+        assert_eq!(
+            db.write(|tx| tx.set_namespace_language("old", None))
+                .unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn check_finds_corruption_and_rebuild_repairs_it() {
