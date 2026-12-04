@@ -316,3 +316,119 @@ async fn watchers_are_limited() {
     }
     assert!(again.is_some(), "a closed stream frees its place");
 }
+
+/// A tool run by the owner, as an agent named in `X-Grafeno-Agent` when given.
+async fn tool_as(app: &Router, agent: Option<&str>, name: &str, arguments: Value) -> Value {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/team/tools/{name}"))
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(agent) = agent {
+        request = request.header("x-grafeno-agent", agent);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(arguments.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(value["isError"], true, "{name}: {value}");
+    value["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn agents_are_named_and_the_connections_they_make_are_seen_forming() {
+    let (app, [a, b, c], _) = world(state()).await;
+    let mut stream = Stream::open(&app, OWNER).await.unwrap();
+
+    // Named by the header an MCP server started --as sends.
+    tool_as(&app, Some("codex"), "get_node", json!({ "id": a })).await;
+    let batches = stream.batch_from("tool:get_node").await;
+    let read = batches
+        .iter()
+        .find(|b| b["activity"]["source"] == "tool:get_node")
+        .unwrap();
+    assert_eq!(read["activity"]["agent"], "codex", "{read}");
+
+    // A hyperedge made: one new_hyper per participant, by its agent.
+    let made = tool_as(
+        &app,
+        Some("grok"),
+        "relate_group",
+        json!({
+            "label": "decision",
+            "participants": [
+                { "node": a, "role": "proposer" },
+                { "node": b, "role": "reviewer" },
+                { "node": c, "role": "subject" }
+            ]
+        }),
+    )
+    .await;
+    let hyper = made["id"].as_str().unwrap().to_owned();
+    let batches = stream.batch_from("tool:relate_group").await;
+    let joined: Vec<&str> = batches
+        .iter()
+        .filter(|b| b["activity"]["source"] == "tool:relate_group")
+        .inspect(|b| assert_eq!(b["activity"]["agent"], "grok", "{b}"))
+        .flat_map(|b| b["events"].as_array().unwrap())
+        .filter(|e| e["kind"] == "new_hyper" && e["id"] == hyper.as_str())
+        .map(|e| e["node"].as_str().unwrap())
+        .collect();
+    assert_eq!(joined.len(), 3, "{batches:?}");
+    for node in [&a, &b, &c] {
+        assert!(joined.contains(&node.as_str()));
+    }
+
+    // Reading it back walks to each participant.
+    tool_as(&app, None, "find_group", json!({ "id": hyper })).await;
+    let batches = stream.batch_from("tool:find_group").await;
+    let walked = batches
+        .iter()
+        .filter(|b| b["activity"]["source"] == "tool:find_group")
+        .flat_map(|b| b["events"].as_array().unwrap())
+        .filter(|e| e["kind"] == "hyper" && e["id"] == hyper.as_str())
+        .count();
+    assert!(walked >= 3, "{batches:?}");
+
+    // A collaboration tool names its agent in agent_id; the agent's node
+    // it makes is seen made.
+    tool_as(&app, None, "agent_start", json!({ "agent_id": "agy" })).await;
+    let batches = stream.batch_from("tool:agent_start").await;
+    let start: Vec<&Value> = batches
+        .iter()
+        .filter(|b| b["activity"]["source"] == "tool:agent_start")
+        .collect();
+    assert!(
+        start.iter().all(|b| b["activity"]["agent"] == "agy"),
+        "{start:?}"
+    );
+    assert!(
+        start
+            .iter()
+            .flat_map(|b| b["events"].as_array().unwrap())
+            .any(|e| e["kind"] == "new_node"),
+        "{start:?}"
+    );
+
+    // An edge made: from and to as recorded.
+    tool_as(
+        &app,
+        Some("codex"),
+        "relate",
+        json!({ "from": a, "label": "reviews", "to": c }),
+    )
+    .await;
+    let batches = stream.batch_from("tool:relate").await;
+    assert!(
+        batches
+            .iter()
+            .filter(|b| b["activity"]["source"] == "tool:relate")
+            .flat_map(|b| b["events"].as_array().unwrap())
+            .any(|e| e["kind"] == "new_edge" && e["from"] == a.as_str() && e["to"] == c.as_str()),
+        "{batches:?}"
+    );
+}

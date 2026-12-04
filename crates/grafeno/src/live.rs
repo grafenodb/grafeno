@@ -12,6 +12,16 @@
 //!   and an [`Activation::Edge`] for each edge followed, `from` the node
 //!   `to` the other end (the way it was walked, not the edge's direction).
 //!
+//! - a hyperedge read ([`crate::ReadTx::hyperedge`], the hyperedges of a
+//!   node, of a label or of some participants): an [`Activation::Hyper`]
+//!   for each of its participants.
+//!
+//! What a write makes is reported too, once its transaction commits: a
+//! node created ([`Activation::NewNode`]), an edge created
+//! ([`Activation::NewEdge`]) and a hyperedge created (an
+//! [`Activation::NewHyper`] for each participant). Writes queued on a
+//! [`crate::Writer`] keep the activity of the thread that queued them.
+//!
 //! Algorithms over a projection (PageRank, communities…) read every node
 //! at once and are not reported.
 //!
@@ -25,7 +35,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use grafeno_core::{EdgeId, NodeId};
+use grafeno_core::{EdgeId, HyperEdgeId, NodeId};
 use serde::Serialize;
 
 /// Events a scoped activity gathers before it sends them.
@@ -33,7 +43,7 @@ const BATCH: usize = 256;
 
 /// One step of a walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Activation {
     /// A node was read or expanded.
     Node { id: NodeId },
@@ -43,6 +53,19 @@ pub enum Activation {
         from: NodeId,
         to: NodeId,
     },
+    /// A hyperedge was read: one event for each of its participants.
+    Hyper { id: HyperEdgeId, node: NodeId },
+    /// A node was created (sent once its transaction committed).
+    NewNode { id: NodeId },
+    /// An edge was created (sent once its transaction committed).
+    NewEdge {
+        id: EdgeId,
+        from: NodeId,
+        to: NodeId,
+    },
+    /// A hyperedge was created: one event for each of its participants
+    /// (sent once its transaction committed).
+    NewHyper { id: HyperEdgeId, node: NodeId },
 }
 
 /// The work a batch of events came from.
@@ -52,9 +75,14 @@ pub struct Activity {
     pub id: u64,
     /// What it was: `query`, `tool:recall`, `http:find`…
     pub source: String,
-    /// Who asked, when known.
+    /// Who asked, when known: the account the request was made as.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The agent the client says it works as (an MCP server started
+    /// `--as codex`, a tool's `agent_id`): a name to tell agents apart in
+    /// a view, not an identity the server checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Events of one namespace, in the order they happened.
@@ -207,14 +235,31 @@ static ACTIVITIES: AtomicU64 = AtomicU64::new(1);
 /// dropped; they are sent in batches that name it. Nested activities
 /// stand for their outer one while they last.
 pub fn activity(source: impl Into<String>, by: Option<&str>) -> ActivityGuard {
-    let activity = Arc::new(Activity {
-        id: ACTIVITIES.fetch_add(1, Ordering::Relaxed),
-        source: source.into(),
-        by: by.map(str::to_owned),
-    });
+    activity_as(source, by, None)
+}
+
+/// [`activity`], with the agent the client says it works as. A nested
+/// activity that names no caller or agent keeps its outer one's.
+pub fn activity_as(
+    source: impl Into<String>,
+    by: Option<&str>,
+    agent: Option<&str>,
+) -> ActivityGuard {
+    let source = source.into();
     let previous = SCOPE.with(|scope| {
         let mut scope = scope.borrow_mut();
         scope.flush();
+        let outer = scope.activity.as_deref();
+        let activity = Arc::new(Activity {
+            id: ACTIVITIES.fetch_add(1, Ordering::Relaxed),
+            source,
+            by: by
+                .map(str::to_owned)
+                .or_else(|| outer.and_then(|outer| outer.by.clone())),
+            agent: agent
+                .map(str::to_owned)
+                .or_else(|| outer.and_then(|outer| outer.agent.clone())),
+        });
         scope.activity.replace(activity)
     });
     ActivityGuard {
@@ -292,6 +337,144 @@ fn record(hub: &Arc<Hub>, ns: &str, events: impl Iterator<Item = Activation>) {
             scope.flush();
         }
     });
+}
+
+/// What a thread's writes are reported as: the activity it is in, or
+/// nothing when it is quiet. Taken where a write is queued, and resumed
+/// where it runs ([`Captured::resume`]).
+#[derive(Clone, Default)]
+pub(crate) struct Captured {
+    activity: Option<Arc<Activity>>,
+    quiet: bool,
+}
+
+pub(crate) fn capture() -> Captured {
+    SCOPE.with(|scope| {
+        scope.try_borrow().map_or_else(
+            |_| Captured::default(),
+            |scope| Captured {
+                activity: scope.activity.clone(),
+                quiet: scope.quiet > 0,
+            },
+        )
+    })
+}
+
+impl Captured {
+    /// Runs this thread as the captured one until the guard is dropped.
+    pub(crate) fn resume(&self) -> Resumed {
+        let previous = SCOPE.with(|scope| {
+            let mut scope = scope.borrow_mut();
+            scope.flush();
+            let previous = (scope.activity.clone(), scope.quiet);
+            scope.activity = self.activity.clone();
+            scope.quiet = usize::from(self.quiet);
+            previous
+        });
+        Resumed {
+            previous: Some(previous),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) struct Resumed {
+    previous: Option<(Option<Arc<Activity>>, usize)>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Resumed {
+    fn drop(&mut self) {
+        if let Some((activity, quiet)) = self.previous.take() {
+            SCOPE.with(|scope| {
+                let mut scope = scope.borrow_mut();
+                scope.flush();
+                scope.activity = activity;
+                scope.quiet = quiet;
+            });
+        }
+    }
+}
+
+/// What a write transaction made, kept until it commits.
+#[derive(Default)]
+pub(crate) struct Made {
+    events: Vec<(Option<Arc<Activity>>, String, Activation)>,
+}
+
+impl Made {
+    /// Keeps `events` (made in `ns`) for the commit, when anyone watches
+    /// and this thread is not quiet.
+    pub(crate) fn keep(
+        &mut self,
+        hub: &Hub,
+        ns: &str,
+        events: impl IntoIterator<Item = Activation>,
+    ) {
+        if !hub.watched() {
+            return;
+        }
+        let captured = capture();
+        if captured.quiet {
+            return;
+        }
+        for event in events {
+            self.events
+                .push((captured.activity.clone(), ns.to_owned(), event));
+        }
+    }
+
+    /// Sends what the committed transaction made, grouped by activity and
+    /// namespace in the order made.
+    pub(crate) fn send(self, hub: &Hub) {
+        let mut group: Option<(Option<Arc<Activity>>, String, Vec<Activation>)> = None;
+        for (activity, ns, event) in self.events {
+            match &mut group {
+                Some((a, n, events))
+                    if n == &ns
+                        && match (a.as_ref(), activity.as_ref()) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        } =>
+                {
+                    events.push(event);
+                }
+                _ => {
+                    if let Some((a, n, events)) = group.take() {
+                        hub.dispatch(&a, &n, events);
+                    }
+                    group = Some((activity, ns, vec![event]));
+                }
+            }
+        }
+        if let Some((a, n, events)) = group {
+            hub.dispatch(&a, &n, events);
+        }
+    }
+}
+
+/// Hyperedges read: each joined to each of its participants.
+#[inline]
+pub(crate) fn hyperedges<'a>(
+    hub: &Arc<Hub>,
+    ns: &str,
+    edges: impl IntoIterator<Item = &'a grafeno_core::HyperEdge>,
+) {
+    if hub.watched() {
+        let events: Vec<Activation> = edges
+            .into_iter()
+            .flat_map(|edge| {
+                edge.participants
+                    .iter()
+                    .map(move |participant| Activation::Hyper {
+                        id: edge.id,
+                        node: participant.node,
+                    })
+            })
+            .collect();
+        record(hub, ns, events.into_iter());
+    }
 }
 
 /// A node read by id.

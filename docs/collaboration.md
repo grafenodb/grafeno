@@ -44,7 +44,7 @@ existed). The profiles, combinable with commas (also
 | Profile | Tools |
 | --- | --- |
 | `memory` (default) | every memory tool |
-| `core` | the memory tools an agent at work uses: `context`, `recall`, `remember`, `relate`, `update`, `forget`, `get_node`, `checkpoint`, `resume`, `changes`, `feedback`, `palace_map`, `palace_enter`, `palace_anchor` |
+| `core` | the memory tools an agent at work uses: `context`, `recall`, `remember`, `relate`, `update`, `forget`, `get_node`, `checkpoint`, `resume`, `changes`, `feedback`, `palace_map`, `palace_enter`, `palace_anchor`, and, when a fact relates several nodes at once, `relate_group` (a hyperedge) |
 | `admin` | the memory tools that look after the memory: maintenance, merges, reviews, summaries, contradictions, timelines |
 | `worker` | what an agent taking tasks uses: `agent_start`, `agent_heartbeat`, `agent_disconnect`, `task_list`, `task_claim`, `task_renew`, `task_checkpoint`, `task_resume`, `task_end`, `resource_reserve`, `resource_release`, `knowledge_get`, `knowledge_supersede`, `knowledge_contradict`, `events_sync` |
 | `collaboration` | every collaboration tool: the above and `agent_register`, `agent_list`, `task_create`, `task_get`, `task_cancel`, `task_depend`, `task_unblock`, `knowledge_resolve` |

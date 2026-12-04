@@ -240,8 +240,11 @@ fn job<T: Send + 'static>(
 ) -> Job {
     let slot = Arc::new(Mutex::new(None));
     let kept = slot.clone();
+    // What it makes is reported as the work of the thread that queued it.
+    let live = crate::live::capture();
     Job {
         attempt: Box::new(move |tx| {
+            let _live = live.resume();
             let value = f(tx)?;
             *kept.lock().expect("not poisoned") = Some(value);
             Ok(())

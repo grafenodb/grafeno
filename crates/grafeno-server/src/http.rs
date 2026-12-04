@@ -1101,6 +1101,7 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::HeaderName::from_static(crate::live::QUIET),
+            header::HeaderName::from_static(crate::live::AGENT),
         ])
 }
 
@@ -6144,7 +6145,16 @@ async fn run_memory_tool(
     let server = tool_server(&state, &ns, true)?;
     let caller = auth::current();
     let address = auth::ADDRESS.try_with(Clone::clone).ok().flatten();
-    let live = crate::live::current();
+    let mut live = crate::live::current();
+    // A collaboration tool's agent_id names the agent, when no header did.
+    if let Some(context) = &mut live
+        && context.agent.is_none()
+    {
+        context.agent = arguments
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .and_then(crate::live::agent_name);
+    }
     let result = tokio::task::spawn_blocking(move || {
         let _live = crate::live::enter(live.as_ref());
         auth::CALLER.sync_scope(caller, || {

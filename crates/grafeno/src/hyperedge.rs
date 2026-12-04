@@ -403,6 +403,16 @@ impl WriteTx {
         let written: Vec<&str> = edge.props.keys().map(String::as_str).collect();
         self.allow_hyperedge(crate::Act::Create, ns, None, Some(&edge), &written)?;
         self.put_hyperedge(ns, &edge, None)?;
+        self.made.keep(
+            &self.shared.live,
+            ns,
+            edge.participants
+                .iter()
+                .map(|participant| crate::live::Activation::NewHyper {
+                    id: edge.id,
+                    node: participant.node,
+                }),
+        );
         Ok(edge.id)
     }
 
@@ -884,10 +894,14 @@ impl ReadTx {
     /// The hyperedge with this id.
     pub fn hyperedge(&self, ns: &str, id: HyperEdgeId) -> Result<Option<HyperEdge>> {
         let records = &self.hyperedges;
-        match read_hyperedge(records, ns, id)? {
-            Some(edge) => self.seen_hyperedge(ns, edge),
-            None => Ok(None),
+        let edge = match read_hyperedge(records, ns, id)? {
+            Some(edge) => self.seen_hyperedge(ns, edge)?,
+            None => None,
+        };
+        if let Some(edge) = &edge {
+            crate::live::hyperedges(&self.shared.live, ns, [edge]);
         }
+        Ok(edge)
     }
 
     /// The hyperedges `node` takes part in that pass `filter`, in label then
@@ -917,6 +931,7 @@ impl ReadTx {
                 }
             }
         }
+        crate::live::hyperedges(&self.shared.live, ns, &out);
         Ok(out)
     }
 
@@ -963,6 +978,7 @@ impl ReadTx {
                 }
             }
         }
+        crate::live::hyperedges(&self.shared.live, ns, &out);
         Ok(out)
     }
 
@@ -1021,6 +1037,7 @@ impl ReadTx {
                 out.push(edge);
             }
         }
+        crate::live::hyperedges(&self.shared.live, ns, &out);
         Ok(out)
     }
 

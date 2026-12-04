@@ -30,6 +30,18 @@ Live traversal: watch reads walk the graph as they walk it.
 - In the engine, `Grafeno::watch` subscribes to the walks, and
   `grafeno::live::activity` and `quiet` group or hide a thread's walks.
   With no watcher the hooks cost one atomic load per read.
+- Hyperedges read are reported too (`{kind: "hyper", id, node}`, one per
+  participant), and so is what writes make, once their transaction
+  commits: `new_node`, `new_edge` and `new_hyper` (one per participant),
+  so a viewer sees connections being formed. Writes queued on the group
+  committer keep the activity of the request that queued them.
+- Each batch also names the agent a client works as (`activity.agent`):
+  `grafeno mcp --url … --as codex` sends it in `X-Grafeno-Agent`, and a
+  tool's `agent_id` gives it when no header did. It tells agents apart in
+  a view; it is not an identity the server checked (`by` is).
+- The `core` MCP profile offers `relate_group`: an agent
+  records a fact that relates several nodes at once as a hyperedge when
+  it judges one fits, instead of splitting it into separate facts.
 
 Collaborative memory ([guide](docs/collaboration.md),
 [roadmap](docs/ADVANCED_MULTI_AGENT_COLLABORATIVE_MEMORY.md)): several

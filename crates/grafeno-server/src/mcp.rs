@@ -110,6 +110,7 @@ pub const CORE: &[&str] = &[
     "palace_map",
     "palace_enter",
     "palace_anchor",
+    "relate_group",
 ];
 
 /// The memory tools of the `admin` profile.
@@ -447,6 +448,7 @@ impl McpServer {
             remote: Some(Remote {
                 url: url.trim_end_matches('/').to_owned(),
                 token: token.filter(|token| !token.is_empty()),
+                agent: None,
             }),
             namespace,
             access: McpAccess::default(),
@@ -468,6 +470,11 @@ impl McpServer {
     }
 
     pub fn with_access(mut self, access: McpAccess) -> Self {
+        // A remote server is told the agent's name, to tell its work apart
+        // in live traversal.
+        if let Some(remote) = &mut self.remote {
+            remote.agent = access.actor.as_ref().map(|actor| actor.name.clone());
+        }
         self.access = access;
         self
     }
@@ -629,10 +636,20 @@ impl McpServer {
         }
         // Its walks are reported as the tool's (live traversal), unless a
         // quiet request runs it.
-        let _live = grafeno::live::activity(
-            format!("tool:{name}"),
-            self.access.actor.as_ref().map(|actor| actor.name.as_str()),
-        );
+        // The agent: the one this server was started as, or the one a
+        // collaboration tool names.
+        let agent = self
+            .access
+            .actor
+            .as_ref()
+            .map(|actor| actor.name.clone())
+            .or_else(|| {
+                arguments
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .and_then(crate::live::agent_name)
+            });
+        let _live = grafeno::live::activity_as(format!("tool:{name}"), None, agent.as_deref());
         let wanted = arguments
             .get("namespace")
             .and_then(Value::as_str)
@@ -4020,7 +4037,8 @@ fn tools() -> Value {
             "description": "Record one fact that relates two or more existing nodes at once, each in a \
                 role: a decision (who proposed it, who implemented it, who reviewed it, the task, the \
                 evidence), a meeting, a collaboration. It is kept whole: find_group returns every \
-                participant with its role. For a fact between two nodes with a direction, use relate.",
+                participant with its role. Optional: use it only when one fact really ties several \
+                nodes together; for a fact between two nodes with a direction, use relate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4749,6 +4767,9 @@ const QUERY_ROWS: usize = 200;
 struct Remote {
     url: String,
     token: Option<String>,
+    /// The agent this MCP server works as (`--as`), sent as
+    /// `X-Grafeno-Agent`.
+    agent: Option<String>,
 }
 
 impl Remote {
@@ -4764,6 +4785,9 @@ impl Remote {
         let mut request = Self::agent().post(&format!("{}{path}", self.url));
         if let Some(token) = &self.token {
             request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(agent) = &self.agent {
+            request = request.header(crate::live::AGENT, agent);
         }
         let mut response = request.send_json(body).map_err(|error| {
             format!("the Grafeno server at {} did not answer: {error}", self.url)

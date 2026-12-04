@@ -6,7 +6,9 @@
 //! Each request carries what its walks are reported as: where they come
 //! from (`query`, `tool:recall`, `http:k-hop`…) and who asked. A request
 //! with `X-Grafeno-Quiet: 1` is not reported: a viewer's own reads (the
-//! graph it draws) would hide what it came to watch.
+//! graph it draws) would hide what it came to watch. `X-Grafeno-Agent`
+//! names the agent a client works as (an MCP server started `--as`), to
+//! tell agents apart in a view; a tool's `agent_id` does the same.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -22,6 +24,9 @@ use crate::http::{ApiError, ApiResult, AppState, Params};
 /// The header that keeps a request's walks from being reported.
 pub const QUIET: &str = "x-grafeno-quiet";
 
+/// The header that names the agent a client works as.
+pub const AGENT: &str = "x-grafeno-agent";
+
 /// Batches a slow client may have waiting before the rest are lost.
 const CAPACITY: usize = 256;
 
@@ -30,6 +35,8 @@ const CAPACITY: usize = 256;
 pub struct Context {
     pub source: String,
     pub by: Option<String>,
+    /// The agent the client says it works as (not checked).
+    pub agent: Option<String>,
     pub quiet: bool,
 }
 
@@ -63,9 +70,25 @@ impl Context {
                 format!("http:{}", parts.join("/"))
             },
             by: by.map(str::to_owned),
+            agent: headers
+                .get(AGENT)
+                .and_then(|v| v.to_str().ok())
+                .and_then(agent_name),
             quiet,
         }
     }
+}
+
+/// A name a client gives for its agent, when it is one: short, printable,
+/// and without spaces.
+pub fn agent_name(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()
+        && text.chars().count() <= 64
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':')))
+    .then(|| text.to_owned())
 }
 
 fn looks_like_id(part: &str) -> bool {
@@ -96,9 +119,10 @@ pub fn enter(context: Option<&Context>) -> Entered {
             _quiet: Some(grafeno::live::quiet()),
         },
         Some(context) => Entered {
-            _activity: Some(grafeno::live::activity(
+            _activity: Some(grafeno::live::activity_as(
                 context.source.clone(),
                 context.by.as_deref(),
+                context.agent.as_deref(),
             )),
             _quiet: None,
         },

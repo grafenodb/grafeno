@@ -817,6 +817,7 @@ impl Grafeno {
         }
         Ok(WriteTx {
             tx,
+            made: crate::live::Made::default(),
             database: self.db.clone(),
             vectors: {
                 let mut cache = vector::Cache::new(self.vector_cache);
@@ -1806,6 +1807,8 @@ impl Actor {
 /// A write transaction. Nothing is visible to others until `commit`.
 pub struct WriteTx {
     pub(crate) tx: WriteTransaction,
+    /// What this transaction made, sent to live watchers once it commits.
+    pub(crate) made: crate::live::Made,
     /// The database, for read snapshots of what this transaction started
     /// from (vector inserts are planned on one at commit).
     pub(crate) database: Arc<Gate>,
@@ -2064,8 +2067,11 @@ impl WriteTx {
         let marking = self.mark_envelope_layout()?;
         let dirty = std::mem::take(&mut self.indexing_dirty);
         let applied = self.applying;
-        let Self { tx, shared, .. } = self;
+        let Self {
+            tx, shared, made, ..
+        } = self;
         shared.committing(|| tx.commit().map_err(storage))?;
+        made.send(&shared.live);
         // Replicated entries may change policies and decisions anywhere.
         if applied {
             shared.indexing.clear();
@@ -2142,6 +2148,11 @@ impl WriteTx {
     pub fn create_node(&mut self, ns: &str, new: NewNode) -> Result<NodeId> {
         let id = NodeId::new();
         self.upsert_node(ns, id, new)?;
+        self.made.keep(
+            &self.shared.live,
+            ns,
+            [crate::live::Activation::NewNode { id }],
+        );
         Ok(id)
     }
 
@@ -2469,6 +2480,15 @@ impl WriteTx {
         let id = edge.id;
         self.restore_edge(ns, edge.clone())?;
         self.settle_edge(ns, &edge, pending)?;
+        self.made.keep(
+            &self.shared.live,
+            ns,
+            [crate::live::Activation::NewEdge {
+                id,
+                from: edge.from,
+                to: edge.to,
+            }],
+        );
         Ok(id)
     }
 

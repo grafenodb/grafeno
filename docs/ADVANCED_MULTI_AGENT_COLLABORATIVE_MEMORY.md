@@ -938,9 +938,10 @@ What was built:
 
 - **Profiles (D9, complete)**: besides `memory` (the default, every
   memory tool as before), `collaboration`, `all` and `read-only`:
-  `core` (14 memory tools an agent at work uses: context, recall,
+  `core` (15 memory tools an agent at work uses: context, recall,
   remember, relate, update, forget, get_node, checkpoint, resume,
-  changes, feedback, palace_map, palace_enter, palace_anchor), `admin`
+  changes, feedback, palace_map, palace_enter, palace_anchor, and the
+  optional relate_group for hyperedges), `admin`
   (14 that look after the memory: maintain, merge, undo_merge,
   consolidate, summarize_communities, set_summary, review,
   resolve_review, find_matches, contradictions, overview, timeline,
