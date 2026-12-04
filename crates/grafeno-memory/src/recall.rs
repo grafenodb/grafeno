@@ -197,6 +197,14 @@ pub struct Recalled {
     pub signals: Vec<Signal>,
 }
 
+/// Whether `text` names a numbered part (an article, a chapter…): the
+/// references [`grafeno::tokenize_with_references`] adds hold a `_`.
+fn names_a_part(text: &str) -> bool {
+    grafeno::tokenize_with_references(text)
+        .iter()
+        .any(|term| term.contains('_'))
+}
+
 /// Hybrid recall: text and vector search fused (by rank, or by weighted
 /// scores), then graph expansion.
 pub fn recall(read: &ReadTx, ns: &str, query: &RecallQuery) -> Result<Vec<Recalled>> {
@@ -284,6 +292,16 @@ pub fn recall(read: &ReadTx, ns: &str, query: &RecallQuery) -> Result<Vec<Recall
         if let Some(embedding) = query.embedding.as_ref().filter(|_| use_vector) {
             vector_hits = nearest_within(read, ns, embedding, within, query)?;
         }
+    }
+    // A question that names a numbered part ("artículo 4", "Art. 20.1")
+    // asks for that part: when the words find texts, they decide, and the
+    // vectors (which hardly tell "artículo 4" from "artículo 40") are left
+    // out rather than diluting them.
+    if !text_hits.is_empty()
+        && query.index.is_none()
+        && query.text.as_deref().is_some_and(names_a_part)
+    {
+        vector_hits.clear();
     }
     for (index, (node, score)) in text_hits.iter().enumerate() {
         scores.entry(*node).or_default().1.push(Signal::Text {

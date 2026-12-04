@@ -124,3 +124,66 @@ fn the_first_document_of_an_empty_namespace_sets_its_language() {
     // Words are found in their other forms: "reuniones" for "reunión".
     assert!(first_part(&db, "ley", "reunión fuera de la sede").ends_with("Art. 9.- Reuniones"));
 }
+
+#[test]
+fn a_named_part_is_not_outvoted_by_the_vectors() {
+    let db = Grafeno::in_memory().unwrap();
+    db.write(|tx| {
+        tx.create_namespace("ley", None)?;
+        ingest_document(
+            tx,
+            "ley",
+            NewDocument {
+                content: law(),
+                ..NewDocument::default()
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // Every part gets a vector; Art. 7's is the question's own.
+    let read = db.begin_read().unwrap();
+    let parts: Vec<(grafeno::NodeId, bool)> = read
+        .nodes_with_label("ley", "Chunk")
+        .unwrap()
+        .into_iter()
+        .map(|id| {
+            let text = read.text("ley", id).unwrap().unwrap_or_default();
+            (
+                id,
+                text.lines().next().unwrap_or_default().contains("Art. 7.-"),
+            )
+        })
+        .collect();
+    drop(read);
+    db.write(|tx| {
+        for (id, near) in &parts {
+            tx.set_embedding("ley", *id, if *near { &[1.0, 0.0] } else { &[0.0, 1.0] })?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let read = db.begin_read().unwrap();
+    let first = |question: &str| {
+        let found = recall(
+            &read,
+            "ley",
+            &RecallQuery::new()
+                .text(question)
+                .embedding(vec![1.0, 0.0])
+                .limit(3),
+        )
+        .unwrap();
+        let text = read
+            .text("ley", found[0].node.id)
+            .unwrap()
+            .unwrap_or_default();
+        text.lines().next().unwrap_or_default().to_owned()
+    };
+    // The part the question names comes first, whatever the vector says.
+    assert!(first("¿Qué dice el artículo 4?").ends_with("Art. 4.- Conformación"));
+    // Without a named part, or one the words do not find, the vector
+    // counts as before.
+    assert!(first("xyzzy").ends_with("Art. 7.- Pleno"));
+    assert!(first("artículo 99").ends_with("Art. 7.- Pleno"));
+}
