@@ -87,6 +87,8 @@ pub struct AppState {
     pub collaboration: Arc<crate::collaboration::Collaboration>,
     /// Live traversal (`[live]`).
     pub live: crate::live::Settings,
+    /// The embeddings endpoint (`[embeddings]`), if one is set.
+    pub embeddings: Option<Arc<crate::embeddings::Provider>>,
     /// Which refusals reach the audit log, per source.
     pub audit_sampler: Arc<crate::audit::Sampler>,
     /// Room for refusals still being written to the audit log.
@@ -401,6 +403,7 @@ impl AppState {
             transactions: Arc::new(crate::transactions::Transactions::new(Default::default())),
             collaboration: Arc::default(),
             live: crate::live::Settings::default(),
+            embeddings: None,
         }
     }
 
@@ -458,6 +461,12 @@ impl AppState {
         self.writer
             .cluster()
             .is_none_or(|node| node.status().role == "leader")
+    }
+
+    /// The embeddings endpoint (`[embeddings]`).
+    pub fn with_embeddings(mut self, provider: Option<Arc<crate::embeddings::Provider>>) -> Self {
+        self.embeddings = provider;
+        self
     }
 
     /// Live traversal's settings (`[live]`).
@@ -644,6 +653,7 @@ pub async fn serve_on(
         }
     }
     crate::events::start(&state);
+    crate::embeddings::start(&state);
     // Explicit transactions past their time give the writer back.
     {
         let transactions = state.transactions.clone();
@@ -2671,8 +2681,16 @@ fn fifty() -> usize {
 async fn search_handler(
     State(state): State<AppState>,
     Path(ns): Path<String>,
-    Body(input): Body<SearchInput>,
+    Body(mut input): Body<SearchInput>,
 ) -> ApiResult<Json<Vec<grafeno::SearchHit>>> {
+    // Vector and hybrid search without an embedding: the provider's.
+    if input.embedding.is_none()
+        && input.vector_index.is_none()
+        && input.mode != grafeno::SearchMode::Text
+    {
+        input.embedding =
+            crate::embeddings::question_vector(&state, &ns, input.text.as_deref()).await;
+    }
     let request = grafeno::SearchRequest {
         fusion: crate::api::fusion_of(input.fusion.as_deref(), input.k, input.text_weight)?,
         text: input.text,
@@ -2789,11 +2807,25 @@ async fn similar_handler(
     Ok(Json(hits))
 }
 
+/// A question without an embedding gets the `[embeddings]` provider's
+/// vector of its text, unless it asks for words alone or names a vector
+/// index of its own.
+async fn embed_question(state: &AppState, ns: &str, input: &mut RecallInput) {
+    if input.embedding.is_none()
+        && input.vector_index.is_none()
+        && input.mode != Some(grafeno::SearchMode::Text)
+    {
+        input.embedding =
+            crate::embeddings::question_vector(state, ns, input.text.as_deref()).await;
+    }
+}
+
 async fn recall_handler(
     State(state): State<AppState>,
     Path(ns): Path<String>,
-    Body(input): Body<RecallInput>,
+    Body(mut input): Body<RecallInput>,
 ) -> ApiResult<Json<Vec<grafeno_memory::Recalled>>> {
+    embed_question(&state, &ns, &mut input).await;
     let query = input.resolve()?;
     let touch = input.touch;
     // Recording accesses changes the memory: it needs the right to, as
@@ -2826,8 +2858,9 @@ async fn recall_handler(
 async fn context_handler(
     State(state): State<AppState>,
     Path(ns): Path<String>,
-    Body(input): Body<ContextInput>,
+    Body(mut input): Body<ContextInput>,
 ) -> ApiResult<Json<grafeno_memory::Context>> {
+    embed_question(&state, &ns, &mut input.query).await;
     let (query, options) = input.resolve()?;
     let touch = input.query.touch;
     if touch {
@@ -5425,7 +5458,11 @@ async fn background(State(state): State<AppState>) -> Json<Value> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    Json(json!({ "config": state.background, "tasks": runners }))
+    let embeddings = state
+        .embeddings
+        .as_ref()
+        .map(|provider| json!({ "provider": provider.view(), "queries": provider.query_status() }));
+    Json(json!({ "config": state.background, "tasks": runners, "embeddings": embeddings }))
 }
 
 /// Recomputes the community hierarchy and brings its summaries up to date
@@ -6142,6 +6179,19 @@ async fn run_memory_tool(
         ));
     }
     arguments["namespace"] = json!(ns);
+    // `recall` and `context` without an embedding: the provider's.
+    if matches!(name.as_str(), "recall" | "context")
+        && arguments.get("embedding").is_none_or(Value::is_null)
+        && arguments.get("mode").and_then(Value::as_str) != Some("text")
+        && let Some(vector) = crate::embeddings::question_vector(
+            &state,
+            &ns,
+            arguments.get("query").and_then(Value::as_str),
+        )
+        .await
+    {
+        arguments["embedding"] = json!(vector);
+    }
     let server = tool_server(&state, &ns, true)?;
     let caller = auth::current();
     let address = auth::ADDRESS.try_with(Clone::clone).ok().flatten();

@@ -52,6 +52,8 @@ pub struct ServerSettings {
     pub collaboration: crate::collaboration::CollaborationSettings,
     /// Live traversal (`[live]`).
     pub live: crate::live::Settings,
+    /// Embeddings from a provider outside the engine (`[embeddings]`).
+    pub embeddings: crate::embeddings::EmbeddingsConfig,
     /// How much of the audit log is kept (14.5).
     pub audit: grafeno::AuditRetention,
     /// Work that runs from the change log.
@@ -126,6 +128,7 @@ impl ServerSettings {
             transactions: config.transactions.settings(),
             collaboration: config.collaboration.settings(),
             live: config.live.settings(),
+            embeddings: config.embeddings.clone(),
             audit: config.audit.retention(),
             background: config.background.clone(),
             maintenance: config.maintenance.effective(),
@@ -223,6 +226,12 @@ impl ServerSettings {
                 "lockout_secs": self.auth.lockout.window.as_secs(),
             },
             "background": self.background,
+            "embeddings": self
+                .embeddings
+                .provider()
+                .ok()
+                .flatten()
+                .map(|provider| provider.view()),
             "maintenance": self.maintenance,
             "cluster": cluster,
         })
@@ -242,6 +251,7 @@ pub fn run(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     settings.maintenance.window()?;
+    let embeddings = settings.embeddings.provider()?;
     let db = Arc::new(settings.open()?);
     grafeno_query::set_parallelism(settings.scan_threads);
     db.set_durability(settings.durability);
@@ -255,6 +265,7 @@ pub fn run(
         .with_transactions(settings.transactions)
         .with_collaboration(settings.collaboration)
         .with_live(settings.live.clone())
+        .with_embeddings(embeddings)
         .with_import_chunk(settings.import_chunk)
         .with_limits(settings.limits.clone())
         .with_max_requests(settings.max_requests)
@@ -346,6 +357,7 @@ pub fn run(
     runtime.block_on(async {
         for group in &more_groups {
             crate::events::start(group);
+            crate::embeddings::start(group);
         }
     });
     runtime.block_on(http::serve_until(

@@ -841,6 +841,19 @@ idle_timeout_secs = 30      # rolled back after this long without a request
 max_secs = 600              # rolled back at this age, busy or not
 wait_secs = 5               # how long BEGIN waits for the writing one before it
 max_open = 256
+
+[embeddings]                # vectors from an embeddings endpoint (off without url)
+url = "http://127.0.0.1:1234/v1/embeddings"
+model = "an-embedding-model"
+namespaces = ["docs"]       # whose texts and questions are embedded; ["*"]: every one
+key_env = "GRAFENO_EMBEDDINGS_KEY"  # the environment variable with its key, if it wants one
+texts = true                # embed new and changed node texts in the background
+queries = true              # embed the question of recall, context and search
+query_prefix = ""           # put before questions (some models want "search_query: ")
+text_prefix = ""            # put before texts ("search_document: ")
+batch = 32                  # texts per request
+max_chars = 8000            # of a text sent
+timeout_secs = 30
 ```
 
 Flags and environment variables (`GRAFENO_DB`, `GRAFENO_ADDR`,
@@ -869,6 +882,45 @@ over `compact_vectors_max` are left for a quiet time
 did is in `GET /v1/background`. In a cluster, upgrade every member before
 vector indexes are compacted: an older member replaying the compaction of
 a vector index rebuilds it with the default similarity.
+
+### Embeddings
+
+The engine runs no model. With `[embeddings]` the server asks an
+embeddings endpoint (one on the same machine or a hosted one) for the
+vectors it needs, so that clients can send words alone:
+
+- **Texts**: on the leader, after each commit, the new and changed node
+  texts of the namespaces in `namespaces` get a vector, a batch at a time
+  (an ingested document's parts too). The first time, it goes through every
+  node of a namespace with a text and no vector. A node written with its
+  own `embedding` keeps it. If the endpoint fails, the texts wait, and it
+  tries again later, waiting longer each time (up to ten minutes).
+- **Questions**: `recall`, `context` (over HTTP, as memory tools, and so
+  over MCP with `grafeno mcp --url`) and vector or hybrid `search` that
+  come without an `embedding` get the vector of their text. One that asks
+  for `mode` `text` or names a `vector_index` is left as it came. If the
+  endpoint fails, or its vector does not have the namespace's dimension,
+  the question is answered with its words alone.
+
+The endpoint takes `POST {"model": …, "input": [texts…]}` (and
+`dimensions`, when set) and answers `{"data": [{"index": 0,
+"embedding": […]}, …]}`, the shape most embedding servers speak. Its
+key is read from the environment variable `key_env` when the server
+starts, never from the file, and is sent as `Authorization: Bearer …`.
+Every setting can be given by command:
+
+```bash
+grafeno config set embeddings.url http://127.0.0.1:1234/v1/embeddings
+grafeno config set embeddings.model an-embedding-model
+grafeno config set embeddings.namespaces '["docs"]'
+```
+
+The server takes them when it restarts. All the vectors of a namespace
+have one dimension: change the model of a namespace that already has
+vectors only after clearing them (or in a new namespace). `GET
+/v1/background` shows what the text embedder did (`embed`) and how many
+questions were embedded or failed; `GET /v1/settings`, the endpoint and
+whether it has a key, never the key.
 
 ### Indexing
 

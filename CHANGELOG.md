@@ -144,6 +144,28 @@ agents, of any provider, on one memory.
   `palace_enter` and `agent_start` carried runs of spaces, sent to every
   client on each `tools/list`.
 
+Embeddings from an endpoint outside the engine: clients send words alone.
+
+- `[embeddings]`: `url`, `model` and `namespaces` (`["*"]` for every
+  one) of an embeddings endpoint that takes `{model, input}` and answers
+  `{data: [{index, embedding}]}`, on the same machine or hosted. Its key
+  comes from the environment variable `key_env`
+  (`GRAFENO_EMBEDDINGS_KEY`), never from the file. Also `texts`,
+  `queries`, `query_prefix`, `text_prefix`, `dimensions`, `batch`,
+  `max_chars` and `timeout_secs`; every one set by command
+  (`grafeno config set embeddings.url …`). The engine runs no model.
+- Texts: on the leader, the new and changed node texts of those
+  namespaces get a vector after each commit, a batch at a time, and the
+  first time every node with a text and no vector does. A node written
+  with its own embedding keeps it; while the endpoint fails, the texts
+  wait.
+- Questions: `recall`, `context` (HTTP and memory tools, so MCP through
+  `grafeno mcp --url`) and vector or hybrid `search` without an
+  `embedding` get the vector of their text; if the endpoint fails or the
+  vector does not fit the namespace's dimension, the words alone answer.
+- `GET /v1/background` shows the `embed` task and the questions embedded
+  or failed; `GET /v1/settings` the endpoint and whether it has a key.
+
 Text search finds numbered parts: "artículo 4" finds `Art. 4.-`.
 
 - A node's text indexes the numbered parts it names as terms of their

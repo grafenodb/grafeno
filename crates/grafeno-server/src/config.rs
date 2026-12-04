@@ -102,6 +102,12 @@
 //! [live]                 # live traversal: GET /v1/{ns}/live
 //! enabled = true         # false: the stream is off
 //! max_watchers = 8       # streams open at once
+//!
+//! [embeddings]           # vectors from an embeddings endpoint
+//! url = "http://127.0.0.1:1234/v1/embeddings"
+//! model = "an-embedding-model"
+//! namespaces = ["docs"]  # or ["*"]; none: off
+//! key_env = "GRAFENO_EMBEDDINGS_KEY"  # the variable with its key, if any
 //! ```
 
 use std::net::SocketAddr;
@@ -181,6 +187,12 @@ pub struct Config {
     /// Live traversal (`GET /v1/{ns}/live`).
     #[serde(default, skip_serializing_if = "crate::live::LiveConfig::is_empty")]
     pub live: crate::live::LiveConfig,
+    /// Embeddings from a provider outside the engine.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::embeddings::EmbeddingsConfig::is_empty"
+    )]
+    pub embeddings: crate::embeddings::EmbeddingsConfig,
     /// Membership of a cluster (phase 13.2); absent for a single server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::cluster::ClusterConfig>,

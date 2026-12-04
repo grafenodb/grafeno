@@ -16,6 +16,7 @@ pub mod auth;
 pub mod cluster;
 pub mod collaboration;
 pub mod config;
+pub mod embeddings;
 pub mod events;
 pub mod groups;
 pub mod http;

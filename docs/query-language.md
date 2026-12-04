@@ -941,6 +941,9 @@ MCP `recall`) takes the same `index`, `mode`, `fusion`, `k` and
 
 Each node may have one embedding (`embedding` when it is written), all of
 one dimension per namespace, compared by cosine (`db.searchVector`). A
+server with `[embeddings]` gives the texts of the namespaces it covers
+their embeddings, and the questions of `recall`, `context` and `search`
+theirs ([settings](install.md#embeddings)). A
 vector index holds instead a property of the nodes with its labels (a list
 of numbers), with its own dimension, similarity and parameters; a
 namespace may have several:
