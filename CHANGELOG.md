@@ -32,6 +32,10 @@ Vector inserts within their memory budget.
   took about a tenth of an insert's time. Loading 100 000 vectors of 768
   dimensions over HTTP goes from 346 to 375 a second. The seed keeps
   clients that choose node ids from aiming at its collisions.
+- **Changed**: over its budget, a thread's cache of an insert keeps the
+  link lists of the upper layers, which every insert walks down through,
+  instead of dropping everything; and it no longer stores again the node
+  numbers it already knows. 100 000 vectors over HTTP: 391 a second.
 
 Search filters by ranges and sets: pages 10 to 20, a language among a few.
 

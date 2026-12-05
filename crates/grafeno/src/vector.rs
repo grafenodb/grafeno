@@ -640,11 +640,19 @@ impl NamespaceCache {
             + self.links.len() * (ENTRY + 2 * DEFAULT_M * 16)
     }
 
+    /// Over its budget, it drops the vectors and the lists of layer 0 and
+    /// keeps the lists of the upper layers: every insert walks down
+    /// through them, and they are a small part of the graph (one node in
+    /// `m` reaches layer 1). If those alone take half the budget, it
+    /// drops everything.
     fn trim(&mut self, dimension: usize) {
         self.vector_bytes = dimension * 4;
         if self.bytes() > self.budget {
             self.vectors.clear();
-            self.links.clear();
+            self.links.retain(|(_, layer), _| *layer > 0);
+            if self.bytes() > self.budget / 2 {
+                self.links.clear();
+            }
         }
     }
 }
@@ -803,11 +811,9 @@ where
                         // numbers it will store again.
                         Some(cache) => {
                             for number in numbers {
-                                let id = match cache.ids.get(&number) {
-                                    Some(id) => Some(*id),
-                                    None => resolve.id(number)?,
-                                };
-                                if let Some(id) = id {
+                                if let Some(id) = cache.ids.get(&number) {
+                                    ids.push(*id);
+                                } else if let Some(id) = resolve.id(number)? {
                                     cache.numbers.insert(id, number);
                                     cache.ids.insert(number, id);
                                     ids.push(id);

@@ -87,9 +87,10 @@ out on purpose: 100 000 answered the question for now.
    (24%), link lists and hashing node ids (about 10%). Done: ids hash with
    a fast seeded hasher, 346 to 375/s at 100 000, same recall. A
    `vector_cache_mb` of 1024 gains another tenth at 100 000 for some
-   400 MB more, so the default stays. What is left: keep link lists of the
-   upper layers in the cache over vectors (fewer page reads), and send
-   vectors in a binary form instead of JSON numbers (the client's 0.4 s).
+   400 MB more, so the default stays. Then the cache keeps the link lists
+   of the upper layers when it goes over its budget, and stops storing
+   again the node numbers it knows: 391/s. What is left: send vectors in a
+   binary form instead of JSON numbers (the client's 0.4 s).
 4. ~~**Filters in vector search.**~~ Done in 0144a56: ranges and sets of
    property values, in GQ, HTTP and both SDKs.
 5. **Release 0.8.0.** Everything in *Done* is unreleased; the 0.7.1 image
