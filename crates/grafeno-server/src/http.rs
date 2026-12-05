@@ -2016,7 +2016,7 @@ pub struct PatchNode {
     remove_labels: Vec<String>,
     #[serde(default, deserialize_with = "double_option")]
     text: Option<Option<String>>,
-    #[serde(default, deserialize_with = "double_option")]
+    #[serde(default, deserialize_with = "crate::api::embedding::patch")]
     embedding: Option<Option<Vec<f32>>>,
     /// From 0 to 1.
     #[serde(default)]
@@ -2709,10 +2709,10 @@ async fn search_handler(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VectorSearchInput {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::embedding::optional")]
     embedding: Option<Vec<f32>>,
     /// Several at once (16.7): the answer is a list per embedding.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::embedding::optional_list")]
     embeddings: Option<Vec<Vec<f32>>>,
     #[serde(default = "ten")]
     limit: usize,

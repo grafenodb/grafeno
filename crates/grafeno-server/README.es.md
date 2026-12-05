@@ -561,6 +561,10 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 - **nodo**: `{labels, props?, sources?, text?, embedding?}`. `PUT` y los
   upserts reemplazan el nodo entero; un `text` o `embedding` ausente se
   elimina, las aristas se conservan.
+- **embedding**: una lista de números o (capacidad `vectors.base64`) una
+  cadena en base64 con los floats de 32 bits en little-endian, que los
+  clientes escriben y el servidor lee mucho más rápido al cargar muchos
+  vectores. Se acepta en nodos, parches, `search/vector` y recall.
 - **parche**: `{props?, remove_props?, add_labels?, remove_labels?, text?,
   embedding?, importance?}`. `props` se combina, y un `null` en él se guarda
   como valor (la clave se queda); `remove_props` lista las claves a quitar;

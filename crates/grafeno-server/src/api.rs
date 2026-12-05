@@ -44,7 +44,7 @@ pub struct NodeInput {
     pub sources: Vec<NodeId>,
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "embedding::optional")]
     pub embedding: Option<Vec<f32>>,
     /// Indexes its properties should have, declared as `CREATE INDEX`
     /// would where none gives them yet: `{"title": ["exact", "fulltext"]}`.
@@ -203,7 +203,7 @@ impl Default for ExpandSetting {
 pub struct RecallInput {
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "embedding::optional")]
     pub embedding: Option<Vec<f32>>,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -453,5 +453,138 @@ pub fn error_kind(error: &Error) -> ErrorKind {
         Error::Invalid(_) => ErrorKind::BadRequest,
         Error::Storage(_) | Error::Serialization(_) => ErrorKind::Internal,
         Error::Busy(_) => ErrorKind::Busy,
+    }
+}
+
+/// Embeddings as clients send them: a list of numbers, or a string of
+/// base64 holding the little-endian 32-bit floats, which a client writes
+/// and the server reads several times faster than numbers in JSON.
+pub mod embedding {
+    use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+
+    struct Embedding;
+
+    impl<'de> Visitor<'de> for Embedding {
+        type Value = Vec<f32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of numbers or a base64 string of 32-bit floats")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<f32>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(value) = seq.next_element::<f32>()? {
+                out.push(value);
+            }
+            Ok(out)
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<Vec<f32>, E> {
+            decode(text).map_err(E::custom)
+        }
+    }
+
+    /// For `Option<Vec<f32>>` fields.
+    pub fn optional<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<f32>>, D::Error> {
+        struct Optional;
+        impl<'de> Visitor<'de> for Optional {
+            type Value = Option<Vec<f32>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                Embedding.expecting(f)
+            }
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                deserializer.deserialize_any(Embedding).map(Some)
+            }
+        }
+        deserializer.deserialize_option(Optional)
+    }
+
+    /// For fields that tell "not given" from `null`: `Option<Option<Vec<f32>>>`.
+    pub fn patch<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<Vec<f32>>>, D::Error> {
+        optional(deserializer).map(Some)
+    }
+
+    /// For `Option<Vec<Vec<f32>>>` fields: each embedding in either form.
+    pub fn optional_list<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<Vec<f32>>>, D::Error> {
+        struct Item(Vec<f32>);
+        impl<'de> serde::Deserialize<'de> for Item {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer.deserialize_any(Embedding).map(Item)
+            }
+        }
+        let items: Option<Vec<Item>> = serde::Deserialize::deserialize(deserializer)?;
+        Ok(items.map(|items| items.into_iter().map(|item| item.0).collect()))
+    }
+
+    /// The floats in a base64 string (standard alphabet, padding optional).
+    pub fn decode(text: &str) -> Result<Vec<f32>, String> {
+        fn sextet(byte: u8) -> Option<u32> {
+            Some(match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            } as u32)
+        }
+        let text = text.trim_end_matches('=').as_bytes();
+        let invalid = || "an embedding's base64 is not valid".to_owned();
+        if text.len() % 4 == 1 {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
+        for chunk in text.chunks(4) {
+            let mut word = 0u32;
+            for (at, byte) in chunk.iter().enumerate() {
+                word |= sextet(*byte).ok_or_else(invalid)? << (18 - 6 * at);
+            }
+            let word = word.to_be_bytes();
+            bytes.extend_from_slice(&word[1..chunk.len()]);
+        }
+        if bytes.len() % 4 != 0 {
+            return Err("an embedding's base64 must hold whole 32-bit floats".to_owned());
+        }
+        let floats: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+            .collect();
+        if floats.iter().any(|value| !value.is_finite()) {
+            return Err("an embedding holds a value that is not a finite number".to_owned());
+        }
+        Ok(floats)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn decodes_little_endian_floats() {
+            // 1.0, -2.5 and 0.25 as little-endian floats, in base64.
+            assert_eq!(
+                super::decode("AACAPwAAIMAAAIA+").unwrap(),
+                vec![1.0, -2.5, 0.25]
+            );
+            assert_eq!(super::decode("AACAPw==").unwrap(), vec![1.0]);
+            assert_eq!(super::decode("AACAPw").unwrap(), vec![1.0]);
+            assert!(super::decode("AACA").is_err());
+            assert!(super::decode("AAC*Pw==").is_err());
+            // NaN.
+            assert!(super::decode("AADAfw==").is_err());
+        }
     }
 }

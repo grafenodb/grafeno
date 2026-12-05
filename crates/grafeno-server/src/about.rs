@@ -52,6 +52,9 @@ pub const CAPABILITIES: &[&str] = &[
     // Removals counted per vector graph, compacting an index, compacting
     // on its own.
     "vectors.health",
+    // Embeddings sent as base64 of their little-endian 32-bit floats, in
+    // place of a list of numbers.
+    "vectors.base64",
     // Memory (phase 5) and recall.
     "recall",
     "context",

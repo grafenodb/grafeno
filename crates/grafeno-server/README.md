@@ -548,6 +548,10 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 - **node**: `{labels, props?, sources?, text?, embedding?}`. `PUT` and upserts
   replace the whole node; a missing `text` or `embedding` is removed, edges
   are kept.
+- **embedding**: a list of numbers, or (capability `vectors.base64`) a
+  string of base64 holding the little-endian 32-bit floats, which clients
+  write and the server reads much faster when loading many vectors. Taken
+  in nodes, patches, `search/vector` and recall.
 - **patch**: `{props?, remove_props?, add_labels?, remove_labels?, text?,
   embedding?, importance?}`. `props` is merged, and a `null` in it is
   stored as a value (the key stays); `remove_props` lists keys to remove;

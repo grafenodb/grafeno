@@ -36,6 +36,14 @@ Vector inserts within their memory budget.
   link lists of the upper layers, which every insert walks down through,
   instead of dropping everything; and it no longer stores again the node
   numbers it already knows. 100 000 vectors over HTTP: 391 a second.
+- **Added**: embeddings may come as a string of base64 holding their
+  little-endian 32-bit floats, in place of a list of numbers: in nodes,
+  patches, `search/vector` and recall over HTTP (capability
+  `vectors.base64`). A batch of 1 000 768-dimension vectors is 4 MB
+  instead of 17, and a client encodes it in 0.03 s instead of 0.4:
+  loading over HTTP goes about 30% faster on a small graph. The Python
+  SDK's `upsert_nodes` uses it on its own; the TypeScript SDK has
+  `packEmbedding`.
 
 Search filters by ranges and sets: pages 10 to 20, a language among a few.
 

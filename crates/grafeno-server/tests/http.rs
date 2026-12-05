@@ -1964,3 +1964,45 @@ async fn vector_search_filters_by_ranges() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 }
+
+#[tokio::test]
+async fn embeddings_may_come_as_base64() {
+    let app = router(AppState::new(Arc::new(Grafeno::in_memory().unwrap()), None));
+    // [1, 0] and [0, 1] as base64 of little-endian floats; [0.6, 0.8] as numbers.
+    let east = "00000000-0000-4000-8000-000000000001";
+    let ops = json!({ "ops": [
+        { "op": "upsert_node", "node": { "id": east, "labels": ["V"], "embedding": "AACAPwAAAAA=" } },
+        { "op": "upsert_node", "node": { "id": "00000000-0000-4000-8000-000000000002",
+                                         "labels": ["V"], "embedding": "AAAAAAAAgD8=" } },
+        { "op": "upsert_node", "node": { "id": "00000000-0000-4000-8000-000000000003",
+                                         "labels": ["V"], "embedding": [0.6, 0.8] } },
+    ] });
+    let (status, body) = call(&app, "POST", "/v1/b64/batch", Some(ops)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, hits) = call(
+        &app,
+        "POST",
+        "/v1/b64/search/vector",
+        Some(json!({ "embedding": "AACAPwAAAAA=", "limit": 3 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hits}");
+    assert_eq!(hits.as_array().map(Vec::len), Some(3), "{hits}");
+    assert_eq!(hits[0]["node"], east, "{hits}");
+    let (status, refused) = call(
+        &app,
+        "POST",
+        "/v1/b64/nodes",
+        Some(json!({ "labels": ["V"], "embedding": "AACA" })),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status} {refused}");
+    let (_, about) = call(&app, "GET", "/v1/about", None).await;
+    assert!(
+        about["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("vectors.base64")),
+        "{about}"
+    );
+}
