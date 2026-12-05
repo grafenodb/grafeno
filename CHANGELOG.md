@@ -13,7 +13,21 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.8.0 (2026-12-05)
+
+Several agents on one memory, a view of reads as they walk the graph, and
+a vector store for retrieval. Agents of any provider share a namespace
+with tasks under leases, resources, versioned knowledge and its
+contradictions, and events to sync from; `GET /v1/{ns}/live` shows the
+nodes and edges reads walk. The engine takes embeddings from an endpoint
+of your own, so clients send words alone; text search finds numbered
+parts of a document ("artículo 4"); and vector search filters by ranges
+and sets, inserts use far less memory and go faster, and embeddings may
+come as base64. The HTTP API is still 1 and the file layout is
+unchanged; clients of 0.7.1 keep working. Before upgrading a cluster:
+replication entry format 9 waits until every member runs 0.8.0. Text
+indexes and vector graphs made by 0.7.1 keep working as they were until
+rebuilt (see below).
 
 Vector inserts within their memory budget.
 
