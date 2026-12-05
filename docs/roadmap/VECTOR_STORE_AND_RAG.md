@@ -1,0 +1,85 @@
+# Grafeno as a vector store for RAG
+
+**Status: open, written 2026-12-04.** It records what was done and
+measured so that Grafeno can replace a dedicated vector database in a
+RAG application, and what is left, in order of importance. Everything here
+is opt-in: no earlier feature of the engine changes or goes away.
+
+## Done (on main, not released)
+
+| Commit | What |
+| --- | --- |
+| 2afb2f2 | Text search finds numbered parts (`artículo 4`, `art. 4`); the first document sets the namespace's language |
+| a792a74 | `[embeddings]`: the server embeds texts and queries through an external endpoint (`url`, `model`, `namespaces`, `batch`…), set by file or `grafeno config set` |
+| ef6e703 | Recall: a query that names a part (`artículo 4`) is answered by the words, not outvoted by the vectors |
+| a5ed7f2 | HNSW levels from a hash of the node id: sequential ids no longer make inserts 6–10 times slower |
+
+Verified:
+
+- **Same results as a dedicated vector database.** A Python RAG
+  application had its store swapped for Grafeno (HTTP: batch `upsert_node`
+  with uuid5 ids, `/search` in vector mode, `/read-many` for the texts). On
+  the same vectors it returned the same chunks, in the same order, with
+  the same scores, at a similar latency.
+- **A law of 341 fragments with a real embeddings model:** 93 % of
+  questions by article number find the article first, and 100 % of
+  questions by topic find it in the first 5 with weighted fusion.
+- **Embeddings by the server:** tested with a fake endpoint (tests) and
+  with a real local model.
+
+### Scale: 100 000 vectors
+
+768 dimensions around 1 000 cluster centres, normalized, batches of
+1 000 over HTTP from one client, 200 queries; both servers in Docker with
+8 CPUs and 8 GB, release builds, default settings.
+
+| | Grafeno | Dedicated vector database |
+| --- | --- | --- |
+| Inserts until searchable | 412/s (243 s) | 742/s (135 s) |
+| recall@10, `ef` 32 to 256 | 1.000 | 1.000 |
+| p50 / p95, `ef` 64 | 6.0 / 7.5 ms | 5.7 / 6.6 ms |
+| p50 / p95, `ef` 256 | 13.1 / 34.9 ms | 9.6 / 12.5 ms |
+| Disk | 536 MB | 345 MB |
+| Container memory | 2.2 GB | 360 MB |
+
+The engine alone (example `hnsw_recall`) inserts 1 061 vectors/s at 768
+dimensions, so about 60 % of the time per insert is outside the HNSW
+(HTTP, JSON, the rest of the write). The 1 000 000-vector run was left
+out on purpose: 100 000 answered the question for now.
+
+## Pending, by importance
+
+1. **Python client.** Today a Python application writes the HTTP calls
+   by hand. A `pip` package (insert, upsert, search by vector or hybrid,
+   filters, read many, namespaces) would make switching stores a few lines.
+   It would live in its own repository, like the TypeScript SDK, and be
+   tested by the engine's CI.
+2. **Memory at scale.** 2.2 GB for 100 000 vectors against 360 MB.
+   First find out what it is: the page cache of the redb file, which the
+   system takes back when needed, or memory the process keeps (decoded
+   vectors, caches, allocator). Measure RSS against the file size and
+   with a memory limit; then cut what is real. Disk (536 against
+   345 MB) and the p95 at high `ef` belong to the same study.
+3. **Insert throughput over HTTP.** 412/s against 1 061/s for the engine
+   alone: profile a batch of `upsert_node` (JSON parsing, text and property
+   indexes, the commit) and close part of the gap.
+4. **Filters in vector search.** Check whether vector search filters by
+   ranges of property values (page 10 to 20) as well as by labels and
+   exact values; add ranges if not, and show them in the RAG example.
+5. **Release 0.8.0.** Everything in *Done* is unreleased; the 0.7.1 image
+   works as a vector store but has none of it. Only when asked, and only
+   after CI, Installers and the release build are green.
+6. **RAG quality on more corpora.** Hybrid search helped on the law but
+   not on a guidelines document. A set of evaluation questions per corpus
+   before recommending a default mode (vector or hybrid).
+7. **One embeddings model per namespace.** Today one provider per server;
+   only matters when models are mixed.
+
+## Notes for whoever continues
+
+- Spaces built before a5ed7f2 keep their raw levels until rebuilt
+  (`grafeno compact`, a rebuild of the indexes, or
+  `storage apply --reindex-existing`); in a cluster, upgrade every member
+  first.
+- Measure in Docker only, and delete test containers and volumes when a
+  round ends.
