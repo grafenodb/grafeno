@@ -1293,6 +1293,7 @@ impl WriteTx {
                 ids: numbers.as_ref(),
                 numbers: &self.shared.vector_numbers,
                 committed: false,
+                quantized: None,
             };
             let (_, dangling, unreachable) =
                 vector::check(&vectors, &graph, &meta, ns, &ids, &mut ignored)?;
@@ -1367,6 +1368,7 @@ impl WriteTx {
                 ids: numbers.as_ref(),
                 numbers: &self.shared.vector_numbers,
                 committed: false,
+                quantized: None,
             };
             vector::check(&vectors, &graph, &meta, ns, &ids, &mut ignored)?.2
         };

@@ -199,6 +199,10 @@ pub struct OpenOptions {
     /// Decoded vectors and link lists a write transaction keeps while it
     /// inserts vectors.
     pub vector_cache_bytes: usize,
+    /// Quantized vectors kept in memory between transactions, shared by
+    /// searches and the inserts that plan on a snapshot: they walk the
+    /// graph without reading each vector from the file. 0 keeps none.
+    pub vector_search_cache_bytes: usize,
     /// Before an older file's layout is upgraded, copy it to
     /// `<name>.layout-<old>.redb` beside it (see
     /// [`Grafeno::copy_before_upgrade`]), so the previous version of
@@ -225,6 +229,7 @@ impl Default for OpenOptions {
             cache_bytes: DEFAULT_CACHE,
             projection_cache_bytes: crate::algo::DEFAULT_PROJECTION_CACHE,
             vector_cache_bytes: crate::vector::DEFAULT_VECTOR_CACHE,
+            vector_search_cache_bytes: crate::vector::DEFAULT_QUANTIZED_CACHE,
             copy_before_upgrade: true,
             compression: crate::Compression::Auto,
             indexing: crate::IndexingMode::Default,
@@ -459,6 +464,9 @@ impl Grafeno {
         self.shared
             .set_projection_budget(options.projection_cache_bytes);
         self.vector_cache = options.vector_cache_bytes;
+        self.shared
+            .vector_quantized
+            .set_budget(options.vector_search_cache_bytes);
         self.shared.compression.set(options.compression);
         self.shared.indexing.set_default(options.indexing);
         self.set_fulltext_format(options.fulltext);
@@ -823,6 +831,7 @@ impl Grafeno {
                 let mut cache = vector::Cache::new(self.vector_cache);
                 cache.numbered = !self.shared.vector_ids_format.load(Ordering::Relaxed);
                 cache.numbers = self.shared.vector_numbers.clone();
+                cache.quantized = self.shared.vector_quantized.clone();
                 cache
             },
             shared: self.shared.clone(),
@@ -903,6 +912,8 @@ impl Grafeno {
             .map_err(storage)?
             .is_some_and(|guard| guard.value() == 1);
         self.shared.committing(|| tx.commit().map_err(storage))?;
+        // Every vector may differ now.
+        self.shared.vector_quantized.clear();
         self.shared
             .replication
             .store(replication, Ordering::Relaxed);
@@ -1696,7 +1707,14 @@ impl ReadTx {
 
     /// Approximate nearest neighbors by cosine similarity, best first.
     pub fn search_vector(&self, ns: &str, query: &[f32], limit: usize) -> Result<Vec<Hit>> {
-        self.search_vector_with(ns, query, limit, limit.saturating_mul(4).max(64))
+        self.search_vector_with(
+            ns,
+            query,
+            limit,
+            limit
+                .saturating_mul(4)
+                .max(crate::vindex::DEFAULT_EF_SEARCH),
+        )
     }
 
     /// Like [`ReadTx::search_vector`], with the size `ef` of the candidate
@@ -1726,6 +1744,7 @@ impl ReadTx {
             ids: self.vector_ids.as_ref(),
             numbers: &self.shared.vector_numbers,
             committed: true,
+            quantized: Some(&self.shared.vector_quantized),
         }
     }
 

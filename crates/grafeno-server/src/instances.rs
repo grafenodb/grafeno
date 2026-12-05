@@ -416,6 +416,7 @@ pub fn setup(answers: Answers, mode: &SetupMode) -> Result<Instance, String> {
                 cache_mb: Some(mb / 2),
                 projection_cache_mb: Some(mb / 4),
                 vector_cache_mb: Some(mb / 4),
+                vector_search_cache_mb: None,
             })
             .unwrap_or_default(),
         ..Config::default()

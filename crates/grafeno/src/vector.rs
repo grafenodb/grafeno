@@ -609,6 +609,8 @@ pub(crate) fn embedding(
 /// namespace's graph.
 struct NamespaceCache {
     vectors: IdMap<u128, Option<Arc<[f32]>>>,
+    /// Quantized vectors, as stored: what planning walks the graph with.
+    quantized: IdMap<u128, Option<Arc<[u8]>>>,
     links: IdMap<(u128, u8), Arc<[u128]>>,
     /// Numbers of nodes in a numbered space, as this transaction knows
     /// them, both ways.
@@ -624,6 +626,7 @@ impl NamespaceCache {
     fn new(budget: usize) -> Self {
         Self {
             vectors: IdMap::default(),
+            quantized: IdMap::default(),
             links: IdMap::default(),
             numbers: IdMap::default(),
             ids: IdMap::default(),
@@ -637,6 +640,7 @@ impl NamespaceCache {
     fn bytes(&self) -> usize {
         const ENTRY: usize = 64;
         self.vectors.len() * (ENTRY + self.vector_bytes)
+            + self.quantized.len() * (ENTRY + self.vector_bytes / 4 + 4)
             + self.links.len() * (ENTRY + 2 * DEFAULT_M * 16)
     }
 
@@ -649,6 +653,7 @@ impl NamespaceCache {
         self.vector_bytes = dimension * 4;
         if self.bytes() > self.budget {
             self.vectors.clear();
+            self.quantized.clear();
             self.links.retain(|(_, layer), _| *layer > 0);
             if self.bytes() > self.budget / 2 {
                 self.links.clear();
@@ -679,6 +684,8 @@ pub(crate) struct Cache {
     pub(crate) numbered: bool,
     /// Numbers back to nodes, shared by readers.
     pub(crate) numbers: Arc<crate::vnumbers::Cache>,
+    /// Quantized vectors, shared by readers.
+    pub(crate) quantized: Arc<QuantizedCache>,
 }
 
 impl Default for Cache {
@@ -698,6 +705,7 @@ impl Cache {
             flushed: HashSet::new(),
             numbered: true,
             numbers: Arc::default(),
+            quantized: Arc::default(),
         }
     }
 
@@ -716,6 +724,140 @@ impl Cache {
         // (Numbers of `ns` it knew go with its cache.)
         self.pending.retain(|(space, _, _)| space != ns);
         self.stale.insert(ns.to_owned());
+    }
+}
+
+/// The memory, by default, of the quantized vectors kept for every reader
+/// ([`QuantizedCache`]).
+pub const DEFAULT_QUANTIZED_CACHE: usize = 256 * 1024 * 1024;
+
+/// Shards of a space's quantized vectors, each behind its own lock, so
+/// that searches and the threads planning inserts rarely wait on each
+/// other.
+const SHARDS: usize = 64;
+
+/// Quantized vectors of numbered spaces, kept in memory for every reader:
+/// searches and the planning of inserts walk the graph with them instead of
+/// reading each one from redb, for as long as they hold.
+///
+/// Within a space's epoch a node's vector changes only when it is removed
+/// or replaced, and each removal counts in the space's `removed`; inserts
+/// add vectors and change none. So what a space keeps holds while its epoch
+/// and `removed` stay the same, across any number of commits that insert.
+/// A reader whose committed snapshot shows newer values starts the space
+/// over; one with older values reads redb. Entries come from committed
+/// snapshots only, and past the budget no more are kept.
+pub(crate) struct QuantizedCache {
+    budget: std::sync::atomic::AtomicUsize,
+    /// Bytes kept, every space together.
+    used: Arc<std::sync::atomic::AtomicUsize>,
+    spaces: std::sync::Mutex<HashMap<String, Arc<SpaceQuantized>>>,
+}
+
+impl Default for QuantizedCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_QUANTIZED_CACHE)
+    }
+}
+
+impl QuantizedCache {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            budget: std::sync::atomic::AtomicUsize::new(budget),
+            used: Arc::default(),
+            spaces: std::sync::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn set_budget(&self, budget: usize) {
+        self.budget
+            .store(budget, std::sync::atomic::Ordering::Relaxed);
+        if budget == 0 {
+            self.clear();
+        }
+    }
+
+    /// Forgets every space (the data changed under it: a restore).
+    pub(crate) fn clear(&self) {
+        self.spaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// What `space` keeps for a committed snapshot whose metadata is
+    /// `meta`; `None` when nothing may be kept for it.
+    fn space(&self, space: &str, meta: &VectorMeta) -> Option<Arc<SpaceQuantized>> {
+        let budget = self.budget.load(std::sync::atomic::Ordering::Relaxed);
+        if budget == 0 || !meta.numbered || meta.epoch == 0 {
+            return None;
+        }
+        let key = (meta.epoch, meta.removed);
+        let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
+        match spaces.get(space) {
+            Some(kept) if (kept.epoch, kept.removed) == key => return Some(kept.clone()),
+            // An older snapshot: what is kept may not hold for it.
+            Some(kept) if (kept.epoch, kept.removed) > key => return None,
+            _ => {}
+        }
+        let fresh = Arc::new(SpaceQuantized {
+            epoch: meta.epoch,
+            removed: meta.removed,
+            shards: std::array::from_fn(|_| std::sync::RwLock::default()),
+            bytes: std::sync::atomic::AtomicUsize::new(0),
+            used: self.used.clone(),
+            budget,
+        });
+        spaces.insert(space.to_owned(), fresh.clone());
+        Some(fresh)
+    }
+}
+
+/// One space's quantized vectors in a [`QuantizedCache`], at one epoch and
+/// count of removals.
+pub(crate) struct SpaceQuantized {
+    epoch: u64,
+    removed: u64,
+    shards: [std::sync::RwLock<IdMap<u128, Arc<[u8]>>>; SHARDS],
+    /// Bytes this space keeps, and every space together.
+    bytes: std::sync::atomic::AtomicUsize,
+    used: Arc<std::sync::atomic::AtomicUsize>,
+    budget: usize,
+}
+
+impl SpaceQuantized {
+    fn shard(&self, id: u128) -> &std::sync::RwLock<IdMap<u128, Arc<[u8]>>> {
+        // The low bits of a UUID v7 are random.
+        &self.shards[(id as usize) % SHARDS]
+    }
+
+    fn get(&self, id: u128) -> Option<Arc<[u8]>> {
+        self.shard(id)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn put(&self, id: u128, bytes: &[u8]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // A map entry, the vector and its allocation, roughly.
+        let cost = bytes.len() + 64;
+        if self.used.load(Relaxed) + cost > self.budget {
+            return;
+        }
+        let mut shard = self.shard(id).write().unwrap_or_else(|e| e.into_inner());
+        if shard.insert(id, bytes.into()).is_none() {
+            self.bytes.fetch_add(cost, Relaxed);
+            self.used.fetch_add(cost, Relaxed);
+        }
+    }
+}
+
+impl Drop for SpaceQuantized {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used.fetch_sub(self.bytes.load(Relaxed), Relaxed);
     }
 }
 
@@ -754,6 +896,9 @@ struct Space<'a, V, L> {
     cache: Option<&'a mut NamespaceCache>,
     /// `vectors` holds quantized vectors (searches).
     quantized: bool,
+    /// The space's quantized vectors kept for every reader, when the
+    /// snapshot is committed and the space numbered ([`QuantizedCache`]).
+    shared: Option<&'a SpaceQuantized>,
     /// Lists by number: how numbers map back to nodes.
     resolve: Option<&'a dyn crate::vnumbers::Resolve>,
 }
@@ -781,6 +926,9 @@ where
     /// `None` when the node has no vector: links may point to removed nodes.
     fn distance(&mut self, query: &[f32], id: u128) -> Result<Option<f32>> {
         let similarity = self.similarity;
+        if self.quantized {
+            return self.distance_quantized(query, id);
+        }
         if let Some(cached) = self.cache.as_ref().and_then(|cache| cache.vectors.get(&id)) {
             return Ok(cached
                 .as_ref()
@@ -791,6 +939,45 @@ where
             .get((self.ns, id))
             .map_err(storage)?
             .map(|guard| distance_bytes(similarity, query, guard.value(), self.quantized)))
+    }
+
+    /// [`Space::distance`] on a space of quantized vectors: a cache keeps
+    /// their bytes (a quarter of the exact vector's).
+    fn distance_quantized(&mut self, query: &[f32], id: u128) -> Result<Option<f32>> {
+        let similarity = self.similarity;
+        if let Some(shared) = self.shared {
+            if let Some(bytes) = shared.get(id) {
+                return Ok(Some(distance_bytes(similarity, query, &bytes, true)));
+            }
+            return Ok(match self.vectors.get((self.ns, id)).map_err(storage)? {
+                Some(guard) => {
+                    let bytes = guard.value();
+                    shared.put(id, bytes);
+                    Some(distance_bytes(similarity, query, bytes, true))
+                }
+                None => None,
+            });
+        }
+        if let Some(cache) = self.cache.as_mut() {
+            let bytes = match cache.quantized.get(&id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let bytes: Option<Arc<[u8]>> = self
+                        .vectors
+                        .get((self.ns, id))
+                        .map_err(storage)?
+                        .map(|guard| guard.value().into());
+                    cache.quantized.insert(id, bytes.clone());
+                    bytes
+                }
+            };
+            return Ok(bytes.map(|bytes| distance_bytes(similarity, query, &bytes, true)));
+        }
+        Ok(self
+            .vectors
+            .get((self.ns, id))
+            .map_err(storage)?
+            .map(|guard| distance_bytes(similarity, query, guard.value(), true)))
     }
 
     fn links(&mut self, id: u128, layer: u8) -> Result<Arc<[u128]>> {
@@ -1056,6 +1243,7 @@ fn link(tx: &WriteTransaction, cache: &mut Cache, ns: &str, id: u128, query: &[f
             links: &links,
             cache: Some(&mut *cache),
             quantized: false,
+            shared: None,
             resolve,
         }
         .descend(query, entry, entry_level, level.min(entry_level))?;
@@ -1069,6 +1257,7 @@ fn link(tx: &WriteTransaction, cache: &mut Cache, ns: &str, id: u128, query: &[f
                 links: &links,
                 cache: Some(&mut *cache),
                 quantized: false,
+                shared: None,
                 resolve,
             };
             let mut found = space.search_layer(query, &entries, meta.ef_construction, layer)?;
@@ -1262,6 +1451,7 @@ fn plan_and_apply(
         .first()
         .map_or(meta.dimension, |(_, vector)| vector.len());
     let numbers = cache.numbers.clone();
+    let quantized_cache = cache.quantized.clone();
     let context = Planning {
         items,
         space,
@@ -1272,6 +1462,7 @@ fn plan_and_apply(
         removed: &removed,
         new: &new,
         numbers: &numbers,
+        quantized: &quantized_cache,
     };
 
     // Each thread plans every `threads`-th vector on its own snapshot: all
@@ -1283,6 +1474,7 @@ fn plan_and_apply(
                 scope.spawn(move || -> Result<Vec<(usize, Plan)>> {
                     let read = database.begin_read().map_err(storage)?;
                     let vectors = read.open_table(VECTORS).map_err(storage)?;
+                    let quantized = read.open_table(VECTORS_Q8).map_err(storage)?;
                     let links = read.open_table(HNSW_LINKS).map_err(storage)?;
                     let snapshot_meta = {
                         let table = read.open_table(VECTOR_META).map_err(storage)?;
@@ -1307,6 +1499,11 @@ fn plan_and_apply(
                     let resolve = snapshot_resolver
                         .as_ref()
                         .map(|r| r as &dyn crate::vnumbers::Resolve);
+                    // The snapshot is committed: its quantized vectors may
+                    // come from, and go to, what every reader keeps.
+                    let shared = snapshot_meta
+                        .as_ref()
+                        .and_then(|meta| context.quantized.space(context.space, meta));
                     let mut local = NamespaceCache::new(budget);
                     let mut out = Vec::new();
                     for at in (first..context.items.len()).step_by(threads) {
@@ -1316,7 +1513,16 @@ fn plan_and_apply(
                         local.trim(dimension);
                         out.push((
                             at,
-                            context.plan(at, entry, &vectors, &links, &mut local, resolve)?,
+                            context.plan(
+                                at,
+                                entry,
+                                &vectors,
+                                &quantized,
+                                &links,
+                                &mut local,
+                                resolve,
+                                shared.as_deref(),
+                            )?,
                         ));
                     }
                     Ok(out)
@@ -1359,6 +1565,7 @@ fn plan_and_apply(
                     links: &links,
                     cache: Some(&mut *ns_cache),
                     quantized: false,
+                    shared: None,
                     resolve,
                 };
                 // Its own list, with what earlier new vectors already linked
@@ -1441,6 +1648,8 @@ struct Planning<'a> {
     /// The new vectors, by id.
     new: &'a IdMap<u128, Arc<[f32]>>,
     numbers: &'a crate::vnumbers::Cache,
+    /// Quantized vectors kept for every reader.
+    quantized: &'a QuantizedCache,
 }
 
 impl Planning<'_> {
@@ -1448,14 +1657,21 @@ impl Planning<'_> {
     /// (the vectors this transaction removed or replaced left out) and the
     /// other new vectors, compared one by one, chosen as an insert chooses
     /// them; and the lists of the neighbors that gain it.
+    ///
+    /// The snapshot's graph is walked with the quantized vectors, as a
+    /// search walks it, and the candidates each layer finds are scored
+    /// again with the exact ones before the neighbors are chosen.
+    #[allow(clippy::too_many_arguments)]
     fn plan<V, L>(
         &self,
         at: usize,
         entry: Option<NodeId>,
         vectors: &V,
+        quantized: &V,
         links: &L,
         local: &mut NamespaceCache,
         resolve: Option<&dyn crate::vnumbers::Resolve>,
+        shared: Option<&SpaceQuantized>,
     ) -> Result<Plan>
     where
         V: ReadableTable<RecordKey, &'static [u8]>,
@@ -1465,22 +1681,23 @@ impl Planning<'_> {
         let (similarity, m) = (self.similarity, self.m);
         let levels = self.levels;
         let level = level_of(NodeId::from_u128(id), levels);
-        let mut snapshot = Space {
-            ns: self.space,
-            similarity,
-            vectors,
-            links,
-            cache: Some(local),
-            quantized: false,
-            resolve,
-        };
         let mut found: Vec<Vec<Scored>> = vec![Vec::new(); level as usize + 1];
         if let Some(entry) = entry {
+            let mut walk = Space {
+                ns: self.space,
+                similarity,
+                vectors: quantized,
+                links,
+                cache: Some(&mut *local),
+                quantized: true,
+                shared,
+                resolve,
+            };
             let entry_level = level_of(entry, levels);
             let top = level.min(entry_level);
-            let mut entries = snapshot.descend(&query, entry, entry_level, top)?;
+            let mut entries = walk.descend(&query, entry, entry_level, top)?;
             for layer in (0..=top).rev() {
-                let layer_found = snapshot.search_layer(&query, &entries, self.ef, layer)?;
+                let layer_found = walk.search_layer(&query, &entries, self.ef, layer)?;
                 found[layer as usize] = layer_found
                     .iter()
                     .copied()
@@ -1492,6 +1709,25 @@ impl Planning<'_> {
                     .collect();
                 entries = layer_found;
             }
+        }
+        let mut snapshot = Space {
+            ns: self.space,
+            similarity,
+            vectors,
+            links,
+            cache: Some(local),
+            quantized: false,
+            shared: None,
+            resolve,
+        };
+        for layer_found in &mut found {
+            let mut exact = Vec::with_capacity(layer_found.len());
+            for &Scored(_, other) in layer_found.iter() {
+                if let Some(vector) = snapshot.vector(other)? {
+                    exact.push(Scored(similarity.distance(&query, &vector), other));
+                }
+            }
+            *layer_found = exact;
         }
         let mut own = Vec::with_capacity(level as usize + 1);
         let mut gains = Vec::with_capacity(level as usize + 1);
@@ -1620,6 +1856,7 @@ pub(crate) fn remove(
             links: &links,
             cache: Some(&mut *cache),
             quantized: false,
+            shared: None,
             resolve,
         };
         // Who to repair: the removed node's neighbors, and the nodes two hops
@@ -1798,6 +2035,8 @@ pub(crate) struct Graph<'a, L, I> {
     pub(crate) numbers: &'a crate::vnumbers::Cache,
     /// Read from a committed snapshot (what it resolves may be cached).
     pub(crate) committed: bool,
+    /// Quantized vectors kept for every reader, used when `committed`.
+    pub(crate) quantized: Option<&'a QuantizedCache>,
 }
 
 impl<L, I> Graph<'_, L, I>
@@ -1917,6 +2156,10 @@ where
     let query = similarity.prepare(query)?;
     // Walk the graph with the quantized vectors…
     let resolver = links.resolver(ns, &meta)?;
+    let shared = match links.quantized {
+        Some(cache) if links.committed => cache.space(ns, &meta),
+        _ => None,
+    };
     let mut space = Space {
         ns,
         similarity,
@@ -1924,6 +2167,7 @@ where
         links: links.links,
         cache: None,
         quantized: true,
+        shared: shared.as_deref(),
         resolve: resolver
             .as_ref()
             .map(|r| r as &dyn crate::vnumbers::Resolve),

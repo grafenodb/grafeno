@@ -30,6 +30,7 @@
 //! cache_mb = 256         # pages of the file
 //! projection_cache_mb = 256  # graphs kept for algorithms
 //! vector_cache_mb = 128  # vectors decoded while inserting
+//! vector_search_cache_mb = 256  # quantized vectors kept for searches and inserts
 //!
 //! [storage]
 //! compression = "auto"   # compress values where it pays; "off" writes them as they are
@@ -408,6 +409,8 @@ pub struct MemoryConfig {
     pub projection_cache_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_cache_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_search_cache_mb: Option<u64>,
 }
 
 impl MemoryConfig {
@@ -426,6 +429,10 @@ impl MemoryConfig {
             cache_bytes: bytes(self.cache_mb, base.cache_bytes),
             projection_cache_bytes: bytes(self.projection_cache_mb, base.projection_cache_bytes),
             vector_cache_bytes: bytes(self.vector_cache_mb, base.vector_cache_bytes),
+            vector_search_cache_bytes: bytes(
+                self.vector_search_cache_mb,
+                base.vector_search_cache_bytes,
+            ),
             ..base
         }
     }

@@ -35,7 +35,7 @@ use crate::{Hit, ReadTx, WriteTx};
 pub const EMBEDDING_KEY: &str = "@embedding";
 
 /// Candidates on layer 0 of a search, by default.
-pub const DEFAULT_EF_SEARCH: usize = 64;
+pub const DEFAULT_EF_SEARCH: usize = 128;
 
 /// A filter on labels that at most this many nodes pass is answered by
 /// scoring those nodes exactly instead of walking the graph.

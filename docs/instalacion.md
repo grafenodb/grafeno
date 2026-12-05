@@ -831,6 +831,7 @@ import_chunk = 2000         # records per transaction of an import with ?bulk=tr
 cache_mb = 256              # pages of the database file
 projection_cache_mb = 256   # graphs kept for graph algorithms
 vector_cache_mb = 128       # vectors decoded while inserting embeddings
+vector_search_cache_mb = 256  # quantized vectors kept for searches and inserts (0: none)
 
 [storage]
 compression = "auto"        # compress values where it pays; "off" writes them as they are
@@ -1004,8 +1005,14 @@ grafeno storage apply --config /etc/grafeno/grafeno.toml --indexing automatic
 
 Las cachés de Grafeno son la memoria principal que conserva: páginas del
 archivo de la base (`cache_mb`), grafos proyectados para algoritmos
-(`projection_cache_mb`) y vectores decodificados al insertar
-(`vector_cache_mb`). Todo lo demás es por petición y está acotado por los
+(`projection_cache_mb`), vectores decodificados al insertar
+(`vector_cache_mb`) y vectores cuantizados que se conservan entre
+transacciones (`vector_search_cache_mb`): las búsquedas y las inserciones
+que se planifican sobre una instantánea recorren el grafo de vectores con
+ellos en lugar de leer cada vector del archivo (un byte por dimensión: 256
+MiB guardan unos 300 000 vectores de 768 dimensiones; con 100 000, las
+búsquedas fueron de 1,5 a 2 veces más rápidas y las inserciones cerca de
+una cuarta parte más rápidas). Todo lo demás es por petición y está acotado por los
 límites de `[query]`. Con 10 millones de aristas un servidor se mantiene
 cerca de 300 MiB con los valores por defecto; en una máquina de 512 MiB fija
 `cache_mb = 128` y `projection_cache_mb = 64` (los algoritmos de grafos sobre

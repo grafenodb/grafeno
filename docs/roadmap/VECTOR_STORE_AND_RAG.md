@@ -96,9 +96,21 @@ out on purpose: 100 000 answered the question for now.
    building the graph itself.
 4. ~~**Filters in vector search.**~~ Done in 0144a56: ranges and sets of
    property values, in GQ, HTTP and both SDKs.
-5. **Release 0.8.0.** Everything in *Done* is unreleased; the 0.7.1 image
-   works as a vector store but has none of it. Only when asked, and only
-   after CI, Installers and the release build are green.
+5. ~~**Release 0.8.0.**~~ Released 2026-12-05.
+8. **Large spaces against other vector stores** (in part done). On
+   100 000 vectors of 768 dimensions with the spread of real text
+   embeddings, beside two dedicated vector stores, Grafeno searched fastest
+   but had the lowest recall at its default `ef` (0.92 against 0.95 and
+   0.99), inserted at about half their speed and took about twice the
+   memory. Profiled: inserts spent most of their time reading vectors from
+   redb while planning on snapshots. Done: inserts walk the snapshot with
+   the quantized vectors; quantized vectors stay in memory between
+   transactions for searches and planning (`vector_search_cache_mb`), valid
+   while a space's epoch and count of removals stay the same; searches use
+   `ef` 128 by default. Engine alone: inserts 795 -> 1 100 per second,
+   search 2.1 -> 1.4 ms at `ef` 64, recall 0.92 -> 0.96 at the default.
+   Left: memory (the process still takes about twice what the others do)
+   and inserts (still slower than theirs).
 6. **RAG quality on more corpora.** Hybrid search helped on the law but
    not on a guidelines document. A set of evaluation questions per corpus
    before recommending a default mode (vector or hybrid).

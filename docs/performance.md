@@ -105,8 +105,11 @@ instead of the whole import (about 12 s). An import in one transaction
 
 Vector search uses an HNSW graph. On 20 000 vectors of 128 dimensions in
 clusters, recall@10 (the share of the true 10 nearest found) is 0.956 at
-`ef` 16, 0.996 at 32 and 1.000 from 64 (the default), where a search takes
-0.51 ms (p50). On 1 000 000 vectors a search takes about 5 ms and needs
+`ef` 16, 0.996 at 32 and 1.000 from 64, where a search takes 0.51 ms
+(p50). Embeddings of real text are harder: on 100 000 vectors of 768
+dimensions with the spread of a multilingual text model, recall@10 is
+0.92 at `ef` 64, 0.96 at 128 (the default) and 0.98 at 200, with searches
+of 1.4, 2.1 and 3.2 ms. On 1 000 000 vectors a search takes about 5 ms and needs
 140 MiB of memory.
 
 | `ef` | 16 | 32 | 64 | 128 | 256 |
