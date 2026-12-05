@@ -149,7 +149,7 @@ fn main() {
             let label = format!("Below{below}");
             let filter = (below < 100).then(|| VectorFilter {
                 labels: vec![label.clone()],
-                props: grafeno::Props::new(),
+                ..VectorFilter::default()
             });
             let (mut found, mut after, mut total, mut times) = (0usize, 0usize, 0usize, Vec::new());
             for query in &queries {

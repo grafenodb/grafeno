@@ -167,6 +167,7 @@ fn filters_apply_during_the_walk() {
             filter: Some(VectorFilter {
                 labels: vec!["Doc".into()],
                 props,
+                ..VectorFilter::default()
             }),
             ..VectorSearch::default()
         },
@@ -520,5 +521,114 @@ fn an_index_on_the_embeddings_keeps_to_its_labels() {
     assert!(
         near.iter().all(|i| (495..=505).contains(i) && *i != 500),
         "{near:?}"
+    );
+}
+
+fn filter_where(conditions: serde_json::Value) -> VectorFilter {
+    serde_json::from_value(json!({ "where": conditions })).unwrap()
+}
+
+/// Conditions on property values: ranges over numbers and strings, `in`,
+/// `ne`, lists, missing values; checked during the walk, so a narrow range
+/// still finds its nearest nodes; refused when they check nothing.
+#[test]
+fn conditions_keep_ranges_and_sets() {
+    let db = Grafeno::in_memory().unwrap();
+    docs(&db);
+    db.write(|tx| {
+        tx.create_index(NS, index("by_angle", "Doc", "v2", VectorSpec::new(2)))?;
+        // Dates and tags on some docs; the rest have none.
+        for i in [10i64, 20, 30, 40] {
+            let angle = (i as f32).to_radians();
+            tx.create_node(
+                NS,
+                NewNode::new("Doc")
+                    .prop("v2", json!([angle.cos(), angle.sin()]))
+                    .prop("i", 1000 + i)
+                    .prop("published", format!("2024-0{}-15", i / 10))
+                    .prop("tags", json!(["law", format!("t{i}")])),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let find = |filter: VectorFilter, limit: usize| {
+        search(
+            &db,
+            &[1.0, 0.0],
+            VectorSearch {
+                index: Some("by_angle".into()),
+                limit,
+                filter: Some(filter),
+                ..VectorSearch::default()
+            },
+        )
+    };
+    // 100 <= i < 110: a narrow range, still ten results, the nearest first.
+    let found = find(filter_where(json!({"i": {"gte": 100, "lt": 110}})), 10);
+    let mut sorted = found.clone();
+    sorted.sort();
+    assert_eq!(sorted, (100..110).collect::<Vec<_>>());
+    assert_eq!(found[0], 100, "{found:?}");
+    // One node in a thousand: still found.
+    assert_eq!(
+        find(filter_where(json!({"i": {"gt": 398, "lte": 399}})), 3),
+        vec![399]
+    );
+    // Sets, and not equal.
+    let found = find(
+        filter_where(json!({"bucket": {"in": [3, 4]}, "i": {"lt": 50}})),
+        20,
+    );
+    assert_eq!(found.len(), 10, "{found:?}");
+    assert!(found.iter().all(|i| [3, 4].contains(&(i % 10))));
+    assert!(
+        find(filter_where(json!({"bucket": {"ne": 0}})), 10)
+            .iter()
+            .all(|i| i % 10 != 0)
+    );
+    // Dates compare as ISO strings; a missing value meets no condition.
+    let found = find(
+        filter_where(json!({"published": {"gte": "2024-02-01"}})),
+        10,
+    );
+    let mut sorted = found.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec![1020, 1030, 1040]);
+    // A list meets a condition when one of its values does.
+    assert_eq!(
+        find(filter_where(json!({"tags": {"in": ["t30"]}})), 10),
+        vec![1030]
+    );
+    // With labels and exact values too.
+    let mut filter = filter_where(json!({"i": {"lt": 20}}));
+    filter.labels = vec!["Doc".into()];
+    filter.props.insert("bucket".into(), json!(5));
+    assert_eq!(find(filter, 10), vec![5, 15]);
+    // Numbers do not compare with strings.
+    assert!(find(filter_where(json!({"i": {"gte": "100"}})), 10).is_empty());
+    // A condition with nothing to check, or against a list, is refused.
+    let read = db.begin_read().unwrap();
+    for bad in [
+        json!({"i": {}}),
+        json!({"i": {"gt": [1]}}),
+        json!({"i": {"in": [null]}}),
+    ] {
+        let search = VectorSearch {
+            index: Some("by_angle".into()),
+            limit: 3,
+            filter: Some(filter_where(bad.clone())),
+            ..VectorSearch::default()
+        };
+        assert!(
+            read.vector_search(NS, &[1.0, 0.0], &search).is_err(),
+            "{bad}"
+        );
+    }
+    // Unknown fields and operators are refused when read.
+    assert!(serde_json::from_value::<VectorFilter>(json!({"wher": {}})).is_err());
+    assert!(
+        serde_json::from_value::<VectorFilter>(json!({"where": {"i": {"between": [1, 2]}}}))
+            .is_err()
     );
 }

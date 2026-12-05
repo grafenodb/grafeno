@@ -131,7 +131,9 @@ pub use text::{
 pub use traverse::{Direction, EdgeFilter, Neighbor, Path, Subgraph};
 pub use usage::{NamespaceUsage, StorageTables, StorageUsage, TableUsage};
 pub use vector::Similarity;
-pub use vindex::{BuildProgress, Building, EMBEDDING_KEY, VectorFilter, VectorSearch, VectorSpec};
+pub use vindex::{
+    BuildProgress, Building, EMBEDDING_KEY, ValueCondition, VectorFilter, VectorSearch, VectorSpec,
+};
 pub use vnumbers::LinkFormat;
 pub use writer::{Histogram, HistogramSnapshot, Lane, Writer, WriterOptions, WriterSnapshot};
 

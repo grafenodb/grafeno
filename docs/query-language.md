@@ -967,13 +967,26 @@ MATCH (d:Doc {title: 'Graphs'}) CALL db.similar(d, {index: 'docs', limit: 5}) YI
   value that is not a list of numbers is left out. The index is kept in
   the same transaction as the write, exported, replicated and dropped as
   any index.
-- **Filters** (`labels`: any of them; `where`: property values) are
-  applied while the graph is walked: nodes that fail them are stepped
-  through, not kept, so a filter that keeps a tenth of the nodes still
-  returns `limit` of them. When at most 4 096 nodes have the filter's
+- **Filters** (`labels`: any of them; `where`: property values and
+  conditions) are applied while the graph is walked: nodes that fail them
+  are stepped through, not kept, so a filter that keeps a tenth of the
+  nodes still returns `limit` of them. When at most 4 096 nodes have the filter's
   labels, those nodes are scored exactly instead. Filtering the results
   afterwards would keep about the share the filter keeps (see the phase's
   measurements).
+- **Conditions**: in `where`, a value is the value a property must have
+  (`lang: 'es'`); a map of operators is a condition on it, each operator
+  given must hold: `gt`, `gte`, `lt`, `lte` compare numbers with numbers
+  and strings with strings (ISO dates compare as dates), `ne` and `in`
+  compare values. A missing value meets no condition; a list (`tags`)
+  meets one when any of its values does. The same `where` works in
+  `db.searchIndex` and over HTTP (`filter: {labels, props, where}`).
+
+  ```text
+  CALL db.searchVector($e, {index: 'docs', limit: 10,
+    where: {page: {gte: 10, lte: 20}, lang: {in: ['es', 'en']}, published: {gte: '2024-01-01'}}});
+  ```
+
 - **Background builds**: `OPTIONS {…, background: true}` creates the
   index empty, then a server fills it a chunk at a time (2 000 nodes per
   write, replicated as it goes), while writes go on and keep the nodes

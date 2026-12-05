@@ -214,19 +214,7 @@ fn vector_search_arg(value: Option<&Value>) -> Result<grafeno::VectorSearch, Que
                     filter.labels.push(label.clone());
                 }
             }
-            "where" => {
-                let Value::Map(props) = value else {
-                    return Err(QueryError::runtime(
-                        "where is a map of property values: {status: 'active'}",
-                    ));
-                };
-                for (key, value) in props {
-                    filter.props.insert(
-                        key.clone(),
-                        value.to_property().map_err(QueryError::runtime)?,
-                    );
-                }
-            }
+            "where" => where_into(&mut filter, value)?,
             other => {
                 return Err(QueryError::runtime(format!(
                     "unknown option {other} of a vector search: limit, index, ef, labels, where"
@@ -259,21 +247,47 @@ fn filter_arg(
     }
     match options.get("where") {
         None | Some(Value::Null) => {}
-        Some(Value::Map(props)) => {
-            for (key, value) in props {
+        Some(value) => where_into(&mut filter, value)?,
+    }
+    Ok((!filter.is_empty()).then_some(filter))
+}
+
+/// The operators of a condition on a property in a search's `where`.
+const CONDITION_OPERATORS: [&str; 6] = ["gt", "gte", "lt", "lte", "ne", "in"];
+
+/// A search's `where` into `filter`: a value is the value a property must
+/// have (`{status: 'active'}`); a map of operators is a condition on it
+/// (`{page: {gte: 10, lte: 20}, lang: {in: ['es', 'en']}}`).
+fn where_into(filter: &mut grafeno::VectorFilter, value: &Value) -> Result<(), QueryError> {
+    let Value::Map(props) = value else {
+        return Err(QueryError::runtime(
+            "where is a map of property values or conditions: {status: 'active', page: {gte: 10}}",
+        ));
+    };
+    for (key, value) in props {
+        match value {
+            Value::Map(ops)
+                if !ops.is_empty()
+                    && ops
+                        .keys()
+                        .all(|op| CONDITION_OPERATORS.contains(&op.as_str())) =>
+            {
+                let json = Value::Map(ops.clone()).to_json();
+                let condition: grafeno::ValueCondition = serde_json::from_value(json)
+                    .map_err(|e| QueryError::runtime(format!("where.{key}: {e}")))?;
+                filter.conditions.insert(key.clone(), condition);
+            }
+            value => {
                 filter.props.insert(
                     key.clone(),
                     value.to_property().map_err(QueryError::runtime)?,
                 );
             }
         }
-        Some(_) => {
-            return Err(QueryError::runtime(
-                "where is a map of property values: {status: 'active'}",
-            ));
-        }
     }
-    Ok((!filter.is_empty()).then_some(filter))
+    filter
+        .check()
+        .map_err(|e| QueryError::runtime(e.to_string()))
 }
 
 /// Hits as `node, score` rows, without the nodes the caller may not see.

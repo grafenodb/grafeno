@@ -1596,6 +1596,9 @@ impl ReadTx {
         filter: Option<&crate::VectorFilter>,
     ) -> Result<Vec<FulltextHit>> {
         self.shared.index_uses.note(ns, index);
+        if let Some(filter) = filter {
+            filter.check()?;
+        }
         let def = self
             .index_defs(ns)?
             .into_iter()
@@ -1662,13 +1665,7 @@ impl ReadTx {
             let Some(found) = self.node(ns, node)? else {
                 continue;
             };
-            if let Some(filter) = filter
-                && !((filter.labels.is_empty() || filter.labels.iter().any(|l| found.has_label(l)))
-                    && filter
-                        .props
-                        .iter()
-                        .all(|(key, value)| found.props.get(key) == Some(value)))
-            {
+            if filter.is_some_and(|filter| !filter.passes(&found)) {
                 continue;
             }
             out.push(FulltextHit {

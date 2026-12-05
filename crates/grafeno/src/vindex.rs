@@ -16,9 +16,9 @@
 //! and it searches that space kept to the nodes with its labels. It has
 //! nothing to fill, build, check or rebuild, and takes no space of its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use grafeno_core::{Error, NodeId, Props, Result};
+use grafeno_core::{Error, Node, NodeId, Props, Result};
 use redb::{ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -196,8 +196,9 @@ pub(crate) fn reset_space(
     Ok(())
 }
 
-/// Labels and properties a node must have to be kept by a search.
+/// Labels and property values a node must have to be kept by a search.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VectorFilter {
     /// Any of these labels (none: any label).
     #[serde(default)]
@@ -205,11 +206,126 @@ pub struct VectorFilter {
     /// Each of these properties, with this value.
     #[serde(default)]
     pub props: Props,
+    /// Each of these properties, with a value that meets its condition
+    /// (`{"page": {"gte": 10, "lte": 20}, "lang": {"in": ["es", "en"]}}`).
+    #[serde(default, rename = "where", skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditions: BTreeMap<String, ValueCondition>,
 }
 
 impl VectorFilter {
     pub fn is_empty(&self) -> bool {
-        self.labels.is_empty() && self.props.is_empty()
+        self.labels.is_empty() && self.props.is_empty() && self.conditions.is_empty()
+    }
+
+    /// Whether only labels are asked for: they are read from the label
+    /// index, without reading the node.
+    pub(crate) fn labels_only(&self) -> bool {
+        self.props.is_empty() && self.conditions.is_empty()
+    }
+
+    /// Refuses a condition with nothing to check, or one that compares
+    /// with a list or a map.
+    pub fn check(&self) -> Result<()> {
+        for (key, condition) in &self.conditions {
+            condition
+                .check()
+                .map_err(|problem| Error::Invalid(format!("where.{key}: {problem}")))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `node` passes: one of the labels, each property value, each
+    /// condition.
+    pub fn passes(&self, node: &Node) -> bool {
+        (self.labels.is_empty() || self.labels.iter().any(|label| node.has_label(label)))
+            && self
+                .props
+                .iter()
+                .all(|(key, value)| node.props.get(key) == Some(value))
+            && self
+                .conditions
+                .iter()
+                .all(|(key, condition)| condition.holds(node.props.get(key)))
+    }
+}
+
+/// Conditions on a property's value, each of those given must hold: `gt`,
+/// `gte`, `lt` and `lte` compare numbers with numbers and strings with
+/// strings (ISO dates compare as dates), `ne` and `in` compare values. A
+/// missing or null value meets none; a list meets them when one of its
+/// values does.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gt: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gte: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lte: Option<Json>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ne: Option<Json>,
+    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
+    pub any_of: Option<Vec<Json>>,
+}
+
+/// How two values compare: numbers with numbers, strings with strings,
+/// booleans with booleans; anything else does not compare.
+fn compare(a: &Json, b: &Json) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Json::Number(x), Json::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
+        (Json::String(x), Json::String(y)) => Some(x.cmp(y)),
+        (Json::Bool(x), Json::Bool(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+impl ValueCondition {
+    fn check(&self) -> std::result::Result<(), &'static str> {
+        let bounds = [&self.gt, &self.gte, &self.lt, &self.lte, &self.ne];
+        if bounds.iter().all(|bound| bound.is_none()) && self.any_of.is_none() {
+            return Err("a condition takes gt, gte, lt, lte, ne or in");
+        }
+        let scalar = |value: &Json| !matches!(value, Json::Array(_) | Json::Object(_) | Json::Null);
+        if !bounds.iter().copied().flatten().all(scalar)
+            || !self.any_of.iter().flatten().all(scalar)
+        {
+            return Err("a condition compares with numbers, strings or booleans");
+        }
+        Ok(())
+    }
+
+    /// Whether `value` (a node's property) meets every condition.
+    pub fn holds(&self, value: Option<&Json>) -> bool {
+        match value {
+            None | Some(Json::Null) => false,
+            Some(Json::Array(items)) => items.iter().any(|item| self.holds_one(item)),
+            Some(value) => self.holds_one(value),
+        }
+    }
+
+    fn holds_one(&self, value: &Json) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let is = |bound: &Option<Json>, wanted: &[std::cmp::Ordering]| {
+            bound
+                .as_ref()
+                .is_none_or(|bound| compare(value, bound).is_some_and(|o| wanted.contains(&o)))
+        };
+        is(&self.gt, &[Greater])
+            && is(&self.gte, &[Greater, Equal])
+            && is(&self.lt, &[Less])
+            && is(&self.lte, &[Less, Equal])
+            && self
+                .ne
+                .as_ref()
+                .is_none_or(|other| compare(value, other) != Some(Equal))
+            && self.any_of.as_ref().is_none_or(|values| {
+                values
+                    .iter()
+                    .any(|other| compare(value, other) == Some(Equal))
+            })
     }
 }
 
@@ -637,10 +753,12 @@ impl ReadTx {
         };
         let ef = search.ef.unwrap_or(default_ef).max(search.limit);
         let filter = search.filter.as_ref().filter(|filter| !filter.is_empty());
+        if let Some(filter) = filter {
+            filter.check()?;
+        }
         // Labels alone are checked in the label index, without reading the
         // node (and its vector); with properties or a view, the node is read.
-        let labels_only =
-            filter.is_some_and(|filter| filter.props.is_empty()) && self.view().is_none();
+        let labels_only = filter.is_some_and(VectorFilter::labels_only) && self.view().is_none();
         let has_any = |labels: &[String], id: u128| -> Result<bool> {
             for label in labels {
                 if self
@@ -679,14 +797,7 @@ impl ReadTx {
                 // `node` leaves out what the view hides.
                 match self.node(ns, NodeId::from_u128(id))? {
                     None => false,
-                    Some(node) => filter.is_none_or(|filter| {
-                        (filter.labels.is_empty()
-                            || filter.labels.iter().any(|l| node.has_label(l)))
-                            && filter
-                                .props
-                                .iter()
-                                .all(|(key, value)| node.props.get(key) == Some(value))
-                    }),
+                    Some(node) => filter.is_none_or(|filter| filter.passes(&node)),
                 }
             };
             seen.insert(id, kept);

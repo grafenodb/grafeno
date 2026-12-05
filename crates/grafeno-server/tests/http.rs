@@ -1927,3 +1927,40 @@ async fn ingest_lines_and_search_limits_are_bounded() {
     assert_eq!(status, StatusCode::OK, "{found}");
     assert_eq!(found.as_array().map(Vec::len), Some(5), "{found}");
 }
+
+/// A vector search's filter takes conditions on property values: a range
+/// keeps a page span; a condition that checks nothing is a 400.
+#[tokio::test]
+async fn vector_search_filters_by_ranges() {
+    let app = router(AppState::new(Arc::new(Grafeno::in_memory().unwrap()), None));
+    for page in 1..=30 {
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/law/nodes",
+            Some(json!({ "labels": ["Chunk"], "props": { "page": page }, "embedding": [1.0, page as f32] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, found) = call(
+        &app,
+        "POST",
+        "/v1/law/search/vector",
+        Some(json!({ "embedding": [1.0, 25.0], "limit": 30,
+                     "filter": { "labels": ["Chunk"], "where": { "page": { "gte": 10, "lte": 20 } } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found.as_array().map(Vec::len), Some(11), "{found}");
+    let (status, refused) = call(
+        &app,
+        "POST",
+        "/v1/law/search/vector",
+        Some(
+            json!({ "embedding": [1.0, 25.0], "limit": 3, "filter": { "where": { "page": {} } } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}

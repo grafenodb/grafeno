@@ -15,6 +15,18 @@ kept first.
 
 ## Unreleased
 
+Search filters by ranges and sets: pages 10 to 20, a language among a few.
+
+- **Added**: conditions on property values in a search's filter. In GQ's
+  `where` (`db.searchVector`, `db.searchVectors`, `db.searchIndex`) and in
+  HTTP's `filter.where`, a property may take a map of operators (`gt`,
+  `gte`, `lt`, `lte`, `ne`, `in`) instead of a value: `{page: {gte: 10,
+  lte: 20}, lang: {in: ['es', 'en']}}`. Numbers compare with numbers and
+  strings with strings (ISO dates as dates); a list meets a condition when
+  one of its values does. Conditions are checked during the walk, so a
+  narrow range still returns `limit` nodes. A filter with an unknown field
+  is now refused instead of ignored.
+
 Vector levels from a hash of the node id.
 
 - An HNSW node's level came from the low bits of its id, so ids chosen by

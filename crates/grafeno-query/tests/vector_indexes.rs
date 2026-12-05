@@ -216,3 +216,38 @@ fn a_vector_index_on_the_embeddings() {
     );
     assert!(db.begin_read().unwrap().check(NS).unwrap().is_ok());
 }
+
+/// `where` takes conditions beside values: ranges, sets, not equal.
+#[test]
+fn vector_search_where_takes_conditions() {
+    let db = items();
+    run(
+        &db,
+        "CREATE VECTOR INDEX angle FOR (n:Item) ON (n.v) OPTIONS {dimension: 2}",
+    );
+    let found = rows(
+        &db,
+        "CALL db.searchVector([1.0, 0.0], {index: 'angle', limit: 5, where: {i: {gte: 100, lt: 150}, tier: {in: [1, 2]}}})
+         YIELD node RETURN node.i ORDER BY node.i",
+    );
+    let found: Vec<i64> = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_i64().unwrap())
+        .collect();
+    assert_eq!(found.len(), 5, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .all(|i| (100..150).contains(i) && [1, 2].contains(&(i % 4)))
+    );
+    // Values and conditions together.
+    let mixed = rows(
+        &db,
+        "CALL db.searchVector([1.0, 0.0], {index: 'angle', limit: 3, where: {tier: 0, i: {ne: 0, lt: 20}}})
+         YIELD node RETURN node.i ORDER BY node.i",
+    );
+    assert_eq!(mixed, json!([[4], [8], [12]]));
+    assert!(fail(&db, "CALL db.searchVector([1.0, 0.0], {index: 'angle', where: {i: {gt: [1]}}}) YIELD node RETURN node").contains("where.i"));
+}
