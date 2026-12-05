@@ -58,7 +58,19 @@ out on purpose: 100 000 answered the question for now.
    the trusted publisher for `grafeno` on PyPI (this repository, workflow
    `publish.yml`, environment `pypi`), then tag `python-v0.1.0`. Filters
    by range need an engine after 0.7.1.
-2. **Memory at scale.** 2.2 GB for 100 000 vectors against 360 MB.
+2. **Memory at scale** (in part done). Measured with the same load: the
+   2.2 GB were memory of the process (anonymous), not the page cache
+   (about 0.5 GB), and not a leak; a restarted server searching those
+   100 000 vectors takes about 420 MB. The cause was the threads that plan
+   a batch of inserts: their caches of vectors and links were never kept
+   to their share of `vector_cache_mb`, so each kept a large part of the
+   graph per batch and the allocator kept it after. Fixed: the process now
+   stays near 0.8 GB (517 MB of live heap at the peak, 241 MB of it the
+   page cache, `cache_mb`), inserts at 330/s, same recall. What is left:
+   the gap to 360 MB is mostly `cache_mb` (lower it on small machines) and
+   memory the allocator keeps; disk and the p95 at high `ef` are still to
+   study. Original notes:
+   **Memory at scale.** 2.2 GB for 100 000 vectors against 360 MB.
    First find out what it is: the page cache of the redb file, which the
    system takes back when needed, or memory the process keeps (decoded
    vectors, caches, allocator). Measure RSS against the file size and

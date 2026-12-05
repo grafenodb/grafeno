@@ -15,6 +15,18 @@ kept first.
 
 ## Unreleased
 
+Vector inserts within their memory budget.
+
+- **Fixed**: inserting a batch of vectors planned it on several threads,
+  each with a cache of the vectors and links it read that was never kept
+  to its share of `vector_cache_mb`: each thread kept a large part of the
+  graph for the batch, and the allocator kept that memory after. Loading
+  100 000 vectors of 768 dimensions in batches of 1 000 left the process
+  at about 2 GB; it now stays near 0.8 GB (517 MB of live heap at its
+  peak, 241 MB of it the page cache of `cache_mb`), and inserts are a
+  little faster. A server that only searches those vectors takes about
+  420 MB.
+
 Search filters by ranges and sets: pages 10 to 20, a language among a few.
 
 - **Added**: conditions on property values in a search's filter. In GQ's

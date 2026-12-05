@@ -195,3 +195,28 @@ fn a_first_transaction_of_many_vectors_makes_an_entry_point() {
         );
     }
 }
+
+/// The planning threads keep their caches to their share of
+/// `vector_cache_bytes`, emptying them between vectors when over it: with
+/// a cache of a few vectors the graph is the one a large cache builds,
+/// since a cache only spares reads.
+#[test]
+fn a_small_vector_cache_builds_the_same_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = Grafeno::open_with(
+        dir.path().join("small.redb"),
+        &grafeno::OpenOptions {
+            vector_cache_bytes: 4 * 1024,
+            ..grafeno::OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let large = Grafeno::in_memory().unwrap();
+    workload(&small, 0xCAFE);
+    workload(&large, 0xCAFE);
+    let queries = queries(0x77);
+    assert_eq!(answers(&small, &queries), answers(&large, &queries));
+    let read = small.begin_read().unwrap();
+    assert!(read.check(NS).unwrap().is_ok());
+    assert!(read.vector_recall(NS, 100, 64).unwrap().unwrap() >= 0.99);
+}

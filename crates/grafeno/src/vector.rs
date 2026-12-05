@@ -1159,6 +1159,9 @@ fn plan_and_apply(
         .min(items.len())
         .max(1);
     let budget = cache.budget / threads;
+    let dimension = items
+        .first()
+        .map_or(meta.dimension, |(_, vector)| vector.len());
     let numbers = cache.numbers.clone();
     let context = Planning {
         items,
@@ -1208,6 +1211,10 @@ fn plan_and_apply(
                     let mut local = NamespaceCache::new(budget);
                     let mut out = Vec::new();
                     for at in (first..context.items.len()).step_by(threads) {
+                        // Kept to the thread's share of the budget: unchecked,
+                        // each thread kept every vector and list it visited,
+                        // a large part of the graph per batch.
+                        local.trim(dimension);
                         out.push((
                             at,
                             context.plan(at, entry, &vectors, &links, &mut local, resolve)?,
