@@ -973,9 +973,10 @@ per request and bounded by the `[query]` limits. With 10 million edges a
 server stays near 300 MiB with the defaults; on a 512 MiB machine set
 `cache_mb = 128` and `projection_cache_mb = 64` (graph algorithms on such
 a graph then build their projection, about 140 MiB, each time, and may
-need a longer `timeout_secs`). Loading many embeddings goes about twice as
-fast with `vector_cache_mb = 1024` and large write transactions, if the
-memory is there. Numbers in [benchmarks](benchmarks.md).
+need a longer `timeout_secs`). A larger `vector_cache_mb` speeds up loading
+embeddings once the index is large (at 300 000 vectors 1024 halved the
+time; at 100 000 it gained about a tenth, for some 400 MiB more), and large
+write transactions help too. Numbers in [benchmarks](benchmarks.md).
 
 ### Monitoring
 

@@ -26,6 +26,12 @@ Vector inserts within their memory budget.
   peak, 241 MB of it the page cache of `cache_mb`), and inserts are a
   little faster. A server that only searches those vectors takes about
   420 MB.
+- **Changed**: the maps and sets of node ids that inserting vectors builds
+  (visited nodes, cached vectors and links, node numbers) hash with a fast
+  hasher seeded at random per process, in place of the standard one, which
+  took about a tenth of an insert's time. Loading 100 000 vectors of 768
+  dimensions over HTTP goes from 346 to 375 a second. The seed keeps
+  clients that choose node ids from aiming at its collisions.
 
 Search filters by ranges and sets: pages 10 to 20, a language among a few.
 

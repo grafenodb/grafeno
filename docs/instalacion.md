@@ -1010,10 +1010,11 @@ límites de `[query]`. Con 10 millones de aristas un servidor se mantiene
 cerca de 300 MiB con los valores por defecto; en una máquina de 512 MiB fija
 `cache_mb = 128` y `projection_cache_mb = 64` (los algoritmos de grafos sobre
 un grafo así construyen entonces su proyección, de unos 140 MiB, cada vez, y
-pueden necesitar un `timeout_secs` mayor). Cargar muchos embeddings va cerca
-del doble de rápido con `vector_cache_mb = 1024` y transacciones de escritura
-grandes, si la memoria alcanza. Las cifras están en
-[benchmarks](benchmarks.md).
+pueden necesitar un `timeout_secs` mayor). Un `vector_cache_mb` mayor acelera
+la carga de embeddings cuando el índice ya es grande (con 300 000 vectores,
+1024 redujo el tiempo a la mitad; con 100 000 ganó cerca de una décima parte,
+a cambio de unos 400 MiB más), y las transacciones de escritura grandes
+también ayudan. Las cifras están en [benchmarks](benchmarks.md).
 
 ### Monitorización
 

@@ -346,8 +346,8 @@ pub(crate) fn number_of(
     space: &str,
     id: u128,
     next: &mut u32,
-    known: &mut HashMap<u128, u32>,
-    back: &mut HashMap<u32, u128>,
+    known: &mut crate::vector::IdMap<u128, u32>,
+    back: &mut crate::vector::IdMap<u32, u128>,
 ) -> Result<u32> {
     if let Some(number) = known.get(&id) {
         return Ok(*number);
@@ -382,7 +382,7 @@ pub(crate) fn existing_number(
     tx: &WriteTransaction,
     space: &str,
     id: u128,
-    known: &mut HashMap<u128, u32>,
+    known: &mut crate::vector::IdMap<u128, u32>,
 ) -> Result<Option<u32>> {
     if let Some(number) = known.get(&id) {
         return Ok(Some(*number));

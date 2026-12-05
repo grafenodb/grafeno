@@ -59,6 +59,99 @@ const MAX_LEVEL: u8 = 16;
 /// cache starts over, which bounds very large write transactions.
 pub const DEFAULT_VECTOR_CACHE: usize = 128 * 1024 * 1024;
 
+/// A hasher for the node ids and numbers of the vector graph's maps and
+/// sets, where hashing was a tenth of an insert's time with the standard
+/// one. Its seed is random per process: ids may be chosen by clients, and
+/// they cannot aim at its collisions without knowing it.
+#[derive(Clone, Copy)]
+pub(crate) struct IdHash {
+    seed: u64,
+}
+
+impl Default for IdHash {
+    fn default() -> Self {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let seed = *SEED.get_or_init(|| {
+            use std::hash::{BuildHasher, Hasher};
+            let mut hasher = std::hash::RandomState::new().build_hasher();
+            hasher.write_u64(0x5EED);
+            hasher.finish() | 1
+        });
+        Self { seed }
+    }
+}
+
+impl std::hash::BuildHasher for IdHash {
+    type Hasher = IdHasher;
+
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher { state: self.seed }
+    }
+}
+
+/// [`IdHash`]'s hasher: each word folded in with a multiply, finished
+/// with a full mix so that every bit counts in the top bits a table uses.
+pub(crate) struct IdHasher {
+    state: u64,
+}
+
+impl IdHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl std::hash::Hasher for IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, value: u128) {
+        self.add(value as u64);
+        self.add((value >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+}
+
+/// A map keyed by node ids or numbers, with [`IdHash`].
+pub(crate) type IdMap<K, V> = HashMap<K, V, IdHash>;
+/// A set of node ids or numbers, with [`IdHash`].
+pub(crate) type IdSet<K> = HashSet<K, IdHash>;
+
 /// How close two vectors are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -515,12 +608,12 @@ pub(crate) fn embedding(
 /// Decoded vectors (`None`: the node has none) and link lists of one
 /// namespace's graph.
 struct NamespaceCache {
-    vectors: HashMap<u128, Option<Arc<[f32]>>>,
-    links: HashMap<(u128, u8), Arc<[u128]>>,
+    vectors: IdMap<u128, Option<Arc<[f32]>>>,
+    links: IdMap<(u128, u8), Arc<[u128]>>,
     /// Numbers of nodes in a numbered space, as this transaction knows
     /// them, both ways.
-    numbers: HashMap<u128, u32>,
-    ids: HashMap<u32, u128>,
+    numbers: IdMap<u128, u32>,
+    ids: IdMap<u32, u128>,
     /// The bytes it may take, roughly.
     budget: usize,
     /// The bytes of one cached vector, entry included (from the dimension).
@@ -530,10 +623,10 @@ struct NamespaceCache {
 impl NamespaceCache {
     fn new(budget: usize) -> Self {
         Self {
-            vectors: HashMap::new(),
-            links: HashMap::new(),
-            numbers: HashMap::new(),
-            ids: HashMap::new(),
+            vectors: IdMap::default(),
+            links: IdMap::default(),
+            numbers: IdMap::default(),
+            ids: IdMap::default(),
             budget,
             vector_bytes: 0,
         }
@@ -567,7 +660,7 @@ pub(crate) struct Cache {
     pending: Vec<(String, u128, Arc<[f32]>)>,
     /// Per space, ids whose vector this transaction removed or replaced: a
     /// snapshot still has the old one.
-    removed: HashMap<String, HashSet<u128>>,
+    removed: HashMap<String, IdSet<u128>>,
     /// Spaces whose tables this transaction changed directly (cleared,
     /// rebuilt): a snapshot's graph says nothing about them.
     stale: HashSet<String>,
@@ -761,7 +854,7 @@ where
         layer: u8,
         keep: &mut dyn FnMut(u128) -> Result<bool>,
     ) -> Result<Vec<Scored>> {
-        let mut visited: HashSet<u128> = entries.iter().map(|entry| entry.1).collect();
+        let mut visited: IdSet<u128> = entries.iter().map(|entry| entry.1).collect();
         let mut candidates: BinaryHeap<Reverse<Scored>> =
             entries.iter().copied().map(Reverse).collect();
         let mut results: BinaryHeap<Scored> = BinaryHeap::new();
@@ -1152,8 +1245,8 @@ fn plan_and_apply(
             .ok_or_else(|| Error::Storage(format!("vector metadata missing for {space:?}")))?
     };
     let (similarity, m, ef) = (meta.similarity, meta.m, meta.ef_construction);
-    let removed: HashSet<u128> = cache.removed.get(space).cloned().unwrap_or_default();
-    let new: HashMap<u128, Arc<[f32]>> = items.iter().cloned().collect();
+    let removed: IdSet<u128> = cache.removed.get(space).cloned().unwrap_or_default();
+    let new: IdMap<u128, Arc<[f32]>> = items.iter().cloned().collect();
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(items.len())
@@ -1338,9 +1431,9 @@ struct Planning<'a> {
     levels: Levels,
     ef: usize,
     /// Ids whose vector this transaction removed or replaced.
-    removed: &'a HashSet<u128>,
+    removed: &'a IdSet<u128>,
     /// The new vectors, by id.
-    new: &'a HashMap<u128, Arc<[f32]>>,
+    new: &'a IdMap<u128, Arc<[f32]>>,
     numbers: &'a crate::vnumbers::Cache,
 }
 
@@ -1404,7 +1497,7 @@ impl Planning<'_> {
                 }
             }
             candidates.sort();
-            let mut seen = HashSet::new();
+            let mut seen = IdSet::default();
             candidates.retain(|Scored(_, other)| seen.insert(*other));
             candidates.truncate(self.ef);
             let chosen = select_from(&candidates, m, similarity, &mut |other| {
@@ -1659,7 +1752,7 @@ fn stored_list(
     space: &str,
     numbered: bool,
     list: &[u128],
-    known: &mut HashMap<u128, u32>,
+    known: &mut IdMap<u128, u32>,
 ) -> Result<Vec<u8>> {
     if !numbered {
         return Ok(links_bytes(list));
