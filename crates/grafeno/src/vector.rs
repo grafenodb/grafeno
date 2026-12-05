@@ -174,6 +174,10 @@ pub(crate) struct VectorMeta {
     /// The number the next new node gets.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     next_number: u32,
+    /// Levels come from a hash of the node id ([`Levels`]); false for a
+    /// graph an earlier release built, until it is built again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hashed_levels: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -198,6 +202,7 @@ impl VectorMeta {
             numbered: false,
             epoch: 0,
             next_number: 0,
+            hashed_levels: true,
         }
     }
 
@@ -227,6 +232,14 @@ impl VectorMeta {
         self.numbered
     }
 
+    /// How the graph's nodes get their levels.
+    fn levels(&self) -> Levels {
+        Levels {
+            m: self.m,
+            hashed: self.hashed_levels,
+        }
+    }
+
     pub(crate) fn params(&self) -> Params {
         Params {
             similarity: self.similarity,
@@ -252,11 +265,49 @@ impl VectorMeta {
     }
 }
 
-fn level_of(node: NodeId, m: usize) -> u8 {
-    let bits = (node.as_u128() as u64) & ((1 << 52) - 1);
+/// How a graph gives its nodes their levels: from `m`, and from a hash of
+/// the node id or (graphs an earlier release built) its low bits as they
+/// are.
+#[derive(Clone, Copy, Debug)]
+struct Levels {
+    m: usize,
+    hashed: bool,
+}
+
+impl Default for Levels {
+    /// A space with no metadata yet: as a new one will be.
+    fn default() -> Self {
+        Self {
+            m: DEFAULT_M,
+            hashed: true,
+        }
+    }
+}
+
+/// The highest layer `node` is on. The id's bits are mixed first: ids
+/// whose low bits are not random (sequential ones, `UUID(int=1)`, …)
+/// would otherwise all land on the top layer, and every insert would
+/// link on every layer. Graphs an earlier release built keep the bits as
+/// they are, so that their links stay where their levels say.
+fn level_of(node: NodeId, levels: Levels) -> u8 {
+    let id = node.as_u128();
+    let raw = id as u64;
+    let bits = if levels.hashed {
+        mix(raw ^ mix((id >> 64) as u64))
+    } else {
+        raw
+    } & ((1 << 52) - 1);
     let uniform = (bits as f64 + 1.0) / (1u64 << 52) as f64;
-    let level = (-uniform.ln() / (m.max(2) as f64).ln()).floor();
+    let level = (-uniform.ln() / (levels.m.max(2) as f64).ln()).floor();
     (level as u8).min(MAX_LEVEL)
+}
+
+/// The splitmix64 finalizer: every input bit moves every output bit.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 fn max_links(layer: u8, m: usize) -> usize {
@@ -595,7 +646,6 @@ impl Ord for Scored {
 struct Space<'a, V, L> {
     ns: &'a str,
     similarity: Similarity,
-    m: usize,
     vectors: &'a V,
     links: &'a L,
     /// `None` for searches: they visit each vector once, so decoding and
@@ -793,14 +843,15 @@ where
         self.select(&scored, m)
     }
 
-    /// Greedy descent from the entry point down to `layer + 1`.
-    fn descend(&mut self, query: &[f32], entry: NodeId, layer: u8) -> Result<Vec<Scored>> {
+    /// Greedy descent from the entry point (on layers up to `top`, its
+    /// level) down to `layer + 1`.
+    fn descend(&mut self, query: &[f32], entry: NodeId, top: u8, layer: u8) -> Result<Vec<Scored>> {
         let entry = entry.as_u128();
         let Some(distance) = self.distance(query, entry)? else {
             return Ok(Vec::new());
         };
         let mut entries = vec![Scored(distance, entry)];
-        for current in (layer + 1..=level_of(NodeId::from_u128(entry), self.m)).rev() {
+        for current in (layer + 1..=top).rev() {
             entries = self.search_layer(query, &entries, 1, current)?;
         }
         Ok(entries)
@@ -894,28 +945,27 @@ fn link(tx: &WriteTransaction, cache: &mut Cache, ns: &str, id: u128, query: &[f
     let vectors = tx.open_table(VECTORS).map_err(storage)?;
     let mut links = tx.open_table(HNSW_LINKS).map_err(storage)?;
     let cache = cache.namespace(ns);
-    let level = level_of(node, m);
+    let levels = meta.levels();
+    let level = level_of(node, levels);
 
     if let Some(entry) = meta.entry {
-        let entry_level = level_of(entry, m);
+        let entry_level = level_of(entry, levels);
         let mut entries = Space {
             ns,
             similarity,
-            m,
             vectors: &vectors,
             links: &links,
             cache: Some(&mut *cache),
             quantized: false,
             resolve,
         }
-        .descend(query, entry, level.min(entry_level))?;
+        .descend(query, entry, entry_level, level.min(entry_level))?;
 
         for layer in (0..=level.min(entry_level)).rev() {
             // Read phase: compute every link list of this layer…
             let mut space = Space {
                 ns,
                 similarity,
-                m,
                 vectors: &vectors,
                 links: &links,
                 cache: Some(&mut *cache),
@@ -1115,6 +1165,7 @@ fn plan_and_apply(
         space,
         similarity,
         m,
+        levels: meta.levels(),
         ef,
         removed: &removed,
         new: &new,
@@ -1198,7 +1249,6 @@ fn plan_and_apply(
                 let mut live = Space {
                     ns: space,
                     similarity,
-                    m,
                     vectors: &vectors,
                     links: &links,
                     cache: Some(&mut *ns_cache),
@@ -1261,7 +1311,7 @@ fn plan_and_apply(
             .ok_or_else(|| Error::Storage(format!("vector metadata missing for {space:?}")))?;
         if meta
             .entry
-            .is_none_or(|entry| plan.level > level_of(entry, m))
+            .is_none_or(|entry| plan.level > level_of(entry, meta.levels()))
         {
             meta.entry = Some(NodeId::from_u128(id));
             meta_table
@@ -1278,6 +1328,7 @@ struct Planning<'a> {
     space: &'a str,
     similarity: Similarity,
     m: usize,
+    levels: Levels,
     ef: usize,
     /// Ids whose vector this transaction removed or replaced.
     removed: &'a HashSet<u128>,
@@ -1306,11 +1357,11 @@ impl Planning<'_> {
     {
         let (id, query) = (self.items[at].0, self.items[at].1.clone());
         let (similarity, m) = (self.similarity, self.m);
-        let level = level_of(NodeId::from_u128(id), m);
+        let levels = self.levels;
+        let level = level_of(NodeId::from_u128(id), levels);
         let mut snapshot = Space {
             ns: self.space,
             similarity,
-            m,
             vectors,
             links,
             cache: Some(local),
@@ -1319,8 +1370,9 @@ impl Planning<'_> {
         };
         let mut found: Vec<Vec<Scored>> = vec![Vec::new(); level as usize + 1];
         if let Some(entry) = entry {
-            let top = level.min(level_of(entry, m));
-            let mut entries = snapshot.descend(&query, entry, top)?;
+            let entry_level = level_of(entry, levels);
+            let top = level.min(entry_level);
+            let mut entries = snapshot.descend(&query, entry, entry_level, top)?;
             for layer in (0..=top).rev() {
                 let layer_found = snapshot.search_layer(&query, &entries, self.ef, layer)?;
                 found[layer as usize] = layer_found
@@ -1340,7 +1392,7 @@ impl Planning<'_> {
         for layer in 0..=level {
             let mut candidates = std::mem::take(&mut found[layer as usize]);
             for (other, other_vector) in self.items {
-                if *other != id && level_of(NodeId::from_u128(*other), m) >= layer {
+                if *other != id && level_of(NodeId::from_u128(*other), levels) >= layer {
                     candidates.push(Scored(similarity.distance(&query, other_vector), *other));
                 }
             }
@@ -1433,6 +1485,9 @@ pub(crate) fn remove(
         .map_or((Similarity::Cosine, DEFAULT_M), |meta| {
             (meta.similarity, meta.m)
         });
+    let levels = space_meta
+        .as_ref()
+        .map_or_else(Levels::default, VectorMeta::levels);
     let numbered = space_meta.as_ref().is_some_and(|meta| meta.numbered);
     let writing = match &space_meta {
         Some(meta) => writing_resolver(tx, cache, ns, meta)?,
@@ -1443,7 +1498,7 @@ pub(crate) fn remove(
     cache.vectors.insert(id, None);
     let mut links = tx.open_table(HNSW_LINKS).map_err(storage)?;
     let mut repaired = 0u64;
-    for layer in 0..=level_of(node, m) {
+    for layer in 0..=level_of(node, levels) {
         let own = match links.remove((ns, id, layer)).map_err(storage)? {
             Some(guard) => match resolve {
                 Some(resolve) => crate::vnumbers::ids_of(guard.value(), resolve)?,
@@ -1455,7 +1510,6 @@ pub(crate) fn remove(
         let mut space = Space {
             ns,
             similarity,
-            m,
             vectors: &vectors,
             links: &links,
             cache: Some(&mut *cache),
@@ -1583,7 +1637,7 @@ pub(crate) fn remove(
     meta.repaired += repaired;
     if meta.entry == Some(node) {
         // Vectors waiting to be linked cannot lead a search anywhere yet.
-        meta.entry = highest_node(&vectors, ns, m, &waiting)?;
+        meta.entry = highest_node(&vectors, ns, levels, &waiting)?;
     }
     meta_table
         .insert(ns, encode(&meta)?.as_slice())
@@ -1661,7 +1715,7 @@ where
 fn highest_node(
     vectors: &impl ReadableTable<RecordKey, &'static [u8]>,
     ns: &str,
-    m: usize,
+    levels: Levels,
     waiting: &HashSet<u128>,
 ) -> Result<Option<NodeId>> {
     let mut best: Option<(u8, NodeId)> = None;
@@ -1675,7 +1729,7 @@ fn highest_node(
             continue;
         }
         let node = NodeId::from_u128(id);
-        let level = level_of(node, m);
+        let level = level_of(node, levels);
         if best.is_none_or(|(top, _)| level > top) {
             best = Some((level, node));
         }
@@ -1760,7 +1814,6 @@ where
     let mut space = Space {
         ns,
         similarity,
-        m: meta.m,
         vectors: quantized,
         links: links.links,
         cache: None,
@@ -1769,7 +1822,7 @@ where
             .as_ref()
             .map(|r| r as &dyn crate::vnumbers::Resolve),
     };
-    let entries = space.descend(&query, entry, 0)?;
+    let entries = space.descend(&query, entry, level_of(entry, meta.levels()), 0)?;
     let found = space.search_layer_with(&query, &entries, ef.max(limit), 0, keep)?;
     // …then rescore the candidates with the exact ones.
     let mut exact = Vec::with_capacity(found.len());
@@ -1936,7 +1989,13 @@ where
                 "links of node {node} without a vector, layer {layer}"
             ));
         }
-        if layer > level_of(node, meta.as_ref().map_or(DEFAULT_M, |meta| meta.m)) {
+        if layer
+            > level_of(
+                node,
+                meta.as_ref()
+                    .map_or_else(Levels::default, VectorMeta::levels),
+            )
+        {
             problems.push(format!(
                 "links of node {node} on layer {layer}, above its level"
             ));
@@ -2116,5 +2175,100 @@ mod quantization_tests {
         let q = quantize(&[0.6, -0.8]);
         assert_eq!(q[4] as i8, 95);
         assert_eq!(q[5] as i8, -127);
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::*;
+    use crate::{Grafeno, NewNode};
+
+    fn vector(i: u128, dimension: usize) -> Vec<f32> {
+        let mut state = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..dimension)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 2_000) as f32 / 1_000.0 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sequential_ids_get_the_levels_of_random_ones() {
+        let hashed = Levels::default();
+        let raw = Levels {
+            hashed: false,
+            ..hashed
+        };
+        let ids = || (1..=20_000u128).map(NodeId::from_u128);
+        // Their low bits as they are put every one of them high above layer 0,
+        // so each insert links on many layers.
+        assert!(ids().all(|id| level_of(id, raw) >= 8));
+        // Mixed, about 1 in m goes up a layer, as for random ids.
+        let up = ids().filter(|id| level_of(*id, hashed) > 0).count();
+        assert!((900..1_600).contains(&up), "{up} of 20 000 above layer 0");
+        assert!(ids().all(|id| level_of(id, hashed) <= 6));
+    }
+
+    fn found_first(db: &Grafeno, ns: &str, i: u128) -> bool {
+        let hits = db
+            .begin_read()
+            .unwrap()
+            .search_vector(ns, &vector(i, 16), 1)
+            .unwrap();
+        hits.first().map(|hit| hit.node) == Some(NodeId::from_u128(i))
+    }
+
+    fn hashed(db: &Grafeno, ns: &str) -> bool {
+        let read = db.begin_read().unwrap();
+        let table = read.tx.open_table(VECTOR_META).unwrap();
+        read_meta(&table, ns).unwrap().unwrap().hashed_levels
+    }
+
+    #[test]
+    fn a_graph_an_earlier_release_built_keeps_its_levels_until_rebuilt() {
+        let db = Grafeno::in_memory().unwrap();
+        db.write(|tx| {
+            // A space as an earlier release made it: levels from raw bits.
+            let mut meta = VectorMeta::new(16, Params::default());
+            meta.hashed_levels = false;
+            tx.tx
+                .open_table(VECTOR_META)
+                .unwrap()
+                .insert("old", encode(&meta)?.as_slice())
+                .unwrap();
+            for i in 1..=300u128 {
+                tx.upsert_node(
+                    "old",
+                    NodeId::from_u128(i),
+                    NewNode::new("V").embedding(vector(i, 16)),
+                )?;
+            }
+            for i in 1..=300u128 {
+                tx.upsert_node(
+                    "new",
+                    NodeId::from_u128(i),
+                    NewNode::new("V").embedding(vector(i, 16)),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!hashed(&db, "old") && hashed(&db, "new"));
+        for ns in ["old", "new"] {
+            assert!(db.begin_read().unwrap().check(ns).unwrap().is_ok(), "{ns}");
+            assert!(
+                (1..=300).step_by(37).all(|i| found_first(&db, ns, i)),
+                "{ns}"
+            );
+        }
+        // Built again, the old space takes hashed levels and stays whole.
+        db.write(|tx| tx.rebuild_indexes("old").map(|_| ()))
+            .unwrap();
+        assert!(hashed(&db, "old"));
+        assert!(db.begin_read().unwrap().check("old").unwrap().is_ok());
+        assert!((1..=300).step_by(37).all(|i| found_first(&db, "old", i)));
     }
 }

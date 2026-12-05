@@ -15,6 +15,20 @@ kept first.
 
 ## Unreleased
 
+Vector levels from a hash of the node id.
+
+- An HNSW node's level came from the low bits of its id, so ids chosen by
+  the client in order (`00000000-…-0001`, `…-0002`…) all went high up the
+  graph and every insert linked on many layers: `upsert_node` batches of
+  1 000 vectors of 768 dimensions took 1.5, 4.1 and 6.1 s for the first
+  three thousand. Levels now come from a hash of the whole id, and the
+  same batches take 0.29, 0.46 and 0.71 s, as with ids the engine makes.
+- Levels are not stored, so a space keeps the rule it was built with: new
+  vector spaces hash, and a graph an earlier release built keeps its
+  levels until it is built again (`grafeno compact`, a rebuild of the
+  namespace's indexes, or `storage apply --reindex-existing`). In a
+  cluster, upgrade every member before rebuilding.
+
 Live traversal: watch reads walk the graph as they walk it.
 
 - `GET /v1/{ns}/live` streams, as server-sent events, the nodes and edges
