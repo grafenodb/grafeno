@@ -1,6 +1,7 @@
 # Grafeno as a vector store for RAG
 
-**Status: open, written 2026-12-04.** It records what was done and
+**Status: open, written 2026-12-04, updated the same day (Python client
+and range filters done).** It records what was done and
 measured so that Grafeno can replace a dedicated vector database in a
 RAG application, and what is left, in order of importance. Everything here
 is opt-in: no earlier feature of the engine changes or goes away.
@@ -13,6 +14,8 @@ is opt-in: no earlier feature of the engine changes or goes away.
 | a792a74 | `[embeddings]`: the server embeds texts and queries through an external endpoint (`url`, `model`, `namespaces`, `batch`…), set by file or `grafeno config set` |
 | ef6e703 | Recall: a query that names a part (`artículo 4`) is answered by the words, not outvoted by the vectors |
 | a5ed7f2 | HNSW levels from a hash of the node id: sequential ids no longer make inserts 6–10 times slower |
+| 0144a56 | Search filters by ranges and sets: `where` takes `gt`, `gte`, `lt`, `lte`, `ne` and `in` on property values (GQ and HTTP), checked during the walk; the engine's CI runs the Python SDK's tests |
+| SDK 913aed0, 09a7dea | The Python client (`grafeno` 0.1.0, in `grafenodb/grafeno-sdk`, `python/`): `upsert_nodes` in atomic batches, `node_id(key)` for stable ids, `search_vector` with filters, `read_many`; `VectorFilter.where` in both SDKs |
 
 Verified:
 
@@ -49,11 +52,12 @@ out on purpose: 100 000 answered the question for now.
 
 ## Pending, by importance
 
-1. **Python client.** Today a Python application writes the HTTP calls
-   by hand. A `pip` package (insert, upsert, search by vector or hybrid,
-   filters, read many, namespaces) would make switching stores a few lines.
-   It would live in its own repository, like the TypeScript SDK, and be
-   tested by the engine's CI.
+1. **Publish the Python client on PyPI.** Built and tested (on main in
+   `grafenodb/grafeno-sdk`, tested by its CI on Python 3.11 to 3.14 and
+   by the engine's CI). What is left needs the project's owner: register
+   the trusted publisher for `grafeno` on PyPI (this repository, workflow
+   `publish.yml`, environment `pypi`), then tag `python-v0.1.0`. Filters
+   by range need an engine after 0.7.1.
 2. **Memory at scale.** 2.2 GB for 100 000 vectors against 360 MB.
    First find out what it is: the page cache of the redb file, which the
    system takes back when needed, or memory the process keeps (decoded
@@ -63,9 +67,8 @@ out on purpose: 100 000 answered the question for now.
 3. **Insert throughput over HTTP.** 412/s against 1 061/s for the engine
    alone: profile a batch of `upsert_node` (JSON parsing, text and property
    indexes, the commit) and close part of the gap.
-4. **Filters in vector search.** Check whether vector search filters by
-   ranges of property values (page 10 to 20) as well as by labels and
-   exact values; add ranges if not, and show them in the RAG example.
+4. ~~**Filters in vector search.**~~ Done in 0144a56: ranges and sets of
+   property values, in GQ, HTTP and both SDKs.
 5. **Release 0.8.0.** Everything in *Done* is unreleased; the 0.7.1 image
    works as a vector store but has none of it. Only when asked, and only
    after CI, Installers and the release build are green.
