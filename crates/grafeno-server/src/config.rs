@@ -109,6 +109,11 @@
 //! model = "an-embedding-model"
 //! namespaces = ["docs"]  # or ["*"]; none: off
 //! key_env = "GRAFENO_EMBEDDINGS_KEY"  # the variable with its key, if any
+//!
+//! [embeddings.providers.law]  # another model for other namespaces
+//! url = "http://127.0.0.1:1235/v1/embeddings"
+//! model = "a-legal-model"
+//! namespaces = ["laws"]  # each namespace: the provider naming it, else `*`
 //! ```
 
 use std::net::SocketAddr;

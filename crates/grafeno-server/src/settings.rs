@@ -3,8 +3,9 @@
 //! layout are kept, the result is read as the server reads it before it is
 //! written, and the file is replaced in one step.
 //!
-//! Keys are dotted: `addr`, `maintenance.window`, `indexing.mode`. A table
-//! is set whole with a map (`maintenance = {compact: 'window', …}`).
+//! Keys are dotted: `addr`, `maintenance.window`, `indexing.mode`, and
+//! deeper for named parts of a section (`embeddings.providers.law.url`).
+//! A table is set whole with a map (`maintenance = {compact: 'window', …}`).
 //! Secrets (the token, the cluster's secret) are never shown, and the token
 //! is changed with `grafeno config token --rotate`, not here.
 
@@ -95,10 +96,14 @@ pub fn set(path: &Path, key: &str, value: &Json) -> Result<(), String> {
     let mut doc = read(path)?;
     let (last, tables) = parts.split_last().expect("a key has a part");
     let mut table = doc.as_table_mut();
-    for part in tables {
-        let item = table
-            .entry(part)
-            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    for (depth, part) in tables.iter().enumerate() {
+        let item = table.entry(part).or_insert_with(|| {
+            // A table that only holds deeper ones gets no header of its
+            // own (`[embeddings.providers.law]`, no `[embeddings.providers]`).
+            let mut inner = toml_edit::Table::new();
+            inner.set_implicit(depth + 1 < tables.len());
+            toml_edit::Item::Table(inner)
+        });
         table = item
             .as_table_mut()
             .ok_or_else(|| format!("{part} is a value, not a table: it has no {last}"))?;
@@ -121,15 +126,24 @@ pub fn unset(path: &Path, key: &str) -> Result<bool, String> {
         }
     }
     let removed = table.remove(last).is_some();
-    // A table left empty goes too.
-    if removed
-        && let [section] = tables
-        && doc
-            .get(section)
-            .and_then(toml_edit::Item::as_table)
-            .is_some_and(toml_edit::Table::is_empty)
-    {
-        doc.remove(section);
+    // Tables left empty go too, from the deepest.
+    if removed {
+        for end in (1..=tables.len()).rev() {
+            let (name, outer) = tables[..end].split_last().expect("a part");
+            let mut parent = doc.as_table_mut();
+            for part in outer {
+                parent = parent[part].as_table_mut().expect("walked above");
+            }
+            if parent
+                .get(name)
+                .and_then(toml_edit::Item::as_table)
+                .is_some_and(toml_edit::Table::is_empty)
+            {
+                parent.remove(name);
+            } else {
+                break;
+            }
+        }
     }
     if removed {
         write(path, &doc)?;
@@ -139,9 +153,9 @@ pub fn unset(path: &Path, key: &str) -> Result<bool, String> {
 
 fn parts(key: &str) -> Result<Vec<&str>, String> {
     let parts: Vec<&str> = key.split('.').collect();
-    if parts.iter().any(|part| part.is_empty()) || parts.len() > 2 {
+    if parts.iter().any(|part| part.is_empty()) || parts.len() > 4 {
         return Err(format!(
-            "{key:?} is not a setting: a name (`addr`) or a section and a name (`maintenance.window`)"
+            "{key:?} is not a setting: a name (`addr`), a section and a name (`maintenance.window`), or deeper (`embeddings.providers.law.url`)"
         ));
     }
     Ok(parts)
@@ -196,6 +210,10 @@ fn write(path: &Path, doc: &toml_edit::DocumentMut) -> Result<(), String> {
         .maintenance
         .effective()
         .window()
+        .map_err(|error| format!("not taken: {error}"))?;
+    config
+        .embeddings
+        .build()
         .map_err(|error| format!("not taken: {error}"))?;
     let partial = path.with_extension("toml.partial");
     std::fs::write(&partial, &text)

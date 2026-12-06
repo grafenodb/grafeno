@@ -15,6 +15,16 @@ kept first.
 
 ## Unreleased
 
+One embeddings model per namespace. Besides `[embeddings]`, named
+providers (`[embeddings.providers.<name>]`) each take their own
+endpoint, model, key and prefixes, and embed the texts and questions of
+the namespaces they name; `*` takes the namespaces no provider names. A
+namespace given to two providers is refused. Each provider has its own
+text embedder (`embed:<name>` in `GET /v1/background`, with every
+provider under `embedding_providers`), and `grafeno config set` takes
+keys four deep (`embeddings.providers.law.model`). The engine still runs
+no model.
+
 Hybrid search fuses by scores by default. `POST /v1/{ns}/search`,
 `db.search` and the library's `SearchRequest` now scale each list's
 scores to 0..1 and weigh words and vectors 0.5 each when no `fusion` is

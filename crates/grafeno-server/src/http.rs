@@ -87,8 +87,8 @@ pub struct AppState {
     pub collaboration: Arc<crate::collaboration::Collaboration>,
     /// Live traversal (`[live]`).
     pub live: crate::live::Settings,
-    /// The embeddings endpoint (`[embeddings]`), if one is set.
-    pub embeddings: Option<Arc<crate::embeddings::Provider>>,
+    /// The embeddings providers (`[embeddings]`), if any is set.
+    pub embeddings: Option<Arc<crate::embeddings::Embeddings>>,
     /// Which refusals reach the audit log, per source.
     pub audit_sampler: Arc<crate::audit::Sampler>,
     /// Room for refusals still being written to the audit log.
@@ -463,9 +463,17 @@ impl AppState {
             .is_none_or(|node| node.status().role == "leader")
     }
 
-    /// The embeddings endpoint (`[embeddings]`).
-    pub fn with_embeddings(mut self, provider: Option<Arc<crate::embeddings::Provider>>) -> Self {
-        self.embeddings = provider;
+    /// One embeddings endpoint, for the namespaces it names.
+    pub fn with_embeddings(self, provider: Option<Arc<crate::embeddings::Provider>>) -> Self {
+        self.with_embedding_providers(provider.map(crate::embeddings::Embeddings::one))
+    }
+
+    /// The embeddings providers (`[embeddings]` and its `providers`).
+    pub fn with_embedding_providers(
+        mut self,
+        embeddings: Option<Arc<crate::embeddings::Embeddings>>,
+    ) -> Self {
+        self.embeddings = embeddings;
         self
     }
 
@@ -5463,11 +5471,22 @@ async fn background(State(state): State<AppState>) -> Json<Value> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let embeddings = state
-        .embeddings
-        .as_ref()
-        .map(|provider| json!({ "provider": provider.view(), "queries": provider.query_status() }));
-    Json(json!({ "config": state.background, "tasks": runners, "embeddings": embeddings }))
+    let each = |provider: &Arc<crate::embeddings::Provider>| json!({ "provider": provider.view(), "queries": provider.query_status() });
+    // `embeddings` is `[embeddings]` itself (or else the first provider),
+    // as before; `embedding_providers`, every one.
+    let (embeddings, all): (Option<Value>, Vec<Value>) = match state.embeddings.as_ref() {
+        Some(set) => (
+            set.named("default").or(set.providers().first()).map(each),
+            set.providers().iter().map(each).collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    Json(json!({
+        "config": state.background,
+        "tasks": runners,
+        "embeddings": embeddings,
+        "embedding_providers": all,
+    }))
 }
 
 /// Recomputes the community hierarchy and brings its summaries up to date

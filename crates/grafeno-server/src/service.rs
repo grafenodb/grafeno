@@ -232,6 +232,12 @@ impl ServerSettings {
                 .ok()
                 .flatten()
                 .map(|provider| provider.view()),
+            "embedding_providers": self
+                .embeddings
+                .build()
+                .ok()
+                .flatten()
+                .map(|set| set.view()),
             "maintenance": self.maintenance,
             "cluster": cluster,
         })
@@ -251,7 +257,7 @@ pub fn run(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     settings.maintenance.window()?;
-    let embeddings = settings.embeddings.provider()?;
+    let embeddings = settings.embeddings.build()?;
     let db = Arc::new(settings.open()?);
     grafeno_query::set_parallelism(settings.scan_threads);
     db.set_durability(settings.durability);
@@ -265,7 +271,7 @@ pub fn run(
         .with_transactions(settings.transactions)
         .with_collaboration(settings.collaboration)
         .with_live(settings.live.clone())
-        .with_embeddings(embeddings)
+        .with_embedding_providers(embeddings)
         .with_import_chunk(settings.import_chunk)
         .with_limits(settings.limits.clone())
         .with_max_requests(settings.max_requests)

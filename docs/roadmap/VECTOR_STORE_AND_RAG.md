@@ -174,8 +174,10 @@ out on purpose: 100 000 answered the question for now.
    `db.search`) now fuses by scores weighted 0.5 by default; recall keeps
    rank fusion, because with scaled scores the graph lifted the
    neighbors of the best match above a numbered article asked for.
-7. **One embeddings model per namespace.** Today one provider per server;
-   only matters when models are mixed.
+7. ~~**One embeddings model per namespace.**~~ Done. Named providers
+   (`[embeddings.providers.<name>]`) beside `[embeddings]`, each with its
+   own endpoint and model, embed the namespaces they name; `*` takes the
+   rest. Set by command like every setting.
 
 ## Notes for whoever continues
 

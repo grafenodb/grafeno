@@ -1,7 +1,8 @@
 //! `[embeddings]`: an embeddings endpoint gives the vectors of new and
 //! changed texts (in the background) and of questions that come without
 //! one; a namespace it does not cover, a text with a vector of its own and
-//! an endpoint that fails are left as they were.
+//! an endpoint that fails are left as they were. Providers by name embed
+//! the namespaces they name, each with its own model.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,7 @@ use grafeno_server::embeddings::{EmbeddingsConfig, Provider, embed_pass};
 use grafeno_server::http::{AppState, router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use tower::ServiceExt;
 
 /// Words that mean the same go to the same number: "car" is near
@@ -39,6 +41,11 @@ fn toy_vector(text: &str) -> Vec<f32> {
 /// A fake embeddings endpoint on a free port: answers the toy vectors and
 /// keeps every text it was sent.
 async fn endpoint() -> (String, Arc<Mutex<Vec<String>>>) {
+    endpoint_of("toy", 8).await
+}
+
+/// The same for a model of its own, whose vectors have `numbers` numbers.
+async fn endpoint_of(model: &'static str, numbers: usize) -> (String, Arc<Mutex<Vec<String>>>) {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let kept = seen.clone();
     let app = Router::new().route(
@@ -46,7 +53,7 @@ async fn endpoint() -> (String, Arc<Mutex<Vec<String>>>) {
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
             let kept = kept.clone();
             async move {
-                assert_eq!(body["model"], "toy");
+                assert_eq!(body["model"], model);
                 let texts: Vec<String> = body["input"]
                     .as_array()
                     .unwrap()
@@ -57,7 +64,12 @@ async fn endpoint() -> (String, Arc<Mutex<Vec<String>>>) {
                 let data: Vec<Value> = texts
                     .iter()
                     .enumerate()
-                    .map(|(index, text)| json!({ "index": index, "embedding": toy_vector(text) }))
+                    .map(|(index, text)| {
+                        let mut vector = toy_vector(text);
+                        vector.resize(numbers, 0.0);
+                        vector[numbers - 1] += 1.0;
+                        json!({ "index": index, "embedding": vector })
+                    })
                     .collect();
                 axum::Json(json!({ "data": data }))
             }
@@ -262,4 +274,117 @@ async fn a_failing_endpoint_leaves_the_words() {
         .await
         .unwrap();
     assert!(outcome.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_namespace_is_embedded_by_the_provider_that_names_it() {
+    let (general_url, general_seen) = endpoint().await;
+    let (law_url, law_seen) = endpoint_of("legal", 6).await;
+    let config = EmbeddingsConfig {
+        url: Some(general_url),
+        model: Some("toy".into()),
+        namespaces: vec!["*".into()],
+        providers: BTreeMap::from([(
+            "law".to_owned(),
+            EmbeddingsConfig {
+                url: Some(law_url),
+                model: Some("legal".into()),
+                namespaces: vec!["laws".into()],
+                query_prefix: Some("question: ".into()),
+                ..EmbeddingsConfig::default()
+            },
+        )]),
+        ..EmbeddingsConfig::default()
+    };
+    let set = config.build().unwrap().unwrap();
+    let general = set.named("default").unwrap().clone();
+    let law = set.named("law").unwrap().clone();
+    assert!(Arc::ptr_eq(set.for_namespace("laws").unwrap(), &law));
+    assert!(Arc::ptr_eq(set.for_namespace("docs").unwrap(), &general));
+    let state = AppState::new(Arc::new(Grafeno::in_memory().unwrap()), None)
+        .with_embedding_providers(Some(set));
+    let app = router(state.clone());
+
+    let article = node(&app, "laws", "The law and its article").await;
+    let car = node(&app, "docs", "The automobile needs new tires").await;
+    assert_eq!(pass(&state, &law, "laws").await, 1);
+    assert_eq!(pass(&state, &general, "docs").await, 1);
+    // Each namespace holds the vectors of its own model.
+    let laws = call(&app, "GET", "/v1/laws/stats", Value::Null).await;
+    let docs = call(&app, "GET", "/v1/docs/stats", Value::Null).await;
+    assert_eq!(laws["vector_dimension"], 6, "{laws}");
+    assert_eq!(docs["vector_dimension"], 8, "{docs}");
+
+    // A question goes to the namespace's provider, and only to it.
+    let (general_before, law_before) = (
+        general_seen.lock().unwrap().len(),
+        law_seen.lock().unwrap().len(),
+    );
+    let found = call(
+        &app,
+        "POST",
+        "/v1/laws/recall",
+        json!({ "text": "law", "limit": 1 }),
+    )
+    .await;
+    assert_eq!(ids(&found), vec![article]);
+    assert!(
+        law_seen
+            .lock()
+            .unwrap()
+            .contains(&"question: law".to_owned())
+    );
+    assert_eq!(general_seen.lock().unwrap().len(), general_before);
+    let found = call(
+        &app,
+        "POST",
+        "/v1/docs/recall",
+        json!({ "text": "vehicle", "limit": 1 }),
+    )
+    .await;
+    assert_eq!(ids(&found), vec![car]);
+    assert_eq!(law_seen.lock().unwrap().len(), law_before + 1);
+
+    // Both show in the background status.
+    let status = call(&app, "GET", "/v1/background", Value::Null).await;
+    let names: Vec<&str> = status["embedding_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["provider"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["default", "law"]);
+    assert_eq!(status["embeddings"]["provider"]["name"], "default");
+}
+
+#[test]
+fn two_providers_for_one_namespace_are_refused() {
+    let one = |namespaces: &[&str]| EmbeddingsConfig {
+        url: Some("http://127.0.0.1:1/v1/embeddings".into()),
+        namespaces: namespaces.iter().map(|n| (*n).to_owned()).collect(),
+        ..EmbeddingsConfig::default()
+    };
+    let both = EmbeddingsConfig {
+        providers: BTreeMap::from([("b".to_owned(), one(&["laws"]))]),
+        ..one(&["laws"])
+    };
+    assert!(both.build().unwrap_err().contains("two providers"));
+    let stars = EmbeddingsConfig {
+        providers: BTreeMap::from([("b".to_owned(), one(&["*"]))]),
+        ..one(&["*"])
+    };
+    assert!(stars.build().unwrap_err().contains("two providers"));
+    let reserved = EmbeddingsConfig {
+        providers: BTreeMap::from([("default".to_owned(), one(&["x"]))]),
+        ..EmbeddingsConfig::default()
+    };
+    assert!(reserved.build().is_err());
+    // Named providers alone, no [embeddings] url: fine.
+    let named_only = EmbeddingsConfig {
+        providers: BTreeMap::from([("b".to_owned(), one(&["laws"]))]),
+        ..EmbeddingsConfig::default()
+    };
+    let set = named_only.build().unwrap().unwrap();
+    assert!(set.for_namespace("docs").is_none());
+    assert_eq!(set.for_namespace("laws").unwrap().name(), "b");
 }

@@ -15,9 +15,16 @@
 //! url = "http://127.0.0.1:1234/v1/embeddings"
 //! model = "an-embedding-model"
 //! namespaces = ["docs"]          # or ["*"] for every namespace
+//!
+//! # Another model for other namespaces: each namespace is embedded by
+//! # the provider that names it, and `*` only takes the rest.
+//! [embeddings.providers.law]
+//! url = "http://127.0.0.1:1235/v1/embeddings"
+//! model = "a-legal-model"
+//! namespaces = ["laws", "rulings"]
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +78,10 @@ pub struct EmbeddingsConfig {
     /// How long a request may take, in seconds (30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// More providers, by name, each with its own endpoint, model and
+    /// namespaces (`[embeddings.providers.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, EmbeddingsConfig>,
 }
 
 impl EmbeddingsConfig {
@@ -78,15 +89,67 @@ impl EmbeddingsConfig {
         *self == Self::default()
     }
 
-    /// The provider these settings describe, or `None` while there is no
-    /// `url` or no namespace.
+    /// Every provider these settings describe (`[embeddings]` itself,
+    /// named `default`, and each of `providers`), or `None` while none has
+    /// a `url` and a namespace. A namespace named by two providers, or `*`
+    /// given by two, is an error.
+    pub fn build(&self) -> Result<Option<Arc<Embeddings>>, String> {
+        let mut providers = Vec::new();
+        if let Some(provider) = self.named("default")? {
+            providers.push(provider);
+        }
+        for (name, config) in &self.providers {
+            if name == "default" || name.trim().is_empty() {
+                return Err(format!(
+                    "[embeddings.providers] {name:?} is not a provider's name: `default` is [embeddings] itself"
+                ));
+            }
+            if !config.providers.is_empty() {
+                return Err(format!(
+                    "[embeddings.providers.{name}] cannot hold providers of its own"
+                ));
+            }
+            if let Some(provider) = config.named(name)? {
+                providers.push(provider);
+            }
+        }
+        let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+        for provider in &providers {
+            for ns in &provider.namespaces {
+                if let Some(other) = owner.insert(ns, &provider.name) {
+                    let what = if ns == "*" {
+                        "every other namespace (`*`)".to_owned()
+                    } else {
+                        format!("namespace {ns:?}")
+                    };
+                    return Err(format!(
+                        "[embeddings] {what} is given to two providers, {other} and {}",
+                        provider.name
+                    ));
+                }
+            }
+        }
+        Ok((!providers.is_empty()).then(|| Arc::new(Embeddings { providers })))
+    }
+
+    /// The provider `[embeddings]` itself describes (named `default`), or
+    /// `None` while there is no `url` or no namespace; `providers` aside.
     pub fn provider(&self) -> Result<Option<Arc<Provider>>, String> {
+        self.named("default")
+    }
+
+    fn named(&self, name: &str) -> Result<Option<Arc<Provider>>, String> {
+        let section = if name == "default" {
+            "[embeddings]".to_owned()
+        } else {
+            format!("[embeddings.providers.{name}]")
+        };
         let Some(url) = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
             return Ok(None);
         };
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(format!(
-                "[embeddings] url must start with http:// or https://, not {url:?}"
+                "{section} url must start with http:// or https://, not {url:?}"
             ));
         }
         if self.namespaces.is_empty() {
@@ -103,6 +166,7 @@ impl EmbeddingsConfig {
             .build()
             .into();
         Ok(Some(Arc::new(Provider {
+            name: name.to_owned(),
             url: url.to_owned(),
             model: self.model.clone(),
             key: std::env::var(&key_env).ok().filter(|k| !k.is_empty()),
@@ -120,8 +184,54 @@ impl EmbeddingsConfig {
     }
 }
 
-/// An embeddings endpoint, as `[embeddings]` describes it.
+/// The embeddings providers of a server, and which one embeds each
+/// namespace.
+#[derive(Debug)]
+pub struct Embeddings {
+    providers: Vec<Arc<Provider>>,
+}
+
+impl Embeddings {
+    /// One provider alone.
+    pub fn one(provider: Arc<Provider>) -> Arc<Self> {
+        Arc::new(Self {
+            providers: vec![provider],
+        })
+    }
+
+    /// The provider that embeds `ns`: the one that names it, or else the
+    /// one given `*`.
+    pub fn for_namespace(&self, ns: &str) -> Option<&Arc<Provider>> {
+        self.providers
+            .iter()
+            .find(|p| p.namespaces.iter().any(|n| n == ns))
+            .or_else(|| {
+                self.providers
+                    .iter()
+                    .find(|p| p.namespaces.iter().any(|n| n == "*"))
+            })
+    }
+
+    pub fn providers(&self) -> &[Arc<Provider>] {
+        &self.providers
+    }
+
+    /// The provider named `name` (`default` for `[embeddings]`).
+    pub fn named(&self, name: &str) -> Option<&Arc<Provider>> {
+        self.providers.iter().find(|p| p.name == name)
+    }
+
+    /// What `GET /v1/settings` shows: each provider's view, no key.
+    pub fn view(&self) -> Value {
+        Value::Array(self.providers.iter().map(|p| p.view()).collect())
+    }
+}
+
+/// An embeddings endpoint, as `[embeddings]` (or one of its `providers`)
+/// describes it.
 pub struct Provider {
+    /// `default` for `[embeddings]`, else its name under `providers`.
+    name: String,
     url: String,
     model: Option<String>,
     /// Read from the environment when the server starts; never shown.
@@ -150,6 +260,7 @@ pub struct QueryStatus {
 impl std::fmt::Debug for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Provider")
+            .field("name", &self.name)
             .field("url", &self.url)
             .field("model", &self.model)
             .field("namespaces", &self.namespaces)
@@ -178,7 +289,12 @@ fn cut(text: &str, max: usize) -> &str {
 }
 
 impl Provider {
-    /// Whether `ns`'s texts and questions are embedded.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the provider's namespaces include `ns` (by name or `*`).
+    /// Which provider embeds a namespace is [`Embeddings::for_namespace`]'s.
     pub fn covers(&self, ns: &str) -> bool {
         self.namespaces.iter().any(|n| n == "*" || n == ns)
     }
@@ -186,6 +302,7 @@ impl Provider {
     /// What `GET /v1/settings` and the status show: no key.
     pub fn view(&self) -> Value {
         json!({
+            "name": self.name,
             "url": self.url,
             "model": self.model,
             "namespaces": self.namespaces,
@@ -309,15 +426,12 @@ impl Provider {
     }
 }
 
-/// Gives a question without an embedding the provider's vector of its
-/// text, when the namespace is covered: `None` leaves the request as it
-/// came. Runs off the async threads.
+/// Gives a question without an embedding the vector of its text from the
+/// provider that embeds the namespace, if one does: `None` leaves the
+/// request as it came. Runs off the async threads.
 pub async fn question_vector(state: &AppState, ns: &str, text: Option<&str>) -> Option<Vec<f32>> {
-    let provider = state.embeddings.clone()?;
+    let provider = state.embeddings.as_ref()?.for_namespace(ns)?.clone();
     let text = text?.to_owned();
-    if !provider.covers(ns) {
-        return None;
-    }
     let (db, ns) = (state.db.clone(), ns.to_owned());
     tokio::task::spawn_blocking(move || {
         let read = db.begin_read().ok()?;
@@ -442,36 +556,50 @@ pub fn embed_pass(state: &AppState, provider: &Provider, ns: &str) -> Result<usi
     Ok(written)
 }
 
-/// The namespaces the provider covers now.
-fn covered(state: &AppState, provider: &Provider) -> Vec<String> {
-    let Ok(read) = state.db.begin_read() else {
+/// The namespaces the provider embeds now: those it names, and with `*`
+/// those no other provider names.
+fn covered(state: &AppState, provider: &Arc<Provider>) -> Vec<String> {
+    let (Some(embeddings), Ok(read)) = (state.embeddings.as_ref(), state.db.begin_read()) else {
         return Vec::new();
     };
     read.namespaces()
         .map(|all| {
             all.into_iter()
                 .map(|info| info.name)
-                .filter(|ns| provider.covers(ns))
+                .filter(|ns| {
+                    embeddings
+                        .for_namespace(ns)
+                        .is_some_and(|owner| Arc::ptr_eq(owner, provider))
+                })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Starts the text embedder, on the leader, when `[embeddings]` asks for
-/// it: after each commit (and every 30 seconds) it embeds what changed;
-/// after a failure it waits longer each time, up to ten minutes.
+/// Starts a text embedder per provider, on the leader, when `[embeddings]`
+/// asks for it: after each commit (and every 30 seconds) it embeds what
+/// changed; after a failure it waits longer each time, up to ten minutes.
 pub fn start(state: &AppState) {
-    let Some(provider) = state.embeddings.clone() else {
+    let Some(embeddings) = state.embeddings.clone() else {
         return;
     };
-    if !provider.texts {
-        return;
+    for provider in embeddings.providers() {
+        if provider.texts {
+            start_one(state, provider.clone());
+        }
     }
+}
+
+fn start_one(state: &AppState, provider: Arc<Provider>) {
     let index = {
         let mut runners = state.runners.lock().unwrap_or_else(|e| e.into_inner());
         runners.push(RunnerStatus {
             namespace: provider.namespaces.join(","),
-            task: TASK.into(),
+            task: if provider.name == "default" {
+                TASK.into()
+            } else {
+                format!("{TASK}:{}", provider.name)
+            },
             ..RunnerStatus::default()
         });
         runners.len() - 1

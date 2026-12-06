@@ -855,6 +855,11 @@ text_prefix = ""            # put before texts ("search_document: ")
 batch = 32                  # texts per request
 max_chars = 8000            # of a text sent
 timeout_secs = 30
+
+[embeddings.providers.law]  # another provider, by name, with its own model
+url = "http://127.0.0.1:1235/v1/embeddings"
+model = "a-legal-model"
+namespaces = ["laws"]       # takes the same settings as [embeddings]
 ```
 
 Flags and environment variables (`GRAFENO_DB`, `GRAFENO_ADDR`,
@@ -915,6 +920,30 @@ grafeno config set embeddings.url http://127.0.0.1:1234/v1/embeddings
 grafeno config set embeddings.model an-embedding-model
 grafeno config set embeddings.namespaces '["docs"]'
 ```
+
+#### One model per namespace
+
+Namespaces can be embedded by different models, each with its own
+endpoint: `[embeddings]` is one provider (named `default`), and each
+`[embeddings.providers.<name>]` another, with the same settings (url,
+model, key, prefixes, batch). A namespace is embedded by the provider
+that names it in `namespaces`; `*` takes the namespaces no provider
+names. A namespace named by two providers, or `*` given by two, is
+refused when the server starts and by `grafeno config set`. Its texts
+and its questions go to the same provider, so they share a model:
+
+```bash
+grafeno config set embeddings.providers.law.url http://127.0.0.1:1235/v1/embeddings
+grafeno config set embeddings.providers.law.model a-legal-model
+grafeno config set embeddings.providers.law.query_prefix 'query: '
+grafeno config set embeddings.providers.law.namespaces '["laws", "rulings"]'
+```
+
+A provider with no `url` or no namespace is off, and `[embeddings]` may
+have none: then only the named providers embed. Each provider has its
+own text embedder in `GET /v1/background` (`embed` for `default`,
+`embed:<name>` for the others) and its own count of questions under
+`embedding_providers`.
 
 The server takes them when it restarts. All the vectors of a namespace
 have one dimension: change the model of a namespace that already has

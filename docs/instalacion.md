@@ -887,6 +887,11 @@ text_prefix = ""            # put before texts ("search_document: ")
 batch = 32                  # texts per request
 max_chars = 8000            # of a text sent
 timeout_secs = 30
+
+[embeddings.providers.law]  # another provider, by name, with its own model
+url = "http://127.0.0.1:1235/v1/embeddings"
+model = "a-legal-model"
+namespaces = ["laws"]       # takes the same settings as [embeddings]
 ```
 
 Los flags y las variables de entorno (`GRAFENO_DB`, `GRAFENO_ADDR`,
@@ -950,6 +955,30 @@ grafeno config set embeddings.url http://127.0.0.1:1234/v1/embeddings
 grafeno config set embeddings.model un-modelo-de-embeddings
 grafeno config set embeddings.namespaces '["docs"]'
 ```
+
+#### Un modelo por namespace
+
+Cada namespace puede embeberse con un modelo distinto, cada uno con su
+propio endpoint: `[embeddings]` es un proveedor (llamado `default`), y
+cada `[embeddings.providers.<nombre>]` otro, con los mismos ajustes (url,
+modelo, clave, prefijos, lotes). Un namespace lo embebe el proveedor que
+lo nombra en `namespaces`; `*` toma los namespaces que ningún proveedor
+nombra. Un namespace nombrado por dos proveedores, o `*` en dos, se
+rechaza al arrancar el servidor y en `grafeno config set`. Sus textos y
+sus preguntas van al mismo proveedor, así que comparten modelo:
+
+```bash
+grafeno config set embeddings.providers.leyes.url http://127.0.0.1:1235/v1/embeddings
+grafeno config set embeddings.providers.leyes.model un-modelo-legal
+grafeno config set embeddings.providers.leyes.query_prefix 'query: '
+grafeno config set embeddings.providers.leyes.namespaces '["leyes", "sentencias"]'
+```
+
+Un proveedor sin `url` o sin namespaces está apagado, y `[embeddings]`
+puede no tener ninguno: entonces solo embeben los proveedores con
+nombre. Cada proveedor tiene su propio embedder de textos en
+`GET /v1/background` (`embed` para `default`, `embed:<nombre>` para los
+demás) y su propia cuenta de preguntas en `embedding_providers`.
 
 El servidor los toma al reiniciarse. Todos los vectores de un namespace
 tienen una dimensión: cambia el modelo de un namespace que ya tiene

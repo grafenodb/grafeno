@@ -92,6 +92,50 @@ fn the_file_is_edited_in_place() {
     assert!(!settings::unset(&path, "indexing.mode").unwrap());
 }
 
+/// Embeddings providers by name, one per set of namespaces, are set and
+/// taken out by command; two providers for one namespace are refused.
+#[test]
+fn embedding_providers_are_set_by_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grafeno.toml");
+    std::fs::write(&path, FILE).unwrap();
+    settings::set(
+        &path,
+        "embeddings.url",
+        &json!("http://127.0.0.1:1234/v1/embeddings"),
+    )
+    .unwrap();
+    settings::set(&path, "embeddings.namespaces", &json!(["*"])).unwrap();
+    for (key, value) in [
+        ("url", json!("http://127.0.0.1:1235/v1/embeddings")),
+        ("model", json!("a-legal-model")),
+        ("namespaces", json!(["laws"])),
+    ] {
+        settings::set(&path, &format!("embeddings.providers.law.{key}"), &value).unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[embeddings.providers.law]"), "{text}");
+    assert!(!text.contains("[embeddings.providers]"), "{text}");
+    assert_eq!(
+        settings::get(&path, "embeddings.providers.law.model").unwrap(),
+        Some(json!("a-legal-model"))
+    );
+    let config: grafeno_server::config::Config = toml::from_str(&text).unwrap();
+    let set = config.embeddings.build().unwrap().unwrap();
+    assert_eq!(set.for_namespace("laws").unwrap().name(), "law");
+    assert_eq!(set.for_namespace("notes").unwrap().name(), "default");
+    // A namespace given to two providers is not taken.
+    let refused = settings::set(&path, "embeddings.namespaces", &json!(["*", "laws"]));
+    assert!(refused.unwrap_err().contains("two providers"));
+    // Taken out key by key, the provider's tables go too.
+    for key in ["url", "model", "namespaces"] {
+        assert!(settings::unset(&path, &format!("embeddings.providers.law.{key}")).unwrap());
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("providers"), "{text}");
+    assert!(text.contains("[embeddings]"), "{text}");
+}
+
 /// Collaborative memory's settings are set by command like the rest, and
 /// checked as the server reads them.
 #[test]
