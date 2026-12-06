@@ -13,6 +13,18 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+Faster vector inserts and searches on numbered spaces. The quantized
+vectors kept in memory for searches and inserts are now kept by vector
+number, and walks read a list's numbers straight into them, without
+turning numbers into node ids or taking a lock. On 100 000 vectors of
+768 dimensions: over HTTP, inserts 1 320 -> 1 430 per second and search
+p50 5.7 -> 5.5 ms; the engine alone without disk writes, inserts 1 550
+-> 1 730 per second and search p50 at `ef` 128 1.6 -> 1.2 ms. The same
+writes build the same graph and searches give the same results as in
+0.8.1; the HTTP API, the file layout and the settings are unchanged.
+
 ## 0.8.1 (2026-12-06)
 
 Faster vector search and inserts on large spaces, and less memory while

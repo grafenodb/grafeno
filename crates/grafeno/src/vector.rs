@@ -777,10 +777,13 @@ impl Cache {
 /// ([`QuantizedCache`]).
 pub const DEFAULT_QUANTIZED_CACHE: usize = 256 * 1024 * 1024;
 
-/// Shards of a space's quantized vectors, each behind its own lock, so
-/// that searches and the threads planning inserts rarely wait on each
-/// other.
-const SHARDS: usize = 64;
+/// Slots in one segment of a space's quantized vectors (by vector number).
+const SLOTS: usize = 1 << 14;
+
+/// One segment of a space's kept quantized vectors: the slot of number `n`
+/// holds the node's id (16 little-endian bytes) and then its quantized
+/// vector as stored, in one allocation.
+type Segment = Arc<[std::sync::OnceLock<Box<[u8]>>]>;
 
 /// Quantized vectors of numbered spaces, kept in memory for every reader:
 /// searches and the planning of inserts walk the graph with them instead of
@@ -849,7 +852,7 @@ impl QuantizedCache {
         let fresh = Arc::new(SpaceQuantized {
             epoch: meta.epoch,
             removed: meta.removed,
-            shards: std::array::from_fn(|_| std::sync::RwLock::default()),
+            segments: std::sync::RwLock::default(),
             bytes: std::sync::atomic::AtomicUsize::new(0),
             used: self.used.clone(),
             budget,
@@ -860,11 +863,16 @@ impl QuantizedCache {
 }
 
 /// One space's quantized vectors in a [`QuantizedCache`], at one epoch and
-/// count of removals.
+/// count of removals, by vector number: within an epoch each node keeps its
+/// number, so a slot, once filled, holds for as long as the space does.
+/// Walks read the slots of the numbers a list stores directly, without
+/// turning them into ids or taking a lock.
 pub(crate) struct SpaceQuantized {
     epoch: u64,
     removed: u64,
-    shards: [std::sync::RwLock<IdMap<u128, Arc<[u8]>>>; SHARDS],
+    /// Segments of [`SLOTS`] slots; the list is replaced, never changed,
+    /// so a walk takes it once.
+    segments: std::sync::RwLock<Arc<Vec<Segment>>>,
     /// Bytes this space keeps, and every space together.
     bytes: std::sync::atomic::AtomicUsize,
     used: Arc<std::sync::atomic::AtomicUsize>,
@@ -872,44 +880,64 @@ pub(crate) struct SpaceQuantized {
 }
 
 impl SpaceQuantized {
-    fn shard(&self, id: u128) -> &std::sync::RwLock<IdMap<u128, Arc<[u8]>>> {
-        // The low bits of a UUID v7 are random.
-        &self.shards[(id as usize) % SHARDS]
-    }
-
-    fn get(&self, id: u128) -> Option<Arc<[u8]>> {
-        self.shard(id)
+    /// The segments as they are now.
+    fn segments(&self) -> Arc<Vec<Segment>> {
+        self.segments
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .cloned()
+            .clone()
     }
 
-    /// `f` of the kept vector of `id`, worked out under the shard's lock:
-    /// cloning the vector's `Arc` instead made every thread walking the
-    /// graph write to the counts of the same few vectors (the entry point
-    /// and the upper layers), and wait on each other.
-    fn with<R>(&self, id: u128, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        self.shard(id)
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .map(|bytes| f(bytes))
-    }
-
-    fn put(&self, id: u128, bytes: &[u8]) {
+    /// Keeps `bytes`, the quantized vector of node `id`, numbered `number`,
+    /// while the budget allows.
+    fn put(&self, number: u32, id: u128, bytes: &[u8]) {
         use std::sync::atomic::Ordering::Relaxed;
-        // A map entry, the vector and its allocation, roughly.
-        let cost = bytes.len() + 64;
+        let (segment, slot) = (number as usize / SLOTS, number as usize % SLOTS);
+        // The allocation, its id and its overhead, roughly.
+        let cost = bytes.len() + 48;
         if self.used.load(Relaxed) + cost > self.budget {
             return;
         }
-        let mut shard = self.shard(id).write().unwrap_or_else(|e| e.into_inner());
-        if shard.insert(id, bytes.into()).is_none() {
+        let mut segments = self.segments();
+        if segments.len() <= segment {
+            let mut list = self.segments.write().unwrap_or_else(|e| e.into_inner());
+            if list.len() <= segment {
+                // Each slot is a pointer and its state.
+                let grown = (segment + 1 - list.len()) * SLOTS * 16;
+                if self.used.load(Relaxed) + grown + cost > self.budget {
+                    return;
+                }
+                let mut longer = Vec::with_capacity(segment + 1);
+                longer.extend(list.iter().cloned());
+                while longer.len() <= segment {
+                    longer.push((0..SLOTS).map(|_| std::sync::OnceLock::new()).collect());
+                }
+                *list = Arc::new(longer);
+                self.bytes.fetch_add(grown, Relaxed);
+                self.used.fetch_add(grown, Relaxed);
+            }
+            segments = list.clone();
+        }
+        let mut kept = Vec::with_capacity(16 + bytes.len());
+        kept.extend_from_slice(&id.to_le_bytes());
+        kept.extend_from_slice(bytes);
+        if segments[segment][slot].set(kept.into()).is_ok() {
             self.bytes.fetch_add(cost, Relaxed);
             self.used.fetch_add(cost, Relaxed);
         }
     }
+}
+
+/// The kept slot of `number` in `segments`: the node's id and its quantized
+/// vector.
+#[inline]
+fn kept_slot(segments: &[Segment], number: u32) -> Option<(u128, &[u8])> {
+    let bytes = segments
+        .get(number as usize / SLOTS)?
+        .get(number as usize % SLOTS)?
+        .get()?;
+    let (id, vector) = bytes.split_at(16);
+    Some((u128::from_le_bytes(id.try_into().ok()?), vector))
 }
 
 impl Drop for SpaceQuantized {
@@ -969,10 +997,14 @@ struct Space<'a, V, L> {
     /// `vectors` holds quantized vectors (searches).
     quantized: bool,
     /// The space's quantized vectors kept for every reader, when the
-    /// snapshot is committed and the space numbered ([`QuantizedCache`]).
+    /// snapshot is committed and the space numbered ([`QuantizedCache`]):
+    /// with `quantized` and `resolve`, layers are walked by number.
     shared: Option<&'a SpaceQuantized>,
     /// Lists by number: how numbers map back to nodes.
     resolve: Option<&'a dyn crate::vnumbers::Resolve>,
+    /// The numbers of the nodes walks by number found, so that a walk on
+    /// the next layer starts from them.
+    found: IdMap<u128, u32>,
 }
 
 impl<V, L> Space<'_, V, L>
@@ -1017,21 +1049,6 @@ where
     /// their bytes (a quarter of the exact vector's).
     fn distance_quantized(&mut self, query: &[f32], id: u128) -> Result<Option<f32>> {
         let similarity = self.similarity;
-        if let Some(shared) = self.shared {
-            if let Some(distance) =
-                shared.with(id, |bytes| distance_bytes(similarity, query, bytes, true))
-            {
-                return Ok(Some(distance));
-            }
-            return Ok(match self.vectors.get((self.ns, id)).map_err(storage)? {
-                Some(guard) => {
-                    let bytes = guard.value();
-                    shared.put(id, bytes);
-                    Some(distance_bytes(similarity, query, bytes, true))
-                }
-                None => None,
-            });
-        }
         if let Some(cache) = self.cache.as_mut() {
             let bytes = match cache.quantized.get(&id) {
                 Some(cached) => cached.clone(),
@@ -1098,25 +1115,6 @@ where
         Ok(links)
     }
 
-    /// The kept quantized vectors of `ids`, in `kept` (`None` for one not
-    /// kept), when the walk reads kept vectors; else `kept` is left empty.
-    /// Each is asked of the processor's cache as it is found, so that all
-    /// of them load while the first distances are worked out: one by one,
-    /// each distance waited for its vector to come from memory.
-    fn prefetch(&self, ids: &[u128], kept: &mut Vec<Option<Arc<[u8]>>>) {
-        kept.clear();
-        let Some(shared) = self.shared.filter(|_| self.quantized) else {
-            return;
-        };
-        for &id in ids {
-            let bytes = shared.get(id);
-            if let Some(bytes) = &bytes {
-                prefetch_bytes(bytes);
-            }
-            kept.push(bytes);
-        }
-    }
-
     /// The `ef` nodes closest to `query` on `layer`, closest first.
     fn search_layer(
         &mut self,
@@ -1140,6 +1138,11 @@ where
         layer: u8,
         keep: &mut dyn FnMut(u128) -> Result<bool>,
     ) -> Result<Vec<Scored>> {
+        if self.quantized
+            && let (Some(shared), Some(resolve)) = (self.shared, self.resolve)
+        {
+            return self.search_layer_numbers(shared, resolve, query, entries, ef, layer, keep);
+        }
         let mut visited: IdSet<u128> = entries.iter().map(|entry| entry.1).collect();
         let mut candidates: BinaryHeap<Reverse<Scored>> =
             entries.iter().copied().map(Reverse).collect();
@@ -1149,10 +1152,7 @@ where
                 results.push(*entry);
             }
         }
-        // A candidate's neighbors not seen yet, and the kept quantized
-        // vectors of those that have one, asked for all together.
         let mut fresh: Vec<u128> = Vec::new();
-        let mut kept: Vec<Option<Arc<[u8]>>> = Vec::new();
         while let Some(Reverse(candidate)) = candidates.pop() {
             if results.len() >= ef && results.peek().is_some_and(|worst| candidate.0 > worst.0) {
                 break;
@@ -1164,13 +1164,8 @@ where
                     .copied()
                     .filter(|neighbor| visited.insert(*neighbor)),
             );
-            self.prefetch(&fresh, &mut kept);
-            for (at, &neighbor) in fresh.iter().enumerate() {
-                let distance = match kept.get(at) {
-                    Some(Some(bytes)) => Some(distance_bytes(self.similarity, query, bytes, true)),
-                    _ => self.distance(query, neighbor)?,
-                };
-                let Some(distance) = distance else {
+            for &neighbor in &fresh {
+                let Some(distance) = self.distance(query, neighbor)? else {
                     continue;
                 };
                 if results.len() < ef || results.peek().is_some_and(|worst| distance < worst.0) {
@@ -1185,6 +1180,113 @@ where
             }
         }
         Ok(results.into_sorted_vec())
+    }
+
+    /// [`Space::search_layer_with`] on a numbered space whose quantized
+    /// vectors are kept for every reader: lists are read as numbers, and a
+    /// number's slot gives its node and vector at once, without turning the
+    /// list into ids, hashing them or taking a lock. Each node has one
+    /// number, so the same nodes are visited in the same order, with the
+    /// same distances: the result is the same.
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer_numbers(
+        &mut self,
+        shared: &SpaceQuantized,
+        resolve: &dyn crate::vnumbers::Resolve,
+        query: &[f32],
+        entries: &[Scored],
+        ef: usize,
+        layer: u8,
+        keep: &mut dyn FnMut(u128) -> Result<bool>,
+    ) -> Result<Vec<Scored>> {
+        let similarity = self.similarity;
+        let segments = shared.segments();
+        let mut visited: IdSet<u32> = IdSet::default();
+        // Entries whose number is not known (the entry point): they are
+        // told apart by id.
+        let mut unknown: Vec<u128> = Vec::new();
+        let mut results: BinaryHeap<(Scored, u32)> = BinaryHeap::new();
+        for entry in entries {
+            let number = match self.found.get(&entry.1) {
+                Some(&number) => {
+                    visited.insert(number);
+                    number
+                }
+                None => {
+                    unknown.push(entry.1);
+                    u32::MAX
+                }
+            };
+            if keep(entry.1)? {
+                results.push((*entry, number));
+            }
+        }
+        let mut candidates: BinaryHeap<Reverse<Scored>> =
+            entries.iter().copied().map(Reverse).collect();
+        // A candidate's neighbors not seen yet, and their kept slots, asked
+        // of the processor's cache all together: one by one, each distance
+        // waited for its vector to come from memory.
+        let mut fresh: Vec<u32> = Vec::new();
+        let mut slots: Vec<Option<(u128, &[u8])>> = Vec::new();
+        while let Some(Reverse(candidate)) = candidates.pop() {
+            if results.len() >= ef && results.peek().is_some_and(|worst| candidate.0 > worst.0.0) {
+                break;
+            }
+            fresh.clear();
+            if let Some(guard) = self
+                .links
+                .get((self.ns, candidate.1, layer))
+                .map_err(storage)?
+            {
+                crate::vnumbers::numbers_into(guard.value(), &mut fresh);
+            }
+            fresh.retain(|number| visited.insert(*number));
+            slots.clear();
+            for &number in &fresh {
+                let slot = kept_slot(&segments, number);
+                if let Some((_, bytes)) = slot {
+                    prefetch_bytes(bytes);
+                }
+                slots.push(slot);
+            }
+            for (at, &number) in fresh.iter().enumerate() {
+                let (neighbor, distance) = match slots[at] {
+                    Some((id, bytes)) => (id, distance_bytes(similarity, query, bytes, true)),
+                    None => {
+                        let Some(id) = resolve.id(number)? else {
+                            continue;
+                        };
+                        let Some(guard) = self.vectors.get((self.ns, id)).map_err(storage)? else {
+                            continue;
+                        };
+                        let bytes = guard.value();
+                        shared.put(number, id, bytes);
+                        (id, distance_bytes(similarity, query, bytes, true))
+                    }
+                };
+                if !unknown.is_empty() && unknown.contains(&neighbor) {
+                    continue;
+                }
+                if results.len() < ef || results.peek().is_some_and(|worst| distance < worst.0.0) {
+                    candidates.push(Reverse(Scored(distance, neighbor)));
+                    if keep(neighbor)? {
+                        results.push((Scored(distance, neighbor), number));
+                        if results.len() > ef {
+                            results.pop();
+                        }
+                    }
+                }
+            }
+        }
+        let sorted = results.into_sorted_vec();
+        let mut out = Vec::with_capacity(sorted.len());
+        for (scored, number) in sorted {
+            if number != u32::MAX {
+                self.found.insert(scored.1, number);
+            }
+            out.push(scored);
+        }
+        Ok(out)
     }
 
     /// Chooses up to `m` neighbors from `candidates` (closest first) with the
@@ -1351,6 +1453,7 @@ fn link(tx: &WriteTransaction, cache: &mut Cache, ns: &str, id: u128, query: &[f
             quantized: false,
             shared: None,
             resolve,
+            found: IdMap::default(),
         }
         .descend(query, entry, entry_level, level.min(entry_level))?;
 
@@ -1365,6 +1468,7 @@ fn link(tx: &WriteTransaction, cache: &mut Cache, ns: &str, id: u128, query: &[f
                 quantized: false,
                 shared: None,
                 resolve,
+                found: IdMap::default(),
             };
             let mut found = space.search_layer(query, &entries, meta.ef_construction, layer)?;
             // Links left pointing at this id (from before it lost its vector)
@@ -1794,6 +1898,7 @@ impl Apply<'_, '_> {
                     quantized: false,
                     shared: None,
                     resolve: self.resolve,
+                    found: IdMap::default(),
                 };
                 // Its own list, with what earlier new vectors already linked
                 // to it.
@@ -1937,6 +2042,7 @@ impl Planning<'_> {
                 quantized: true,
                 shared,
                 resolve,
+                found: IdMap::default(),
             };
             let entry_level = level_of(entry, levels);
             let top = level.min(entry_level);
@@ -1954,6 +2060,12 @@ impl Planning<'_> {
                     .collect();
                 entries = layer_found;
             }
+            // A walk by number learns the numbers of what it found: the
+            // lists of this plan are stored with them.
+            for (other, number) in std::mem::take(&mut walk.found) {
+                local.numbers.insert(other, number);
+                local.ids.insert(number, other);
+            }
         }
         let mut snapshot = Space {
             ns: self.space,
@@ -1964,6 +2076,7 @@ impl Planning<'_> {
             quantized: false,
             shared: None,
             resolve,
+            found: IdMap::default(),
         };
         for layer_found in &mut found {
             let mut exact = Vec::with_capacity(layer_found.len());
@@ -2118,6 +2231,7 @@ pub(crate) fn remove(
             quantized: false,
             shared: None,
             resolve,
+            found: IdMap::default(),
         };
         // Who to repair: the removed node's neighbors, and the nodes two hops
         // away that link to it (links are not symmetric, and a link left
@@ -2431,6 +2545,7 @@ where
         resolve: resolver
             .as_ref()
             .map(|r| r as &dyn crate::vnumbers::Resolve),
+        found: IdMap::default(),
     };
     let entries = space.descend(&query, entry, level_of(entry, meta.levels()), 0)?;
     let found = space.search_layer_with(&query, &entries, ef.max(limit), 0, keep)?;

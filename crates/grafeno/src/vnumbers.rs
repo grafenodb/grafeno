@@ -83,15 +83,20 @@ fn take_varint(bytes: &mut &[u8]) -> Option<u32> {
 }
 
 /// The numbers of a stored list, in order.
-pub(crate) fn numbers_of(mut bytes: &[u8]) -> Vec<u32> {
+pub(crate) fn numbers_of(bytes: &[u8]) -> Vec<u32> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
+    numbers_into(bytes, &mut out);
+    out
+}
+
+/// [`numbers_of`], added to `out`.
+pub(crate) fn numbers_into(mut bytes: &[u8], out: &mut Vec<u32>) {
     while !bytes.is_empty() {
         let Some(number) = take_varint(&mut bytes) else {
             break;
         };
         out.push(number);
     }
-    out
 }
 
 /// A list of numbers as stored.

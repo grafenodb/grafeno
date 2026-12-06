@@ -131,8 +131,17 @@ out on purpose: 100 000 answered the question for now.
    engine alone without disk writes: 1 190 -> 1 590 per second. What is
    left is the walk itself (looking vectors up by node id in a hash map
    and the cache misses that brings) and redb reads of exact vectors and
-   lists; going further means walking the graph by vector number over a
-   contiguous array, a larger change.
+   lists. Done: the kept quantized vectors are kept by vector number, in
+   segments of slots that hold the node's id and its vector, and walks on
+   numbered spaces read a list's numbers straight into them (no number to
+   id lookups, no hashing of ids, no locks). Same graph and same results
+   (compared list by list, with removals and with a cache too small for
+   the space). Over HTTP: 1 320 -> 1 430 per second, search p50 5.7 ->
+   5.5 ms; engine alone: 1 550 -> 1 730 per second, search p50 at `ef`
+   128 1.6 -> 1.2 ms. Keeping each planning thread's lists of numbers did
+   not help. What is left: exact distances (comparing each new vector
+   with the rest of its transaction, rescoring, choosing neighbors) and
+   redb reads of exact vectors and lists.
 6. **RAG quality on more corpora.** Hybrid search helped on the law but
    not on a guidelines document. A set of evaluation questions per corpus
    before recommending a default mode (vector or hybrid).
