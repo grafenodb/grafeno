@@ -114,9 +114,11 @@ out on purpose: 100 000 answered the question for now.
    vectors, Grafeno took 547 MiB (peak 973), one store 477 MiB (peak
    2 487) and the other 1 192 MiB. The default `vector_cache_mb` went from
    128 to 32: as fast with the kept quantized vectors, 140 MiB less at the
-   peak. Left: the file (one 768-dimension vector of 3 072 bytes per 4 KiB
-   page leaves a quarter of the `vectors` table empty; fixing it needs
-   another layout) and inserts (still slower than the others).
+   peak. One 768-dimension vector of 3 072 bytes per 4 KiB page leaves a
+   quarter of the `vectors` table empty; packing them needs another file
+   layout, judged not worth it (about 18% of the file at 100 000 vectors,
+   for a new layout and its migration). Left: inserts (still slower than
+   the others).
 6. **RAG quality on more corpora.** Hybrid search helped on the law but
    not on a guidelines document. A set of evaluation questions per corpus
    before recommending a default mode (vector or hybrid).
