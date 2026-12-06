@@ -214,6 +214,34 @@ fn search_modes_and_errors() {
     );
     let best_text = titles(&db, "graph");
     assert_eq!(weighted[0][0], best_text[0].as_str());
+    // A text_weight alone means weighted fusion with that weight.
+    let leaning = rows(
+        &db,
+        "CALL db.search('graph', {mode: 'hybrid', index: 'notes', embedding: [1.0, 0.0, 1.0],
+                                  text_weight: 1.0, limit: 1})
+         YIELD node RETURN node.title",
+    );
+    assert_eq!(leaning, weighted);
+    // Without a fusion, scores weighted 0.5 (between 0 and 1); a k alone
+    // means rank fusion (scores near 2 / (k + 1)).
+    let scores = |options: &str| -> Vec<f64> {
+        rows(
+            &db,
+            &format!(
+                "CALL db.search('graph', {{mode: 'hybrid', index: 'notes', embedding: [1.0, 0.0, 1.0]{options}}})
+                 YIELD score RETURN score"
+            ),
+        )
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_f64().unwrap())
+        .collect()
+    };
+    assert!(scores("")[0] > 0.1, "weighted by default");
+    assert_eq!(scores(""), scores(", fusion: 'weighted', text_weight: 0.5"));
+    assert!(scores(", k: 60")[0] < 0.05, "rank with k");
+    assert_eq!(scores(", k: 60"), scores(", fusion: 'rank'"));
 
     for (query, expected) in [
         (

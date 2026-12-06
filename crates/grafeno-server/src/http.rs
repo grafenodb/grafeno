@@ -2692,7 +2692,12 @@ async fn search_handler(
             crate::embeddings::question_vector(&state, &ns, input.text.as_deref()).await;
     }
     let request = grafeno::SearchRequest {
-        fusion: crate::api::fusion_of(input.fusion.as_deref(), input.k, input.text_weight)?,
+        fusion: crate::api::fusion_of(
+            input.fusion.as_deref(),
+            input.k,
+            input.text_weight,
+            grafeno::Fusion::SEARCH,
+        )?,
         text: input.text,
         index: input.index,
         embedding: input.embedding,

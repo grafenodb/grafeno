@@ -1824,6 +1824,15 @@ pub enum Fusion {
     Weighted { text: f32 },
 }
 
+impl Fusion {
+    /// What a search fuses by when not told: scores scaled and weighed half
+    /// and half. It ranked best or tied with the best on every corpus
+    /// measured, in English and Spanish, ahead of rank fusion. Recall keeps
+    /// rank fusion ([`Fusion::default`]): with scaled scores the graph lifts
+    /// the neighbors of the best match above weaker direct matches.
+    pub const SEARCH: Fusion = Fusion::Weighted { text: 0.5 };
+}
+
 impl Default for Fusion {
     fn default() -> Self {
         Fusion::Rank { k: 60.0 }
@@ -1857,7 +1866,7 @@ impl Default for SearchRequest {
             embedding: None,
             vector_index: None,
             mode: SearchMode::Text,
-            fusion: Fusion::default(),
+            fusion: Fusion::SEARCH,
             limit: 10,
             candidates: 50,
             fragments: false,

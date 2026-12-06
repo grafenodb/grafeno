@@ -257,14 +257,22 @@ pub struct RecallInput {
     pub text_weight: Option<f32>,
 }
 
-/// The fusion a request names.
+/// The fusion a request names: `default` when it names none, unless it
+/// gives a `k` (rank) or a `text_weight` (weighted).
 pub fn fusion_of(
     name: Option<&str>,
     k: Option<f32>,
     text_weight: Option<f32>,
+    default: grafeno::Fusion,
 ) -> Result<grafeno::Fusion> {
+    let name = name.or(match (k, text_weight) {
+        (Some(_), _) => Some("rank"),
+        (None, Some(_)) => Some("weighted"),
+        (None, None) => None,
+    });
     match name {
-        None | Some("rank") => Ok(grafeno::Fusion::Rank {
+        None => Ok(default),
+        Some("rank") => Ok(grafeno::Fusion::Rank {
             k: k.unwrap_or(60.0),
         }),
         Some("weighted") => Ok(grafeno::Fusion::Weighted {
@@ -363,7 +371,12 @@ impl RecallInput {
             index: self.index.clone(),
             vector_index: self.vector_index.clone(),
             mode: self.mode,
-            fusion: fusion_of(self.fusion.as_deref(), self.k, self.text_weight)?,
+            fusion: fusion_of(
+                self.fusion.as_deref(),
+                self.k,
+                self.text_weight,
+                grafeno::Fusion::default(),
+            )?,
             within: None,
         })
     }

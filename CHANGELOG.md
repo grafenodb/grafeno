@@ -15,6 +15,18 @@ kept first.
 
 ## Unreleased
 
+Hybrid search fuses by scores by default. `POST /v1/{ns}/search`,
+`db.search` and the library's `SearchRequest` now scale each list's
+scores to 0..1 and weigh words and vectors 0.5 each when no `fusion` is
+given; `fusion: "rank"`, or a `k` without `fusion`, keeps the old order.
+On three corpora, one in English, one in Spanish and one of technical
+reports, weighted fusion ranked best or tied with the best, and rank
+fusion below it. Recall keeps rank fusion by default: with scaled scores
+the graph lifts the neighbors of the best match above weaker direct
+matches, and a question for a numbered article lost the article. Recall
+with a `text_weight` and no `fusion` now fuses by score instead of
+ignoring the weight.
+
 Faster vector inserts and searches on numbered spaces. The quantized
 vectors kept in memory for searches and inserts are now kept by vector
 number, and walks read a list's numbers straight into them, without

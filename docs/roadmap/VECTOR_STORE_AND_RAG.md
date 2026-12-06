@@ -161,9 +161,19 @@ out on purpose: 100 000 answered the question for now.
    the documentation's sizing page. Left open: `m` of a namespace's own
    embedding graph is fixed at 16 (vector indexes on properties take
    their own).
-6. **RAG quality on more corpora.** Hybrid search helped on the law but
-   not on a guidelines document. A set of evaluation questions per corpus
-   before recommending a default mode (vector or hybrid).
+6. ~~**RAG quality on more corpora.**~~ Done. Six ways of searching,
+   measured without the language model on three corpora with relevance
+   judgments: scientific claims in English (5 183 documents, 300
+   questions), passages in Spanish (10 037 documents, 167 questions) and
+   four technical reports (120 chunks, 61 questions by kind). nDCG@10,
+   text / vector / hybrid by rank / hybrid weighted 0.5: 0.687 / 0.695 /
+   0.718 / 0.732 in English, 0.403 / 0.391 / 0.433 / 0.449 in Spanish;
+   on the reports weighted 0.5 tied with text (MRR@10 0.775 and 0.787),
+   text winning questions that name codes (hit@1 0.90 against 0.70) and
+   weighted winning questions put in other words. Search (`/search`,
+   `db.search`) now fuses by scores weighted 0.5 by default; recall keeps
+   rank fusion, because with scaled scores the graph lifted the
+   neighbors of the best match above a numbered article asked for.
 7. **One embeddings model per namespace.** Today one provider per server;
    only matters when models are mixed.
 

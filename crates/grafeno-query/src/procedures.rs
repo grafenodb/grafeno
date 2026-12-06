@@ -89,7 +89,7 @@ pub(crate) const PROCEDURES: &[Procedure] = &[
         name: "db.search",
         args: "text, limit = 10 | {limit, mode, embedding, index, fusion, k, text_weight, candidates}",
         columns: &["node", "score"],
-        description: "Search, best first: the node text by BM25 (or a full-text index with `index`), vectors (`mode: 'vector'` with an embedding), or both fused (`mode: 'hybrid'`, `fusion: 'rank'` with constant `k` or `'weighted'` with `text_weight`).",
+        description: "Search, best first: the node text by BM25 (or a full-text index with `index`), vectors (`mode: 'vector'` with an embedding), or both fused (`mode: 'hybrid'`, `fusion: 'weighted'` with `text_weight`, the default, or `'rank'` with constant `k`).",
     },
     Procedure {
         name: "db.searchIndex",
@@ -379,11 +379,13 @@ fn search_request(
             }
         }
     }
-    request.fusion = match fusion.as_deref() {
-        None | Some("rank") => grafeno::Fusion::Rank {
+    // Weighted unless rank is asked for, by name or with a `k`.
+    request.fusion = match fusion.as_deref().or(k.map(|_| "rank")) {
+        None if text_weight.is_none() => grafeno::Fusion::SEARCH,
+        Some("rank") => grafeno::Fusion::Rank {
             k: k.unwrap_or(60.0),
         },
-        Some("weighted") => grafeno::Fusion::Weighted {
+        None | Some("weighted") => grafeno::Fusion::Weighted {
             text: text_weight.unwrap_or(0.5),
         },
         Some(other) => {

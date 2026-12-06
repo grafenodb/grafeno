@@ -94,6 +94,16 @@ async fn fulltext_and_hybrid_search() {
     assert_eq!(status, StatusCode::OK, "{hybrid}");
     assert_eq!(hybrid[0]["text_rank"], 1);
     assert_eq!(hybrid[0]["vector_rank"], 1);
+    // Weighted fusion by default (scores 0..1), rank fusion when asked.
+    assert!(hybrid[0]["score"].as_f64().unwrap() > 0.1, "{hybrid}");
+    let (status, ranked) = call(
+        &app,
+        "/v1/s/search",
+        json!({"text": "graph", "index": "notes", "embedding": [1.0, 0.0, 1.0], "mode": "hybrid", "fusion": "rank", "limit": 3}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ranked}");
+    assert!(ranked[0]["score"].as_f64().unwrap() < 0.05, "{ranked}");
     let (status, vector) = call(
         &app,
         "/v1/s/search",
