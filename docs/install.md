@@ -798,7 +798,7 @@ import_chunk = 2000         # records per transaction of an import with ?bulk=tr
 [memory]                    # caches, in MiB (see "Memory" below)
 cache_mb = 256              # pages of the database file
 projection_cache_mb = 256   # graphs kept for graph algorithms
-vector_cache_mb = 128       # vectors decoded while inserting embeddings
+vector_cache_mb = 32        # vectors decoded while inserting embeddings
 vector_search_cache_mb = 256  # quantized vectors kept for searches and inserts (0: none)
 
 [storage]
@@ -979,10 +979,13 @@ per request and bounded by the `[query]` limits. With 10 million edges a
 server stays near 300 MiB with the defaults; on a 512 MiB machine set
 `cache_mb = 128` and `projection_cache_mb = 64` (graph algorithms on such
 a graph then build their projection, about 140 MiB, each time, and may
-need a longer `timeout_secs`). A larger `vector_cache_mb` speeds up loading
-embeddings once the index is large (at 300 000 vectors 1024 halved the
-time; at 100 000 it gained about a tenth, for some 400 MiB more), and large
-write transactions help too. Numbers in [benchmarks](benchmarks.md).
+need a longer `timeout_secs`). Since inserts walk the graph with the kept
+quantized vectors, a larger `vector_cache_mb` no longer speeds up loading
+embeddings (at 100 000 and 300 000 vectors, 32 and 128 loaded at the same
+speed, and 32 took less memory); large write transactions still help.
+`docker stats` counts the pages of the database file the kernel keeps
+cached as the container's memory: they are given back when memory is
+short, and the server's own memory is the processes' resident size. Numbers in [benchmarks](benchmarks.md).
 
 ### Monitoring
 

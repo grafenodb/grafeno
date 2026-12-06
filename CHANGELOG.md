@@ -25,8 +25,11 @@ inserts went from 795 to 1 100 per second and a search at `ef` 64 from
 2.1 to 1.4 ms. Searches without an `ef` of their own now use 128
 candidates instead of 64 (recall@10 0.96 instead of 0.92 on that data,
 in about the time 64 took before); a vector index keeps the `ef_search`
-it was made with. Results, the HTTP API and the file layout are
-unchanged.
+it was made with. The cache of vectors a write transaction decodes
+(`vector_cache_mb`) is 32 MiB by default instead of 128: with the kept
+quantized vectors a larger one no longer loads faster (100 000 and
+300 000 vectors), and the server's peak while loading fell by about
+140 MiB. Results, the HTTP API and the file layout are unchanged.
 
 ## 0.8.0 (2026-12-05)
 

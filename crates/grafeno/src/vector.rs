@@ -57,7 +57,7 @@ const MAX_LEVEL: u8 = 16;
 /// The memory, by default, of the vectors and link lists a write
 /// transaction keeps decoded (see [`crate::OpenOptions`]); past it the
 /// cache starts over, which bounds very large write transactions.
-pub const DEFAULT_VECTOR_CACHE: usize = 128 * 1024 * 1024;
+pub const DEFAULT_VECTOR_CACHE: usize = 32 * 1024 * 1024;
 
 /// A hasher for the node ids and numbers of the vector graph's maps and
 /// sets, where hashing was a tenth of an insert's time with the standard

@@ -134,9 +134,11 @@ own data, and `grafeno compact` rebuilds a namespace's graph.
 
 Inserting vectors gets slower as the index grows: each insert searches a
 larger graph, and the file outgrows the page cache. A million vectors took
-83 minutes in E2. A larger vector cache halves the time (300 000 vectors:
-539 s with 128 MiB, 284 s with 1 GiB): set `vector_cache_mb` and write
-embeddings in large transactions when loading many.
+83 minutes in E2. A larger vector cache halved the time then (300 000 vectors:
+539 s with 128 MiB, 284 s with 1 GiB). Since inserts walk the graph with
+the quantized vectors kept in memory (`vector_search_cache_mb`), the vector
+cache no longer changes it (32 MiB, now the default, and 128 MiB load at
+the same speed); write embeddings in large transactions when loading many.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/charts/property-index-dark.svg">

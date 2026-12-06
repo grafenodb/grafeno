@@ -29,7 +29,7 @@
 //! [memory]               # caches, in MiB
 //! cache_mb = 256         # pages of the file
 //! projection_cache_mb = 256  # graphs kept for algorithms
-//! vector_cache_mb = 128  # vectors decoded while inserting
+//! vector_cache_mb = 32   # vectors decoded while inserting
 //! vector_search_cache_mb = 256  # quantized vectors kept for searches and inserts
 //!
 //! [storage]
