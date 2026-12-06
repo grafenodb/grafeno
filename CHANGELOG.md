@@ -13,7 +13,15 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.9.0 (2026-12-06)
+
+Retrieval for RAG: one embeddings model per namespace, hybrid search
+that fuses by scores by default, and faster vector walks. The HTTP API
+is still 1, the file layout and the settings of 0.8.1 are unchanged, and
+clients of 0.8 keep working. One answer changes: a hybrid `search` (or
+`db.search`) that names no `fusion` now ranks by scores weighted 0.5,
+with scores between 0 and 1; send `fusion: "rank"` for the order and
+scores of 0.8.
 
 One embeddings model per namespace. Besides `[embeddings]`, named
 providers (`[embeddings.providers.<name>]`) each take their own
