@@ -97,7 +97,7 @@ out on purpose: 100 000 answered the question for now.
 4. ~~**Filters in vector search.**~~ Done in 0144a56: ranges and sets of
    property values, in GQ, HTTP and both SDKs.
 5. ~~**Release 0.8.0.**~~ Released 2026-12-05.
-8. **Large spaces against other vector stores** (in part done). On
+8. ~~**Large spaces against other vector stores.**~~ Done. On
    100 000 vectors of 768 dimensions with the spread of real text
    embeddings, beside two dedicated vector stores, Grafeno searched fastest
    but had the lowest recall at its default `ef` (0.92 against 0.95 and
@@ -141,7 +141,26 @@ out on purpose: 100 000 answered the question for now.
    128 1.6 -> 1.2 ms. Keeping each planning thread's lists of numbers did
    not help. What is left: exact distances (comparing each new vector
    with the rest of its transaction, rescoring, choosing neighbors) and
-   redb reads of exact vectors and lists.
+   redb reads of exact vectors and lists; judged not worth the risk of
+   further changes to the graph code.
+   Recall at scale: on the synthetic vectors (each cluster spread evenly
+   over every dimension), recall@10 at the default `ef` fell to 0.82 at
+   300 000 and 0.55 at 1 000 000. Not a defect: exact walks for searches
+   or for planning, and batches of 50 or 5 000, changed nothing, and no
+   vector was unreachable; `m` 32 helped (0.94 -> 0.98 at 100 000) at
+   2.4 times the insert time. On real text embeddings (1.1 million
+   encyclopedia chunks from a 768-dimension multilingual model, 374 held
+   out as queries) recall@10 at `ef` 128 is 0.979 at 100 000, 0.979 at
+   300 000 and 0.974 at 1 000 000; 0.99 takes `ef` 200, or 300 at a
+   million. The synthetic data was much harder than real embeddings,
+   which crowd into far fewer directions. The faster store's 0.99 came
+   from searching several segments of each collection (8 graphs), more
+   work per search; the other store, one graph per collection, matched
+   Grafeno (0.956 against 0.958 at 100 000, `ef` 128). The table and how
+   to measure one's own recall (`GET /v1/{ns}/vectors/recall`) are in
+   the documentation's sizing page. Left open: `m` of a namespace's own
+   embedding graph is fixed at 16 (vector indexes on properties take
+   their own).
 6. **RAG quality on more corpora.** Hybrid search helped on the law but
    not on a guidelines document. A set of evaluation questions per corpus
    before recommending a default mode (vector or hybrid).
