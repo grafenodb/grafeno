@@ -31,6 +31,20 @@ quantized vectors a larger one no longer loads faster (100 000 and
 300 000 vectors), and the server's peak while loading fell by about
 140 MiB. Results, the HTTP API and the file layout are unchanged.
 
+Faster vector inserts, the same graph. The writer applies each planned
+insert as soon as those before it are applied, while other threads plan
+the next ones, instead of waiting for every plan; a neighbor's list no
+other insert of the transaction changed is written as planned, encoded
+by the planning thread, without being read again; distances use AVX2
+when the processor has it, with the same results bit for bit; and walks
+ask the processor for the vectors of a node's neighbors all together.
+The same writes build the same graph and searches return the same hits
+and scores as before. Loading 100 000 vectors of 768 dimensions over
+HTTP went from about 960 to 1 195 per second (the engine alone, without
+disk writes, from 1 190 to 1 590), searches at the default `ef` from
+8.0 to about 6.8 ms over HTTP, and the server's peak while loading fell
+from about 830 to 720 MB.
+
 ## 0.8.0 (2026-12-05)
 
 Several agents on one memory, a view of reads as they walk the graph, and

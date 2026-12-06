@@ -220,3 +220,50 @@ fn a_small_vector_cache_builds_the_same_graph() {
     assert!(read.check(NS).unwrap().is_ok());
     assert!(read.vector_recall(NS, 100, 64).unwrap().unwrap() >= 0.99);
 }
+
+/// Transactions that only add vectors: their plans are applied while the
+/// next ones are still being planned, and a neighbor's list no other plan
+/// of the transaction changed is written as planned, without being read
+/// again. The graph is sound, every vector finds itself, and the same
+/// writes give the same graph.
+#[test]
+fn transactions_of_new_vectors_only_build_a_sound_graph() {
+    let build = |seed: u64| {
+        let db = Grafeno::in_memory().unwrap();
+        let mut rng = Rng(seed);
+        let centers = centers(&mut rng);
+        let mut all: Vec<(NodeId, Vec<f32>)> = Vec::new();
+        for round in 0..5u64 {
+            let fresh: Vec<Vec<f32>> = (0..400).map(|_| rng.clustered(&centers)).collect();
+            let made = db
+                .write(|tx| {
+                    let mut made = Vec::new();
+                    for (n, vector) in fresh.iter().enumerate() {
+                        let id = fixed_id(seed, round * 1_000 + n as u64);
+                        tx.upsert_node(NS, id, NewNode::new("Item").embedding(vector.clone()))?;
+                        made.push((id, vector.clone()));
+                    }
+                    Ok(made)
+                })
+                .unwrap();
+            all.extend(made);
+        }
+        (db, all)
+    };
+    let (db, all) = build(0xADD);
+    let read = db.begin_read().unwrap();
+    let report = read.check(NS).unwrap();
+    assert!(report.is_ok(), "{:?}", report.problems);
+    assert_eq!(report.unreachable_vectors, 0);
+    for (id, vector) in &all {
+        assert_eq!(
+            read.search_vector_with(NS, vector, 1, 64).unwrap()[0].node,
+            *id
+        );
+    }
+    assert!(read.vector_recall(NS, 100, 64).unwrap().unwrap() >= 0.99);
+
+    let (again, _) = build(0xADD);
+    let queries = queries(0x789);
+    assert_eq!(answers(&again, &queries), answers(&db, &queries));
+}

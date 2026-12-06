@@ -422,9 +422,52 @@ fn normalize(vector: &[f32]) -> Result<Vec<f32>> {
     Ok(vector.iter().map(|value| value / norm).collect())
 }
 
+/// Distance kernels compiled twice: for any x86-64 processor, and with AVX2
+/// (eight floats per instruction instead of four) for those that have it,
+/// chosen when the program runs. Both run the same operations in the same
+/// order, so their results are identical, bit for bit: the compiler never
+/// fuses or reorders float operations on its own.
+macro_rules! kernel {
+    ($(#[$doc:meta])* $name:ident, $body:ident, $avx2:ident, $a:ident: $ta:ty, $b:ident: $tb:ty) => {
+        $(#[$doc])*
+        fn $name($a: $ta, $b: $tb) -> f32 {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has AVX2, checked just above.
+                return unsafe { $avx2($a, $b) };
+            }
+            $body($a, $b)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        fn $avx2($a: $ta, $b: $tb) -> f32 {
+            $body($a, $b)
+        }
+    };
+}
+
+kernel!(
+    /// Dot product of two vectors of the same length.
+    dot, dot_body, dot_avx2, a: &[f32], b: &[f32]
+);
+kernel!(
+    /// The squared straight-line distance of two vectors.
+    squared_l2, squared_l2_body, squared_l2_avx2, a: &[f32], b: &[f32]
+);
+kernel!(
+    /// [`dot`] against a vector stored as little-endian bytes.
+    dot_bytes, dot_bytes_body, dot_bytes_avx2, query: &[f32], bytes: &[u8]
+);
+kernel!(
+    /// [`dot`] of a query with a quantized vector, from its bytes.
+    dot_q8, dot_q8_body, dot_q8_avx2, query: &[f32], bytes: &[u8]
+);
+
 /// Dot product with eight independent sums, so that the compiler can use
 /// SIMD instructions. Both slices have the same length.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+#[inline(always)]
+fn dot_body(a: &[f32], b: &[f32]) -> f32 {
     let (a_chunks, a_rest) = a.as_chunks::<8>();
     let (b_chunks, b_rest) = b.as_chunks::<8>();
     let mut sums = [0.0f32; 8];
@@ -438,7 +481,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// The squared straight-line distance, with eight independent sums.
-fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
+#[inline(always)]
+fn squared_l2_body(a: &[f32], b: &[f32]) -> f32 {
     let (a_chunks, a_rest) = a.as_chunks::<8>();
     let (b_chunks, b_rest) = b.as_chunks::<8>();
     let mut sums = [0.0f32; 8];
@@ -499,7 +543,8 @@ fn distance_bytes(similarity: Similarity, query: &[f32], bytes: &[u8], quantized
 
 /// [`dot`] against a vector stored as little-endian bytes, without decoding
 /// it first. The sums run in the same order, so the result is identical.
-fn dot_bytes(query: &[f32], bytes: &[u8]) -> f32 {
+#[inline(always)]
+fn dot_bytes_body(query: &[f32], bytes: &[u8]) -> f32 {
     let (query_chunks, query_rest) = query.as_chunks::<8>();
     let (byte_chunks, _) = bytes.as_chunks::<32>();
     let mut sums = [0.0f32; 8];
@@ -536,7 +581,8 @@ pub(crate) fn quantize(vector: &[f32]) -> Vec<u8> {
 }
 
 /// [`dot`] of `query` with a quantized vector, from its bytes.
-fn dot_q8(query: &[f32], bytes: &[u8]) -> f32 {
+#[inline(always)]
+fn dot_q8_body(query: &[f32], bytes: &[u8]) -> f32 {
     let Some((scale, values)) = bytes.split_first_chunk::<4>() else {
         return 0.0;
     };
@@ -839,6 +885,18 @@ impl SpaceQuantized {
             .cloned()
     }
 
+    /// `f` of the kept vector of `id`, worked out under the shard's lock:
+    /// cloning the vector's `Arc` instead made every thread walking the
+    /// graph write to the counts of the same few vectors (the entry point
+    /// and the upper layers), and wait on each other.
+    fn with<R>(&self, id: u128, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.shard(id)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|bytes| f(bytes))
+    }
+
     fn put(&self, id: u128, bytes: &[u8]) {
         use std::sync::atomic::Ordering::Relaxed;
         // A map entry, the vector and its allocation, roughly.
@@ -859,6 +917,20 @@ impl Drop for SpaceQuantized {
         use std::sync::atomic::Ordering::Relaxed;
         self.used.fetch_sub(self.bytes.load(Relaxed), Relaxed);
     }
+}
+
+/// Asks the processor to load `bytes` into its cache, without waiting.
+#[inline]
+fn prefetch_bytes(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in bytes.chunks(64) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a prefetch only hints the processor; it reads nothing and
+        // never faults, and the pointer is into a live slice anyway.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
 }
 
 /// A candidate ordered by distance (smaller is closer).
@@ -946,8 +1018,10 @@ where
     fn distance_quantized(&mut self, query: &[f32], id: u128) -> Result<Option<f32>> {
         let similarity = self.similarity;
         if let Some(shared) = self.shared {
-            if let Some(bytes) = shared.get(id) {
-                return Ok(Some(distance_bytes(similarity, query, &bytes, true)));
+            if let Some(distance) =
+                shared.with(id, |bytes| distance_bytes(similarity, query, bytes, true))
+            {
+                return Ok(Some(distance));
             }
             return Ok(match self.vectors.get((self.ns, id)).map_err(storage)? {
                 Some(guard) => {
@@ -1024,6 +1098,25 @@ where
         Ok(links)
     }
 
+    /// The kept quantized vectors of `ids`, in `kept` (`None` for one not
+    /// kept), when the walk reads kept vectors; else `kept` is left empty.
+    /// Each is asked of the processor's cache as it is found, so that all
+    /// of them load while the first distances are worked out: one by one,
+    /// each distance waited for its vector to come from memory.
+    fn prefetch(&self, ids: &[u128], kept: &mut Vec<Option<Arc<[u8]>>>) {
+        kept.clear();
+        let Some(shared) = self.shared.filter(|_| self.quantized) else {
+            return;
+        };
+        for &id in ids {
+            let bytes = shared.get(id);
+            if let Some(bytes) = &bytes {
+                prefetch_bytes(bytes);
+            }
+            kept.push(bytes);
+        }
+    }
+
     /// The `ef` nodes closest to `query` on `layer`, closest first.
     fn search_layer(
         &mut self,
@@ -1056,15 +1149,28 @@ where
                 results.push(*entry);
             }
         }
+        // A candidate's neighbors not seen yet, and the kept quantized
+        // vectors of those that have one, asked for all together.
+        let mut fresh: Vec<u128> = Vec::new();
+        let mut kept: Vec<Option<Arc<[u8]>>> = Vec::new();
         while let Some(Reverse(candidate)) = candidates.pop() {
             if results.len() >= ef && results.peek().is_some_and(|worst| candidate.0 > worst.0) {
                 break;
             }
-            for &neighbor in self.links(candidate.1, layer)?.iter() {
-                if !visited.insert(neighbor) {
-                    continue;
-                }
-                let Some(distance) = self.distance(query, neighbor)? else {
+            fresh.clear();
+            fresh.extend(
+                self.links(candidate.1, layer)?
+                    .iter()
+                    .copied()
+                    .filter(|neighbor| visited.insert(*neighbor)),
+            );
+            self.prefetch(&fresh, &mut kept);
+            for (at, &neighbor) in fresh.iter().enumerate() {
+                let distance = match kept.get(at) {
+                    Some(Some(bytes)) => Some(distance_bytes(self.similarity, query, bytes, true)),
+                    _ => self.distance(query, neighbor)?,
+                };
+                let Some(distance) = distance else {
                     continue;
                 };
                 if results.len() < ef || results.peek().is_some_and(|worst| distance < worst.0) {
@@ -1364,11 +1470,12 @@ struct Plan {
     /// Per layer, its own neighbors.
     own: Vec<Vec<u128>>,
     /// Per layer, each neighbor that gains it: the neighbor's list in the
-    /// snapshot (`None` for another new vector) and its list with this one.
+    /// snapshot (`None` for another new vector), its list with this one,
+    /// and that list as stored when planning knew every number in it.
     gains: Vec<Vec<Gain>>,
 }
 
-type Gain = (u128, Option<Arc<[u128]>>, Vec<u128>);
+type Gain = (u128, Option<Arc<[u128]>>, Vec<u128>, Option<Vec<u8>>);
 
 /// The heuristic of [`Space::select`], over vectors from `vector`.
 fn select_from(
@@ -1444,6 +1551,7 @@ fn plan_and_apply(
     let new: IdMap<u128, Arc<[f32]>> = items.iter().cloned().collect();
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
+        .saturating_sub(1)
         .min(items.len())
         .max(1);
     let budget = cache.budget / threads;
@@ -1452,6 +1560,17 @@ fn plan_and_apply(
         .map_or(meta.dimension, |(_, vector)| vector.len());
     let numbers = cache.numbers.clone();
     let quantized_cache = cache.quantized.clone();
+    // The numbers the new vectors got in this transaction: planning stores
+    // the lists it plans with them.
+    let new_numbers: IdMap<u128, u32> = if meta.numbered {
+        let known = &cache.namespace(space).numbers;
+        items
+            .iter()
+            .filter_map(|(id, _)| known.get(id).map(|number| (*id, *number)))
+            .collect()
+    } else {
+        IdMap::default()
+    };
     let context = Planning {
         items,
         space,
@@ -1463,57 +1582,87 @@ fn plan_and_apply(
         new: &new,
         numbers: &numbers,
         quantized: &quantized_cache,
+        numbered: meta.numbered,
+        new_numbers: &new_numbers,
+    };
+
+    // The writer's part: each plan's lists, checked against what changed
+    // since its snapshot, written in the order of the new vectors.
+    let writing = writing_resolver(tx, cache, space, &meta)?;
+    let mut apply = Apply {
+        space,
+        similarity,
+        m,
+        numbered: meta.numbered,
+        tx,
+        resolve: writing.as_ref().map(|w| w as &dyn crate::vnumbers::Resolve),
+        vectors: tx.open_table(VECTORS).map_err(storage)?,
+        links: tx.open_table(HNSW_LINKS).map_err(storage)?,
+        meta_table: tx.open_table(VECTOR_META).map_err(storage)?,
+        cache: cache.namespace(space),
+        new: &new,
+        removed: &removed,
+        untouched: removed.is_empty(),
+        written: HashSet::default(),
     };
 
     // Each thread plans every `threads`-th vector on its own snapshot: all
-    // see the same commit, as this transaction holds the only writer.
-    let planned: Vec<Result<Vec<(usize, Plan)>>> = std::thread::scope(|scope| {
+    // see the same commit, as this transaction holds the only writer, and
+    // none sees what the writer does meanwhile. The writer applies each
+    // plan as soon as those before it are applied, while the threads plan
+    // the next ones: the same lists, in the same order, as applying them
+    // all after planning, without waiting for the last plan.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (sender, receiver) = std::sync::mpsc::channel::<Result<(usize, Plan)>>();
+    std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = (0..threads)
             .map(|first| {
-                let context = &context;
-                scope.spawn(move || -> Result<Vec<(usize, Plan)>> {
-                    let read = database.begin_read().map_err(storage)?;
-                    let vectors = read.open_table(VECTORS).map_err(storage)?;
-                    let quantized = read.open_table(VECTORS_Q8).map_err(storage)?;
-                    let links = read.open_table(HNSW_LINKS).map_err(storage)?;
-                    let snapshot_meta = {
-                        let table = read.open_table(VECTOR_META).map_err(storage)?;
-                        read_meta(&table, context.space)?
-                    };
-                    let entry = snapshot_meta.as_ref().and_then(|meta| meta.entry);
-                    let ids = match read.open_table(crate::vnumbers::VECTOR_IDS) {
-                        Ok(table) => Some(table),
-                        Err(redb::TableError::TableDoesNotExist(_)) => None,
-                        Err(error) => return Err(storage(error)),
-                    };
-                    let snapshot_resolver = match &snapshot_meta {
-                        Some(meta) if meta.numbered => Some(crate::vnumbers::Snapshot::new(
-                            context.numbers,
-                            context.space,
-                            meta.epoch,
-                            ids.as_ref(),
-                            true,
-                        )?),
-                        _ => None,
-                    };
-                    let resolve = snapshot_resolver
-                        .as_ref()
-                        .map(|r| r as &dyn crate::vnumbers::Resolve);
-                    // The snapshot is committed: its quantized vectors may
-                    // come from, and go to, what every reader keeps.
-                    let shared = snapshot_meta
-                        .as_ref()
-                        .and_then(|meta| context.quantized.space(context.space, meta));
-                    let mut local = NamespaceCache::new(budget);
-                    let mut out = Vec::new();
-                    for at in (first..context.items.len()).step_by(threads) {
-                        // Kept to the thread's share of the budget: unchecked,
-                        // each thread kept every vector and list it visited,
-                        // a large part of the graph per batch.
-                        local.trim(dimension);
-                        out.push((
-                            at,
-                            context.plan(
+                let (context, stop, sender) = (&context, &stop, sender.clone());
+                scope.spawn(move || {
+                    let planned = (|| -> Result<()> {
+                        let read = database.begin_read().map_err(storage)?;
+                        let vectors = read.open_table(VECTORS).map_err(storage)?;
+                        let quantized = read.open_table(VECTORS_Q8).map_err(storage)?;
+                        let links = read.open_table(HNSW_LINKS).map_err(storage)?;
+                        let snapshot_meta = {
+                            let table = read.open_table(VECTOR_META).map_err(storage)?;
+                            read_meta(&table, context.space)?
+                        };
+                        let entry = snapshot_meta.as_ref().and_then(|meta| meta.entry);
+                        let ids = match read.open_table(crate::vnumbers::VECTOR_IDS) {
+                            Ok(table) => Some(table),
+                            Err(redb::TableError::TableDoesNotExist(_)) => None,
+                            Err(error) => return Err(storage(error)),
+                        };
+                        let snapshot_resolver = match &snapshot_meta {
+                            Some(meta) if meta.numbered => Some(crate::vnumbers::Snapshot::new(
+                                context.numbers,
+                                context.space,
+                                meta.epoch,
+                                ids.as_ref(),
+                                true,
+                            )?),
+                            _ => None,
+                        };
+                        let resolve = snapshot_resolver
+                            .as_ref()
+                            .map(|r| r as &dyn crate::vnumbers::Resolve);
+                        // The snapshot is committed: its quantized vectors may
+                        // come from, and go to, what every reader keeps.
+                        let shared = snapshot_meta
+                            .as_ref()
+                            .and_then(|meta| context.quantized.space(context.space, meta));
+                        let mut local = NamespaceCache::new(budget);
+                        for at in (first..context.items.len()).step_by(threads) {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            // Kept to the thread's share of the budget:
+                            // unchecked, each thread kept every vector and
+                            // list it visited, a large part of the graph per
+                            // batch.
+                            local.trim(dimension);
+                            let plan = context.plan(
                                 at,
                                 entry,
                                 &vectors,
@@ -1522,61 +1671,134 @@ fn plan_and_apply(
                                 &mut local,
                                 resolve,
                                 shared.as_deref(),
-                            )?,
-                        ));
+                            )?;
+                            if sender.send(Ok((at, plan))).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = planned {
+                        let _ = sender.send(Err(error));
                     }
-                    Ok(out)
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(Error::Storage("planning a vector panicked".into())))
-            })
-            .collect()
-    });
-    let mut plans: Vec<Option<Plan>> = (0..items.len()).map(|_| None).collect();
-    for thread in planned {
-        for (at, plan) in thread? {
-            plans[at] = Some(plan);
+        drop(sender);
+
+        let mut waiting: Vec<Option<Plan>> = (0..items.len()).map(|_| None).collect();
+        let mut next = 0;
+        let mut applied = Ok(());
+        // Until every plan is applied, or a thread stops (an error, or a
+        // panic that drops its sender).
+        while next < items.len() {
+            let Ok(received) = receiver.recv() else {
+                break;
+            };
+            let step = received.and_then(|(at, plan)| {
+                waiting[at] = Some(plan);
+                while let Some(plan) = waiting.get_mut(next).and_then(Option::take) {
+                    apply.plan(plan)?;
+                    next += 1;
+                }
+                Ok(())
+            });
+            if let Err(error) = step {
+                applied = Err(error);
+                break;
+            }
         }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(receiver);
+        let mut panicked = false;
+        for handle in handles {
+            panicked |= handle.join().is_err();
+        }
+        applied?;
+        if panicked {
+            return Err(Error::Storage("planning a vector panicked".into()));
+        }
+        if next < items.len() {
+            return Err(Error::Storage(
+                "planning stopped before the last vector".into(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The writer's part of [`plan_and_apply`]: what applying the plans of one
+/// space's new vectors, in order, needs and keeps.
+struct Apply<'a, 'tx> {
+    space: &'a str,
+    similarity: Similarity,
+    m: usize,
+    numbered: bool,
+    tx: &'tx WriteTransaction,
+    resolve: Option<&'a dyn crate::vnumbers::Resolve>,
+    vectors: redb::Table<'tx, RecordKey, &'static [u8]>,
+    links: redb::Table<'tx, LinkKey, &'static [u8]>,
+    meta_table: redb::Table<'tx, &'static str, &'static [u8]>,
+    cache: &'a mut NamespaceCache,
+    new: &'a IdMap<u128, Arc<[f32]>>,
+    removed: &'a IdSet<u128>,
+    /// No removals in this transaction (they reconnect neighbors): the
+    /// space's lists were still the snapshot's when applying started.
+    untouched: bool,
+    /// The lists written so far.
+    written: HashSet<(u128, u8), IdHash>,
+}
+
+impl Apply<'_, '_> {
+    /// Whether a node a plan names still has its vector. Plans name only
+    /// new vectors (still stored: see `flush`) and vectors of the snapshot
+    /// that this transaction did not remove, and nothing has changed them
+    /// since: answered from memory, not by reading (and decoding) each
+    /// vector.
+    fn present(&self, other: u128) -> bool {
+        self.new.contains_key(&other) || !self.removed.contains(&other)
     }
 
-    // The writer's part: the lists, checked against what changed since.
-    let writing = writing_resolver(tx, cache, space, &meta)?;
-    let resolve = writing.as_ref().map(|w| w as &dyn crate::vnumbers::Resolve);
-    let vectors = tx.open_table(VECTORS).map_err(storage)?;
-    let mut links = tx.open_table(HNSW_LINKS).map_err(storage)?;
-    let mut meta_table = tx.open_table(VECTOR_META).map_err(storage)?;
-    let ns_cache = cache.namespace(space);
-    for plan in plans.into_iter().flatten() {
-        let id = plan.id;
+    /// Writes the lists of one plan, checked against what changed since its
+    /// snapshot.
+    fn plan(&mut self, mut plan: Plan) -> Result<()> {
+        let (space, m, id) = (self.space, self.m, plan.id);
         for layer in 0..=plan.level {
             let max = max_links(layer, m);
-            let mut writes: Vec<(u128, Vec<u128>)> = Vec::new();
+            // Each list to write, and its bytes when planning stored it.
+            let mut writes: Vec<(u128, Vec<u128>, Option<Vec<u8>>)> = Vec::new();
             {
+                let own_planned: Vec<u128> = plan.own[layer as usize]
+                    .iter()
+                    .copied()
+                    .filter(|other| self.present(*other))
+                    .collect();
+                let gains: Vec<(Gain, bool)> = std::mem::take(&mut plan.gains[layer as usize])
+                    .into_iter()
+                    .filter(|gain| self.present(gain.0))
+                    .map(|gain| {
+                        // A list not written since the snapshot is the one
+                        // its plan saw: no need to read it again to compare.
+                        let unchanged = gain.1.is_some()
+                            && self.untouched
+                            && !self.written.contains(&(gain.0, layer));
+                        (gain, unchanged)
+                    })
+                    .collect();
                 let mut live = Space {
                     ns: space,
-                    similarity,
-                    vectors: &vectors,
-                    links: &links,
-                    cache: Some(&mut *ns_cache),
+                    similarity: self.similarity,
+                    vectors: &self.vectors,
+                    links: &self.links,
+                    cache: Some(&mut *self.cache),
                     quantized: false,
                     shared: None,
-                    resolve,
+                    resolve: self.resolve,
                 };
                 // Its own list, with what earlier new vectors already linked
                 // to it.
                 let current = live.links(id, layer)?;
-                let mut own: Vec<u128> = Vec::new();
-                for &other in &plan.own[layer as usize] {
-                    if live.vector(other)?.is_some() {
-                        own.push(other);
-                    }
-                }
+                let mut own = own_planned;
                 if !current.is_empty() {
                     for &other in current.iter() {
                         if !own.contains(&other) {
@@ -1587,52 +1809,71 @@ fn plan_and_apply(
                         own = live.prune(id, &own, max)?;
                     }
                 }
-                writes.push((id, own));
+                writes.push((id, own, None));
                 // Each neighbor that gains it: the planned list when the
                 // neighbor's list is still the snapshot's, else worked out
                 // again from its list as it is now.
-                for (neighbor, snapshot, planned) in &plan.gains[layer as usize] {
-                    if live.vector(*neighbor)?.is_none() {
+                for ((neighbor, snapshot, planned, stored), unchanged) in gains {
+                    if unchanged {
+                        writes.push((neighbor, planned, stored));
                         continue;
                     }
-                    let current = live.links(*neighbor, layer)?;
+                    let current = live.links(neighbor, layer)?;
                     let list = match snapshot {
-                        Some(snapshot) if *snapshot == current => planned.clone(),
+                        Some(snapshot) if snapshot == current => planned,
                         _ => {
                             let mut list = current.to_vec();
                             if !list.contains(&id) {
                                 list.push(id);
                             }
                             if list.len() > max {
-                                list = live.prune(*neighbor, &list, max)?;
+                                list = live.prune(neighbor, &list, max)?;
                             }
                             list
                         }
                     };
-                    writes.push((*neighbor, list));
+                    writes.push((neighbor, list, None));
                 }
             }
-            for (node, list) in writes {
-                let bytes = stored_list(tx, space, meta.numbered, &list, &mut ns_cache.numbers)?;
-                links
+            for (node, list, stored) in writes {
+                let bytes = match stored {
+                    Some(bytes) => {
+                        // Learned, as reading the list would have taught
+                        // them: a later change to it stores them again.
+                        let numbers = crate::vnumbers::numbers_of(&bytes);
+                        for (node, number) in list.iter().zip(numbers) {
+                            self.cache.numbers.entry(*node).or_insert(number);
+                        }
+                        bytes
+                    }
+                    None => stored_list(
+                        self.tx,
+                        space,
+                        self.numbered,
+                        &list,
+                        &mut self.cache.numbers,
+                    )?,
+                };
+                self.links
                     .insert((space, node, layer), bytes.as_slice())
                     .map_err(storage)?;
-                ns_cache.links.insert((node, layer), list.into());
+                self.cache.links.insert((node, layer), list.into());
+                self.written.insert((node, layer));
             }
         }
-        let mut meta = read_meta(&meta_table, space)?
+        let mut meta = read_meta(&self.meta_table, space)?
             .ok_or_else(|| Error::Storage(format!("vector metadata missing for {space:?}")))?;
         if meta
             .entry
             .is_none_or(|entry| plan.level > level_of(entry, meta.levels()))
         {
             meta.entry = Some(NodeId::from_u128(id));
-            meta_table
+            self.meta_table
                 .insert(space, encode(&meta)?.as_slice())
                 .map_err(storage)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// What planning the new vectors of one space shares.
@@ -1650,6 +1891,10 @@ struct Planning<'a> {
     numbers: &'a crate::vnumbers::Cache,
     /// Quantized vectors kept for every reader.
     quantized: &'a QuantizedCache,
+    /// The space stores its lists by number, and the numbers of the new
+    /// vectors.
+    numbered: bool,
+    new_numbers: &'a IdMap<u128, u32>,
 }
 
 impl Planning<'_> {
@@ -1749,7 +1994,7 @@ impl Planning<'_> {
             let mut layer_gains = Vec::with_capacity(chosen.len());
             for &neighbor in &chosen {
                 if self.new.contains_key(&neighbor) {
-                    layer_gains.push((neighbor, None, Vec::new()));
+                    layer_gains.push((neighbor, None, Vec::new(), None));
                     continue;
                 }
                 let before = snapshot.links(neighbor, layer)?;
@@ -1760,7 +2005,8 @@ impl Planning<'_> {
                         self.vector(&mut snapshot, other)
                     })?;
                 }
-                layer_gains.push((neighbor, Some(before), list));
+                let stored = self.stored(&list, snapshot.cache.as_deref());
+                layer_gains.push((neighbor, Some(before), list, stored));
             }
             own.push(chosen);
             gains.push(layer_gains);
@@ -1771,6 +2017,20 @@ impl Planning<'_> {
             own,
             gains,
         })
+    }
+
+    /// `list` as stored, when the numbers of all its nodes are known: read
+    /// from the snapshot's lists (`local`) or given to new vectors.
+    fn stored(&self, list: &[u128], local: Option<&NamespaceCache>) -> Option<Vec<u8>> {
+        if !self.numbered {
+            return None;
+        }
+        let local = local?;
+        let mut numbers = Vec::with_capacity(list.len());
+        for id in list {
+            numbers.push(*local.numbers.get(id).or_else(|| self.new_numbers.get(id))?);
+        }
+        Some(crate::vnumbers::list_bytes(&numbers))
     }
 
     /// A vector as the transaction has it: a new one, none for one it
@@ -2525,6 +2785,61 @@ mod quantization_tests {
         let q = quantize(&[0.6, -0.8]);
         assert_eq!(q[4] as i8, 95);
         assert_eq!(q[5] as i8, -127);
+    }
+
+    #[test]
+    fn every_kernel_gives_the_same_bits_on_every_processor() {
+        let mut state = 11u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 2_000_000) as f32 / 1_000_000.0 - 1.0
+        };
+        for dimension in [1, 7, 8, 13, 64, 383, 768, 1536] {
+            let a: Vec<f32> = (0..dimension).map(|_| next()).collect();
+            let b: Vec<f32> = (0..dimension).map(|_| next()).collect();
+            let bytes = vector_bytes(&b);
+            let q = quantize(&b);
+            let pairs = [
+                (dot(&a, &b), dot_body(&a, &b)),
+                (squared_l2(&a, &b), squared_l2_body(&a, &b)),
+                (dot_bytes(&a, &bytes), dot_body(&a, &b)),
+                (dot_q8(&a, &q), dot_q8_body(&a, &q)),
+            ];
+            for (at, (chosen, portable)) in pairs.into_iter().enumerate() {
+                assert_eq!(
+                    chosen.to_bits(),
+                    portable.to_bits(),
+                    "kernel {at}, dimension {dimension}"
+                );
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has AVX2, checked just above.
+                let wide = unsafe {
+                    [
+                        dot_avx2(&a, &b),
+                        squared_l2_avx2(&a, &b),
+                        dot_bytes_avx2(&a, &bytes),
+                        dot_q8_avx2(&a, &q),
+                    ]
+                };
+                let portable = [
+                    dot_body(&a, &b),
+                    squared_l2_body(&a, &b),
+                    dot_bytes_body(&a, &bytes),
+                    dot_q8_body(&a, &q),
+                ];
+                for (at, (wide, portable)) in wide.into_iter().zip(portable).enumerate() {
+                    assert_eq!(
+                        wide.to_bits(),
+                        portable.to_bits(),
+                        "kernel {at}, dimension {dimension}"
+                    );
+                }
+            }
+        }
     }
 }
 

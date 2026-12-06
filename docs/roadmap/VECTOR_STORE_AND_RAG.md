@@ -117,8 +117,22 @@ out on purpose: 100 000 answered the question for now.
    peak. One 768-dimension vector of 3 072 bytes per 4 KiB page leaves a
    quarter of the `vectors` table empty; packing them needs another file
    layout, judged not worth it (about 18% of the file at 100 000 vectors,
-   for a new layout and its migration). Left: inserts (still slower than
-   the others).
+   for a new layout and its migration). Then inserts, profiled again:
+   eight planning threads, then the writer applying every plan alone (29%
+   of the time), most of it reading back neighbor lists only to find them
+   unchanged. Done: the writer applies plans as they arrive, in order,
+   while the threads plan the next ones; lists no other insert of the
+   transaction changed are written as planned, encoded by the planning
+   thread; AVX2 distances when the processor has them (same bits); walks
+   prefetch the vectors of a node's neighbors together. The same writes
+   build the same graph (compared list by list). Over HTTP, 100 000
+   vectors: 960 -> 1 195 per second against 2 385 for the faster store in
+   the same session, search p50 8.0 -> 6.8 ms, peak 830 -> 720 MB. The
+   engine alone without disk writes: 1 190 -> 1 590 per second. What is
+   left is the walk itself (looking vectors up by node id in a hash map
+   and the cache misses that brings) and redb reads of exact vectors and
+   lists; going further means walking the graph by vector number over a
+   contiguous array, a larger change.
 6. **RAG quality on more corpora.** Hybrid search helped on the law but
    not on a guidelines document. A set of evaluation questions per corpus
    before recommending a default mode (vector or hybrid).
