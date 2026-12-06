@@ -6,6 +6,9 @@
 //! cargo run --release -p grafeno --example vector_file_bench -- <data.f32> <queries.f32> <dimension> [db path]
 //! ```
 //!
+//! `BATCH` sets the vectors per transaction (500) and `EFS` the `ef` values
+//! measured (`32,64,100,128,200`).
+//!
 //! Each file holds little-endian f32 vectors back to back. Without a db
 //! path the database is in memory; with one it is a file (removed first).
 
@@ -132,7 +135,12 @@ fn main() {
 
     let read = db.begin_read().unwrap();
     println!("\n  ef   recall@10   p50 ms   p95 ms");
-    for ef in [32, 64, 100, 128, 200] {
+    // `EFS`: the `ef` values to measure, separated by commas.
+    let efs: Vec<usize> = std::env::var("EFS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|e| e.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![32, 64, 100, 128, 200]);
+    for ef in efs {
         for query in tests.iter().take(50) {
             read.search_vector_with(NS, query, 10, ef).unwrap();
         }
