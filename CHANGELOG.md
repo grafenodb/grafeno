@@ -13,7 +13,20 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.8.1 (2026-12-06)
+
+Faster vector search and inserts on large spaces, and less memory while
+loading. Searches keep the quantized vectors they read in memory, use
+128 candidates by default (recall@10 0.96 instead of 0.92 on 100 000
+vectors of 768 dimensions), and inserts apply their plans while the next
+ones are planned: each step measured on its own below, inserts went from
+795 to about 1 100 per second, then about a quarter faster again over
+HTTP. The HTTP API is still 1, the file layout is unchanged and clients
+of 0.8.0 keep working. In a cluster, upgrade every member: until then a
+member of 0.8.0 builds its vector graphs a little differently from one
+of 0.8.1, so a vector search may find slightly different neighbors
+depending on the member that answers (nothing is lost; graphs built
+before keep working as they are).
 
 Vector search and inserts on large spaces. Searches and inserts keep the
 quantized vectors they read in memory between transactions
