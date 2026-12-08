@@ -893,6 +893,7 @@ pub fn undo_summary(tx: &mut WriteTx, ns: &str, summary: NodeId) -> Result<Undon
         .copied()
         .filter(|id| !archived.contains(id))
         .collect();
+    crate::engram::release(tx, ns, summary)?;
     tx.delete_node(ns, summary)?;
     Ok(UndoneSummary {
         restored,

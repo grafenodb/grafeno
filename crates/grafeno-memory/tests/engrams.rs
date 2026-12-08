@@ -6,7 +6,7 @@ use grafeno_memory::archive;
 use grafeno_memory::engram::{
     CompleteOptions, Dynamics, ENGRAM, LearnOptions, MEMBER, NewEngram, Origin, PAIRS,
     STATED_STRENGTH, WeakOptions, Weakness, activate, complete, create_engram, dissolve,
-    engrams_of, learn, prune_pairs, weak_engrams,
+    engrams_of, learn, overlapping_engrams, prune_pairs, weak_engrams,
 };
 
 const NS: &str = "engrams";
@@ -508,4 +508,46 @@ fn stale_pair_counts_are_pruned() {
         .write(|tx| prune_pairs(tx, NS, at(100), half_life, &next, 1))
         .unwrap();
     assert_eq!((deleted, next), (1, None));
+}
+
+#[test]
+fn engrams_that_hold_mostly_the_same_members_are_reported() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 6);
+    let dynamics = Dynamics::default();
+    let (big, near, apart) = db
+        .write(|tx| {
+            let big = create_engram(
+                tx,
+                NS,
+                NewEngram::stated(ids[..5].to_vec()),
+                at(0),
+                &dynamics,
+            )?;
+            let near = create_engram(
+                tx,
+                NS,
+                NewEngram::stated(ids[..4].to_vec()),
+                at(0),
+                &dynamics,
+            )?;
+            let apart = create_engram(
+                tx,
+                NS,
+                NewEngram::stated(vec![ids[4], ids[5]]),
+                at(0),
+                &dynamics,
+            )?;
+            Ok((big.engram.id, near.engram.id, apart.engram.id))
+        })
+        .unwrap();
+    let read = db.begin_read().unwrap();
+    let found = overlapping_engrams(&read, NS, at(0), &dynamics, 0.8, 10).unwrap();
+    assert_eq!(found.len(), 1);
+    let pair = [found[0].a.id, found[0].b.id];
+    assert!(pair.contains(&big) && pair.contains(&near));
+    assert!((found[0].overlap - 1.0).abs() < 1e-6);
+    // {4, 5} shares one of two members with the big one: half.
+    let loose = overlapping_engrams(&read, NS, at(0), &dynamics, 0.5, 10).unwrap();
+    assert!(loose.iter().any(|o| o.a.id == apart || o.b.id == apart));
 }

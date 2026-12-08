@@ -870,6 +870,7 @@ fn namespace_actions(method: &str, rest: &[&str]) -> &'static [Act] {
             | ["query", "part"]
             | ["match"]
             | ["hyperedges", "find"]
+            | ["engrams", "complete"]
             // A memory tool: the handler checks a writing one more.
             | ["tools", _],
         ) => READ,
@@ -882,7 +883,7 @@ fn namespace_actions(method: &str, rest: &[&str]) -> &'static [Act] {
         ) => &[Act::Retract],
         (
             "POST",
-            ["nodes"] | ["edges"] | ["hyperedges"] | ["ingest"] | ["extract"]
+            ["nodes"] | ["edges"] | ["hyperedges"] | ["engrams"] | ["ingest"] | ["extract"]
             | ["nodes", _, "mentions"],
         ) => &[Act::Create],
         ("DELETE", _) => &[Act::Delete],

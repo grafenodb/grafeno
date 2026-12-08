@@ -100,3 +100,157 @@ async fn touches_learn_nothing_unless_together_and_learning_is_on() {
     let status = touch(&app, json!({ "ids": [ids[0]], "togther": true })).await;
     assert!(status.is_client_error());
 }
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    use http_body_util::BodyExt;
+    let request = Request::builder().method(method).uri(uri);
+    let request = match body {
+        Some(body) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+#[tokio::test]
+async fn engrams_are_stated_read_completed_and_dissolved_over_http() {
+    let (app, _db, ids) = setup(Settings::default());
+    let uri = format!("/v1/{NS}/engrams");
+    let members = json!([ids[0], ids[1], ids[2]]);
+    let (status, written) = call(
+        &app,
+        "POST",
+        &uri,
+        Some(json!({ "members": members, "reason": "one incident" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{written}");
+    assert_eq!(written["created"], true);
+    let engram = written["engram"]["id"].as_str().unwrap().to_owned();
+    // Stated again: activated, not repeated.
+    let (status, again) = call(&app, "POST", &uri, Some(json!({ "members": members }))).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["engram"]["activations"], 2);
+
+    let (status, of) = call(&app, "GET", &format!("{uri}?node={}", ids[1]), None).await;
+    assert_eq!(status, StatusCode::OK, "{of}");
+    assert_eq!(of.as_array().unwrap().len(), 1);
+    assert_eq!(of[0]["reason"], "one incident");
+
+    let (status, completed) = call(
+        &app,
+        "POST",
+        &format!("{uri}/complete"),
+        Some(json!({ "nodes": [ids[0]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed.as_array().unwrap().len(), 2);
+
+    let (status, weak) = call(&app, "GET", &format!("{uri}/weak"), None).await;
+    assert_eq!(status, StatusCode::OK, "{weak}");
+    assert!(weak["weak"].as_array().unwrap().is_empty());
+    assert!(weak["overlapping"].as_array().unwrap().is_empty());
+
+    let (status, refused) = call(&app, "POST", &uri, Some(json!({ "members": [ids[0]] }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    let (status, _) = call(&app, "DELETE", &format!("{uri}/{engram}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, "DELETE", &format!("{uri}/{engram}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn recall_and_context_follow_engrams_when_asked() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let (incident, runbook) = db
+        .write(|tx| {
+            let incident = tx.create_node(NS, NewNode::new("Experience").text("Orion outage"))?;
+            let runbook = tx.create_node(
+                NS,
+                NewNode::new("Document").text("Runbook basalt: drain the queue"),
+            )?;
+            Ok((incident, runbook))
+        })
+        .unwrap();
+    let app = router(AppState::new(db.clone(), None));
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/v1/{NS}/engrams"),
+        Some(json!({ "members": [incident, runbook], "strength": 0.9 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let ids = |results: &Value| -> Vec<String> {
+        results
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["node"]["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let recall = format!("/v1/{NS}/recall");
+    let (_, plain) = call(&app, "POST", &recall, Some(json!({ "text": "orion" }))).await;
+    assert!(!ids(&plain).contains(&runbook.to_string()));
+    let (status, followed) = call(
+        &app,
+        "POST",
+        &recall,
+        Some(json!({ "text": "orion", "engrams": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{followed}");
+    assert_eq!(
+        ids(&followed),
+        vec![incident.to_string(), runbook.to_string()]
+    );
+    assert!(
+        followed[1]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "engram")
+    );
+    // Weaker than asked: not followed.
+    let (_, strict) = call(
+        &app,
+        "POST",
+        &recall,
+        Some(json!({ "text": "orion", "engrams": { "min_strength": 0.95 } })),
+    )
+    .await;
+    assert!(!ids(&strict).contains(&runbook.to_string()));
+    let (status, _) = call(
+        &app,
+        "POST",
+        &recall,
+        Some(json!({ "text": "orion", "engrams": { "min_strength": 2 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, context) = call(
+        &app,
+        "POST",
+        &format!("/v1/{NS}/context"),
+        Some(json!({ "text": "orion", "engrams": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{context}");
+    assert!(
+        context["rendered"].as_str().unwrap().contains("basalt"),
+        "{context}"
+    );
+}

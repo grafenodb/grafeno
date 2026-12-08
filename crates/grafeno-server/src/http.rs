@@ -836,6 +836,10 @@ pub fn router_with(state: AppState, options: &Options) -> Router {
             get(list_hyperedges).post(create_hyperedge),
         )
         .route("/{ns}/hyperedges/find", post(find_hyperedges))
+        .route("/{ns}/engrams", get(list_engrams).post(create_engram))
+        .route("/{ns}/engrams/complete", post(complete_engrams))
+        .route("/{ns}/engrams/weak", get(weak_engrams))
+        .route("/{ns}/engrams/{id}", axum::routing::delete(dissolve_engram))
         .route(
             "/{ns}/hyperedges/{id}",
             get(get_hyperedge)
@@ -2119,7 +2123,11 @@ async fn delete_node(
             )));
         }
     };
-    write(&state, move |tx| tx.delete_node_with(&ns, id, policy)).await?;
+    write(&state, move |tx| {
+        grafeno_memory::engram::release(tx, &ns, id)?;
+        tx.delete_node_with(&ns, id, policy)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2848,7 +2856,11 @@ async fn recall_handler(
     Body(mut input): Body<RecallInput>,
 ) -> ApiResult<Json<Vec<grafeno_memory::Recalled>>> {
     embed_question(&state, &ns, &mut input).await;
-    let query = input.resolve()?;
+    let mut query = input.resolve()?;
+    query.engrams = match &input.engrams {
+        Some(setting) => setting.resolve(&state.engrams)?,
+        None => None,
+    };
     let touch = input.touch;
     // Recording accesses changes the memory: it needs the right to, as
     // the `touch` route does.
@@ -2883,7 +2895,11 @@ async fn context_handler(
     Body(mut input): Body<ContextInput>,
 ) -> ApiResult<Json<grafeno_memory::Context>> {
     embed_question(&state, &ns, &mut input.query).await;
-    let (query, options) = input.resolve()?;
+    let (mut query, options) = input.resolve()?;
+    query.engrams = match &input.query.engrams {
+        Some(setting) => setting.resolve(&state.engrams)?,
+        None => None,
+    };
     let touch = input.query.touch;
     if touch {
         require_all(&ns, &[grafeno::Act::Update])?;
@@ -3178,7 +3194,9 @@ fn apply_op(
         }
         BatchOp::DeleteNode { id, hyperedges } => {
             let policy = on_hyperedges(hyperedges.as_deref())?;
-            tx.delete_node_with(ns, resolve_node_ref(&id, refs)?, policy)?;
+            let node = resolve_node_ref(&id, refs)?;
+            grafeno_memory::engram::release(tx, ns, node)?;
+            tx.delete_node_with(ns, node, policy)?;
             json!({})
         }
         BatchOp::CreateEdge { edge } => {
@@ -5981,11 +5999,184 @@ async fn touch(
         let now = Timestamp::now();
         tx.touch(&ns, &input.ids, now)?;
         if let Some(options) = &learn {
-            grafeno_memory::engram::learn(tx, &ns, &input.ids, now, options)?;
+            learn_from(tx, &ns, &input.ids, now, options)?;
         }
         Ok(())
     })
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Pairs pruned along with each use, from the used memories' own keys on:
+/// stale counts go a few at a time, wherever memories are used.
+const PRUNE_ALONG: usize = 16;
+
+/// Learns from memories used together, and prunes a few stale pair
+/// counts near them (`[engrams] learn`).
+pub fn learn_from(
+    tx: &mut WriteTx,
+    ns: &str,
+    ids: &[NodeId],
+    now: Timestamp,
+    options: &grafeno_memory::engram::LearnOptions,
+) -> grafeno::Result<grafeno_memory::engram::Learned> {
+    let learned = grafeno_memory::engram::learn(tx, ns, ids, now, options)?;
+    if let Some(first) = ids.iter().min() {
+        grafeno_memory::engram::prune_pairs(
+            tx,
+            ns,
+            now,
+            options.dynamics.half_life_secs,
+            &first.to_string(),
+            PRUNE_ALONG,
+        )?;
+    }
+    Ok(learned)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngramsParams {
+    node: String,
+}
+
+/// A node's engrams, strongest first (`GET /v1/{ns}/engrams?node=`).
+async fn list_engrams(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Params(params): Params<EngramsParams>,
+) -> ApiResult<Json<Vec<grafeno_memory::engram::Engram>>> {
+    let node = parse_id(&params.node)?;
+    let dynamics = state.engrams.learning.dynamics;
+    let found = blocking(&state, move |db| {
+        let read = db.begin_read()?;
+        grafeno_memory::engram::engrams_of(&read, &ns, node, Timestamp::now(), &dynamics)
+    })
+    .await?;
+    Ok(Json(found))
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngramInput {
+    members: Vec<NodeId>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    strength: Option<f32>,
+}
+
+/// States an engram, or activates the one with exactly these members.
+async fn create_engram(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Body(input): Body<EngramInput>,
+) -> ApiResult<(StatusCode, Json<grafeno_memory::engram::Written>)> {
+    let dynamics = state.engrams.learning.dynamics;
+    let written = write(&state, move |tx| {
+        let mut new = grafeno_memory::engram::NewEngram::stated(input.members.clone());
+        if let Some(reason) = &input.reason {
+            new = new.reason(reason.clone());
+        }
+        if let Some(strength) = input.strength {
+            new = new.strength(strength);
+        }
+        grafeno_memory::engram::create_engram(tx, &ns, new, Timestamp::now(), &dynamics)
+    })
+    .await?;
+    let status = if written.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(written)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteInput {
+    nodes: Vec<NodeId>,
+    #[serde(default)]
+    min_strength: Option<f32>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// The rest of the engrams some nodes share (`POST /v1/{ns}/engrams/complete`).
+async fn complete_engrams(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Body(input): Body<CompleteInput>,
+) -> ApiResult<Json<Vec<grafeno_memory::engram::Completed>>> {
+    if input.nodes.is_empty() {
+        return Err(Error::Invalid("name at least one node".into()).into());
+    }
+    let options = grafeno_memory::engram::CompleteOptions {
+        now: Timestamp::now(),
+        dynamics: state.engrams.learning.dynamics,
+        min_strength: input.min_strength.unwrap_or(0.0),
+        limit: input.limit.unwrap_or(20).min(1_000),
+    };
+    let found = blocking(&state, move |db| {
+        let read = db.begin_read()?;
+        grafeno_memory::engram::complete(&read, &ns, &input.nodes, &options)
+    })
+    .await?;
+    Ok(Json(found))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeakEngramsParams {
+    threshold: Option<f32>,
+    limit: Option<usize>,
+}
+
+/// Engrams that faded or lost their members, and engrams that overlap
+/// (`GET /v1/{ns}/engrams/weak`). Nothing is changed.
+async fn weak_engrams(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Params(params): Params<WeakEngramsParams>,
+) -> ApiResult<Json<Value>> {
+    let dynamics = state.engrams.learning.dynamics;
+    let limit = params.limit.unwrap_or(100).min(1_000);
+    let threshold = params.threshold.unwrap_or(0.05);
+    let (weak, overlapping) = blocking(&state, move |db| {
+        let read = db.begin_read()?;
+        let now = Timestamp::now();
+        let weak = grafeno_memory::engram::weak_engrams(
+            &read,
+            &ns,
+            &grafeno_memory::engram::WeakOptions {
+                now,
+                dynamics,
+                threshold,
+                limit,
+            },
+        )?;
+        let overlapping =
+            grafeno_memory::engram::overlapping_engrams(&read, &ns, now, &dynamics, 0.8, limit)?;
+        Ok((weak, overlapping))
+    })
+    .await?;
+    Ok(Json(json!({ "weak": weak, "overlapping": overlapping })))
+}
+
+/// Deletes an engram (`DELETE /v1/{ns}/engrams/{id}`); a hyperedge that is
+/// not an engram is not found here.
+async fn dissolve_engram(
+    State(state): State<AppState>,
+    Path((ns, id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let id = parse_hyperedge_id(&id)?;
+    let dissolved = write(&state, move |tx| {
+        grafeno_memory::engram::dissolve(tx, &ns, &[id])
+    })
+    .await?;
+    if dissolved == 0 {
+        return Err(Error::HyperEdgeNotFound(id).into());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6169,6 +6360,7 @@ fn tool_server(state: &AppState, ns: &str, run: bool) -> ApiResult<crate::mcp::M
     let server = crate::mcp::McpServer::shared(state.db.clone(), ns.to_owned())
         .with_access(access)
         .with_collaboration(state.collaboration.clone())
+        .with_engrams(state.engrams)
         .with_profiles(crate::mcp::Profiles::ALL);
     Ok(match state.writer.cluster() {
         Some(node) => server.with_cluster(node.clone()),

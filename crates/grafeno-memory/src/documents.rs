@@ -455,6 +455,7 @@ fn ingest_document_now(tx: &mut WriteTx, ns: &str, new: NewDocument) -> Result<I
             let parts =
                 tx.neighbor_ids(ns, id, Direction::Out, &EdgeFilter::any().label(HAS_PART))?;
             for (_, part) in parts {
+                crate::engram::release(tx, ns, part)?;
                 tx.delete_node(ns, part)?;
                 replaced += 1;
             }

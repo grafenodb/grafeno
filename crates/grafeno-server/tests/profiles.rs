@@ -61,7 +61,7 @@ fn profiles_combine_and_the_default_listing_is_unchanged() {
     let collab = Arc::new(Collaboration::default());
     let default = McpServer::shared(db.clone(), NS.into()).with_collaboration(collab.clone());
     let memory = names(&default);
-    assert_eq!(memory.len(), 39, "the 39 memory tools, as before");
+    assert_eq!(memory.len(), 43, "the 43 memory tools");
     assert!(
         !memory
             .iter()

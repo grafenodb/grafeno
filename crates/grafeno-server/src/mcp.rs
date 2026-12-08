@@ -23,6 +23,7 @@ use crate::api::{TimeInput, parse_id};
 
 /// Supported protocol versions, newest first.
 mod collab_tools;
+mod engram_tools;
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -60,6 +61,9 @@ pub struct McpServer {
     /// On a cluster, the member whose leader runs the writes: a write goes
     /// through the cluster's log, so every member applies it.
     cluster: Option<std::sync::Arc<grafeno_cluster::Node>>,
+    /// Engrams (`[engrams]`): whether `used_together` learns, and the
+    /// strength recall follows.
+    engrams: crate::engrams::Settings,
 }
 
 /// Which groups of tools a server offers, so that an agent is not sent the
@@ -111,6 +115,7 @@ pub const CORE: &[&str] = &[
     "palace_enter",
     "palace_anchor",
     "relate_group",
+    "used_together",
 ];
 
 /// The memory tools of the `admin` profile.
@@ -129,6 +134,7 @@ pub const ADMIN: &[&str] = &[
     "timeline",
     "forget_group",
     "palace_review",
+    "engram_dissolve",
 ];
 
 /// The collaboration tools of the `worker` profile.
@@ -298,6 +304,9 @@ const WRITING_TOOLS: &[&str] = &[
     "palace_create",
     "palace_create_room",
     "palace_anchor",
+    "used_together",
+    "engram_create",
+    "engram_dissolve",
 ];
 
 /// Serves MCP on stdin and stdout until stdin closes.
@@ -314,9 +323,21 @@ pub fn run_shared(
     access: McpAccess,
     profiles: Profiles,
 ) -> io::Result<()> {
+    run_shared_with(db, namespace, access, profiles, Default::default())
+}
+
+/// [`run_shared`] with engrams' settings (`grafeno mcp --learn-engrams`).
+pub fn run_shared_with(
+    db: std::sync::Arc<Grafeno>,
+    namespace: String,
+    access: McpAccess,
+    profiles: Profiles,
+    engrams: crate::engrams::Settings,
+) -> io::Result<()> {
     let server = McpServer::shared(db, namespace)
         .with_access(access)
-        .with_profiles(profiles);
+        .with_profiles(profiles)
+        .with_engrams(engrams);
     eprintln!(
         "grafeno MCP server ready (namespace {:?}{}{})",
         server.namespace,
@@ -433,6 +454,7 @@ impl McpServer {
             profiles: Profiles::MEMORY,
             collab: std::sync::Arc::default(),
             cluster: None,
+            engrams: crate::engrams::Settings::default(),
         }
     }
 
@@ -455,6 +477,7 @@ impl McpServer {
             profiles: Profiles::MEMORY,
             collab: std::sync::Arc::default(),
             cluster: None,
+            engrams: crate::engrams::Settings::default(),
         })
     }
 
@@ -497,6 +520,12 @@ impl McpServer {
         collab: std::sync::Arc<crate::collaboration::Collaboration>,
     ) -> Self {
         self.collab = collab;
+        self
+    }
+
+    /// Engrams' settings (`[engrams]`): the HTTP API's, or `--learn-engrams`.
+    pub fn with_engrams(mut self, settings: crate::engrams::Settings) -> Self {
+        self.engrams = settings;
         self
     }
 
@@ -713,6 +742,10 @@ impl McpServer {
             "palace_enter" => self.palace_enter(arguments),
             "palace_review" => self.palace_review(arguments),
             "palace_reflect" => self.palace_reflect(arguments),
+            "used_together" => self.used_together(arguments),
+            "engram_create" => self.engram_create(arguments),
+            "engrams" => self.engrams(arguments),
+            "engram_dissolve" => self.engram_dissolve(arguments),
             "batch" => self.batch(arguments),
             name if collab_tools::TOOLS.contains(&name) => self.collab_tool(name, arguments),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
@@ -1010,6 +1043,7 @@ impl McpServer {
         let args: QueryArgs = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
         let mut query = args.query(10)?;
+        query.engrams = self.engram_recall(&args)?;
         let read = self.db.begin_read().map_err(describe)?;
         query.within = args.within(&read, ns)?;
         let results: Vec<_> = recall(&read, ns, &query)
@@ -1087,6 +1121,17 @@ impl McpServer {
         Ok(ToolOutput::Json(json!({ "results": out })))
     }
 
+    /// The engram completion a `recall` or `context` asks for.
+    fn engram_recall(
+        &self,
+        args: &QueryArgs,
+    ) -> Result<Option<grafeno_memory::EngramRecall>, String> {
+        match &args.engrams {
+            Some(setting) => setting.resolve(&self.engrams).map_err(describe),
+            None => Ok(None),
+        }
+    }
+
     /// Records an access to recalled nodes, which slows their decay.
     fn touch(&self, ns: &str, ids: &[NodeId]) -> Result<(), String> {
         // A read-only agent leaves no trace, accesses included.
@@ -1102,6 +1147,7 @@ impl McpServer {
         let args: QueryArgs = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
         let mut query = args.query(20)?;
+        query.engrams = self.engram_recall(&args)?;
         let mut options = ContextOptions::with_budget(args.budget.unwrap_or(1_500));
         // Community summaries that match go first, as an overview.
         options.communities = 3;
@@ -1550,7 +1596,11 @@ impl McpServer {
         let mode = args.mode.as_deref();
         let done = match (is_node, is_edge, mode) {
             (true, _, None | Some("delete")) => {
-                self.write(|tx| tx.delete_node(ns, id)).map_err(describe)?;
+                self.write(|tx| {
+                    grafeno_memory::engram::release(tx, ns, id)?;
+                    tx.delete_node(ns, id)
+                })
+                .map_err(describe)?;
                 "deleted node and its edges"
             }
             (true, _, Some(other)) => {
@@ -2307,6 +2357,8 @@ impl McpServer {
             });
         }
 
+        let engrams = self.engram_health(&read, ns, limit)?;
+
         // Older memories a newer one may have overtaken: for the agent to
         // judge, with feedback "obsolete" or a summary.
         let superseded = grafeno_memory::superseded(
@@ -2356,11 +2408,13 @@ impl McpServer {
                 .collect::<Vec<_>>(),
             "weak": weak,
             "consolidation": consolidation,
+            "engrams": engrams,
             "hint": "Merge true duplicates with `merge`; relate different ones with \
                 distinct_from. Summarize each consolidation group with `consolidate`. Weak \
                 memories can be left alone, made more important with `update`, or deleted \
                 with `forget`. A superseded older memory, if the newer one replaces it, is \
-                archived with `feedback` \"obsolete\".",
+                archived with `feedback` \"obsolete\". Weak or overlapping engrams can be \
+                deleted with `engram_dissolve`.",
         })))
     }
 
@@ -3738,6 +3792,9 @@ struct QueryArgs {
     /// Relations from the palace's memories that still count as in it.
     #[serde(default)]
     around: Option<usize>,
+    /// Follow engrams: `true`, or `{seeds, min_strength, max_members}`.
+    #[serde(default)]
+    engrams: Option<crate::api::EngramsSetting>,
     #[serde(default)]
     namespace: Option<String>,
 }
@@ -3979,6 +4036,7 @@ fn tools() -> Value {
                     "palace": { "type": "string", "description": "Stay in this palace (its name or id): only the memories anchored in it, and what is `around` them. Meaning (`embedding`) still counts." },
                     "room": { "type": "string", "description": "Stay in this room: its id, its name with `palace`, or \"palace/room\"." },
                     "around": { "type": "integer", "minimum": 0, "description": "Relations from the palace's memories that still count as in it (1 by default, 0 for the anchored memories alone)." },
+                    "engrams": { "description": "Follow engrams (groups of memories used together): true brings each best match's fellow members right after it; or {min_strength, max_members, seeds}. Default: off.", "anyOf": [{ "type": "boolean" }, { "type": "object", "properties": { "min_strength": { "type": "number", "minimum": 0, "maximum": 1 }, "max_members": { "type": "integer", "minimum": 0 }, "seeds": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }] },
                     "namespace": namespace
                 },
                 "required": ["query"]
@@ -4007,6 +4065,7 @@ fn tools() -> Value {
                     "versions": { "type": "boolean", "description": "Answer {text, cursor, v: {id: version}, known} to send `known` next time." },
                     "known": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "Memories you hold, id → v: left out while unchanged." },
                     "known_cursor": { "type": "integer", "description": "The `cursor` of the answer you got them from." },
+                    "engrams": { "description": "Follow engrams (groups of memories used together): true brings each best match's fellow members right after it; or {min_strength, max_members, seeds}. Default: off.", "anyOf": [{ "type": "boolean" }, { "type": "object", "properties": { "min_strength": { "type": "number", "minimum": 0, "maximum": 1 }, "max_members": { "type": "integer", "minimum": 0 }, "seeds": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }] },
                     "namespace": namespace
                 },
                 "required": ["query"]
@@ -4392,7 +4451,7 @@ fn tools() -> Value {
             "description": "Review memory health: the namespace's size, its vector graphs' wear \
                 and the contradictions on record; likely duplicates (by name or meaning), weak \
                 memories that are fading, and groups of older memories about one entity that \
-                could be summarized with `consolidate`. Changes nothing.",
+                could be summarized with `consolidate`, and engrams that faded or overlap. Changes nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4546,6 +4605,61 @@ fn tools() -> Value {
                     "namespace": namespace
                 },
                 "required": ["id", "verdict"]
+            }
+        },
+        {
+            "name": "used_together",
+            "title": "Used together",
+            "description": "Say which memories helped together in one task (two to eight, the ones you actually used, not everything recall returned). Each gets an access; when the server learns engrams, memories used together often enough become an engram, and recall with `engrams` brings the rest back from one of them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": { "type": "array", "items": { "type": "string" }, "minItems": 2, "description": "Ids of the memories used together." },
+                    "namespace": namespace
+                },
+                "required": ["ids"]
+            }
+        },
+        {
+            "name": "engram_create",
+            "title": "State an engram",
+            "description": "Say that some memories belong together (an incident, its fix and who knew), so that recall with `engrams` brings the others back from one of them even when they share no words or facts. Stating the same members again strengthens the engram instead of repeating it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "members": { "type": "array", "items": { "type": "string" }, "minItems": 2, "description": "Ids of the memories." },
+                    "reason": { "type": "string", "description": "Why they go together, in a few words." },
+                    "namespace": namespace
+                },
+                "required": ["members"]
+            }
+        },
+        {
+            "name": "engrams",
+            "title": "Engrams",
+            "description": "The engrams (groups of memories used together) of a memory, strongest first, with `id`; or, with `nodes`, the other memories of the engrams those nodes share, ranked: what goes with them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": id("A memory: its engrams."),
+                    "nodes": { "type": "array", "items": { "type": "string" }, "description": "Some memories: complete the engrams they share." },
+                    "min_strength": { "type": "number", "minimum": 0, "maximum": 1, "description": "Leave out weaker engrams. Default: 0." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum results. Default: 10." },
+                    "namespace": namespace
+                }
+            }
+        },
+        {
+            "name": "engram_dissolve",
+            "title": "Dissolve engrams",
+            "description": "Delete engrams (by id), such as the weak or overlapping ones `maintain` lists. Their memories stay; ids that are not engrams are ignored.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "Ids of the engrams." },
+                    "namespace": namespace
+                },
+                "required": ["ids"]
             }
         },
         {

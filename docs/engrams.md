@@ -1,0 +1,91 @@
+# Engrams: memories used together
+
+[Versión en español](engramas.md)
+
+An engram is a group of memories that are used together: an incident,
+the runbook that fixed it and the person who knew which flag to flip. They
+may share no words, no meaning and no fact, so search and graph expansion
+do not lead from one to the others. An engram does: once it exists, a
+recall that finds one member can bring the others back right after it.
+
+Engrams grow stronger each time they are used and fade when they are not
+(their strength halves every 30 days without a use, computed when read).
+No model runs in the engine for any of this: counting, decay and index
+reads. The design, its measurements and what is left are in
+[roadmap/ENGRAMS.md](roadmap/ENGRAMS.md).
+
+## Where engrams come from
+
+- **Stated.** An agent says some memories belong together:
+  `POST /v1/{ns}/engrams` `{members, reason}`, or the MCP tool
+  `engram_create`. Stating the same members again strengthens the engram
+  instead of repeating it.
+- **Learned** (off by default). An agent says which memories it used
+  together in one task: `POST /v1/{ns}/touch` `{ids, together: true}`, or
+  the MCP tool `used_together`. With `[engrams] learn` on, each pair of
+  them counts one use; a pair used 4 times (each within a half-life of the
+  last) becomes an engram, or joins one when the newcomer was used that
+  often with every member. Engrams that hold two or more of the memories
+  are strengthened.
+
+What recall merely returned does not count as a use: measured, it forms
+the wrong groups, because results that only matched as well get counted
+too ([benchmarks](benchmarks.md#engrams-phase-0-cratesgrafeno-memoryexamplesengram_qualityrs)).
+Report the memories you actually used, two to eight at a time.
+
+## Recall that follows them
+
+`engrams` on `recall` and `context` (HTTP and MCP) is off by default:
+
+```json
+{ "text": "the orion outage", "engrams": true }
+```
+
+The best direct matches (5) bring the other members of their engrams, of
+strength 0.6 or more, right after them, up to 5 per match; then the
+results are cut to the limit, so members take the places of the weakest
+matches. The first result stays first, and results keep their order among
+themselves. Each member says why it came back with an `engram` signal (in
+MCP, "used together with …"). Archived and replaced memories, memories
+outside the labels or palace asked for, and memories the caller cannot
+read are left out. `{"min_strength": 0.3, "max_members": 2, "seeds": 3}`
+changes the defaults for one request.
+
+## Reading and cleaning up
+
+| What | HTTP | MCP |
+| --- | --- | --- |
+| A memory's engrams, strongest first | `GET /v1/{ns}/engrams?node=` | `engrams` with `id` |
+| What goes with some memories | `POST /v1/{ns}/engrams/complete` `{nodes}` | `engrams` with `nodes` |
+| Faded engrams, engrams with fewer than two live members, overlapping engrams | `GET /v1/{ns}/engrams/weak` | `maintain` (`engrams`) |
+| Delete one | `DELETE /v1/{ns}/engrams/{id}` | `engram_dissolve` |
+
+Engrams are hyperedges with the label `Engram` and members in the role
+`member`, so GQ reads them too (`MATCH HYPEREDGE (e:Engram) …`), and
+exports, replication and the change log carry them. Deleting a memory
+detaches it from its engrams (an engram left with one member goes);
+merging two memories moves the participation. Counts of pairs not used
+for a half-life are pruned a few at a time as memories are used.
+
+## Settings
+
+```toml
+[engrams]
+learn = false          # true: learn from touches `together` and used_together
+window = 8             # larger sets are not counted
+form_after = 4         # uses together that form an engram
+rate = 0.2             # strength an activation adds, toward 1
+half_life_days = 30    # strength halves this often without a use
+min_strength = 0.6     # weaker engrams are not followed by recall
+```
+
+Each is set by command and read when the server starts:
+
+```sh
+grafeno config set engrams.learn true
+grafeno config set engrams.form_after 3
+```
+
+`GET /v1/settings` shows them. `grafeno mcp` on a database file of its
+own has no settings file: `--learn-engrams` (or `GRAFENO_LEARN_ENGRAMS`)
+turns learning on; with `--url`, the server's `[engrams]` decides.

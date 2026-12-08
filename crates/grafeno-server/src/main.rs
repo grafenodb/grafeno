@@ -127,6 +127,10 @@ enum Command {
         /// With --listen: origins allowed to call the API from a browser.
         #[arg(long, value_delimiter = ',', requires = "listen")]
         cors_origins: Vec<String>,
+        /// Learn engrams from `used_together` (a server's `[engrams] learn`
+        /// decides with --url).
+        #[arg(long, env = "GRAFENO_LEARN_ENGRAMS", conflicts_with = "url")]
+        learn_engrams: bool,
     },
     /// An interactive console for GQ queries and administration.
     Shell {
@@ -1546,6 +1550,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             url,
             token,
             cors_origins,
+            learn_engrams,
         } => {
             if let Some(name) = &actor {
                 grafeno::check_principal_name(name)?;
@@ -1583,7 +1588,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(addr) = listen {
                 serve_beside_mcp(db.clone(), addr, token, cors_origins)?;
             }
-            mcp::run_shared(db, namespace, access, profiles)?
+            let engrams = grafeno_server::engrams::Settings {
+                learn: learn_engrams,
+                ..Default::default()
+            };
+            mcp::run_shared_with(db, namespace, access, profiles, engrams)?
         }
         Command::Shell {
             config,

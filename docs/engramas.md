@@ -1,0 +1,97 @@
+# Engramas: recuerdos usados juntos
+
+[English version](engrams.md)
+
+Un engrama es un grupo de recuerdos que se usan juntos: un incidente, el
+procedimiento que lo arregló y la persona que sabía qué opción cambiar.
+Puede que no compartan palabras, ni significado, ni ningún hecho, así que
+ni la búsqueda ni la expansión por el grafo llevan de uno a los otros. Un
+engrama sí: una vez que existe, un recall que encuentra a un miembro puede
+traer a los demás justo detrás.
+
+Los engramas se refuerzan cada vez que se usan y se debilitan cuando no
+(su fuerza se reduce a la mitad cada 30 días sin uso, calculado al leer).
+No corre ningún modelo dentro del motor para nada de esto: conteo,
+decaimiento y lecturas de índices. El diseño, sus mediciones y lo que
+falta están en [roadmap/ENGRAMS.md](roadmap/ENGRAMS.md).
+
+## De dónde salen
+
+- **Declarados.** Un agente dice que unos recuerdos van juntos:
+  `POST /v1/{ns}/engrams` `{members, reason}`, o la herramienta MCP
+  `engram_create`. Declarar los mismos miembros otra vez refuerza el
+  engrama en lugar de repetirlo.
+- **Aprendidos** (desactivado por defecto). Un agente dice qué recuerdos
+  usó juntos en una tarea: `POST /v1/{ns}/touch` `{ids, together: true}`,
+  o la herramienta MCP `used_together`. Con `[engrams] learn` activo, cada
+  par de ellos cuenta un uso; un par usado 4 veces (cada una dentro de una
+  vida media de la anterior) se convierte en engrama, o se une a uno
+  cuando el recién llegado se usó así de seguido con todos sus miembros.
+  Los engramas que tienen dos o más de esos recuerdos se refuerzan.
+
+Lo que recall solo devolvió no cuenta como uso: medido, forma grupos
+equivocados, porque también se cuentan resultados que solo coincidían
+igual de bien
+([mediciones](benchmarks.md#engrams-phase-0-cratesgrafeno-memoryexamplesengram_qualityrs)).
+Informa de los recuerdos que de verdad usaste, de dos a ocho cada vez.
+
+## Recall que los sigue
+
+`engrams` en `recall` y `context` (HTTP y MCP) está desactivado por
+defecto:
+
+```json
+{ "text": "la caída de orion", "engrams": true }
+```
+
+Las mejores coincidencias directas (5) traen a los otros miembros de sus
+engramas, de fuerza 0,6 o más, justo detrás de ellas, hasta 5 por
+coincidencia; después los resultados se cortan al límite, así que los
+miembros ocupan el lugar de las coincidencias más débiles. El primer
+resultado sigue primero, y los resultados mantienen su orden entre sí.
+Cada miembro dice por qué volvió con una señal `engram` (en MCP, "used
+together with …"). Se omiten los recuerdos archivados y los reemplazados,
+los que quedan fuera de las etiquetas o el palacio pedidos y los que quien
+pregunta no puede leer. `{"min_strength": 0.3, "max_members": 2,
+"seeds": 3}` cambia los valores por defecto en una petición.
+
+## Leer y limpiar
+
+| Qué | HTTP | MCP |
+| --- | --- | --- |
+| Los engramas de un recuerdo, del más fuerte al más débil | `GET /v1/{ns}/engrams?node=` | `engrams` con `id` |
+| Qué va con unos recuerdos | `POST /v1/{ns}/engrams/complete` `{nodes}` | `engrams` con `nodes` |
+| Engramas debilitados, con menos de dos miembros vivos, o que se solapan | `GET /v1/{ns}/engrams/weak` | `maintain` (`engrams`) |
+| Borrar uno | `DELETE /v1/{ns}/engrams/{id}` | `engram_dissolve` |
+
+Los engramas son hiperaristas con la etiqueta `Engram` y miembros en el
+rol `member`, así que GQ también los lee (`MATCH HYPEREDGE (e:Engram) …`),
+y las exportaciones, la replicación y el registro de cambios los llevan.
+Borrar un recuerdo lo separa de sus engramas (un engrama que se queda con
+un miembro desaparece); fusionar dos recuerdos mueve su participación. Los
+conteos de pares que no se usaron en una vida media se podan de a pocos
+mientras se usan recuerdos.
+
+## Ajustes
+
+```toml
+[engrams]
+learn = false          # true: aprende de touch `together` y used_together
+window = 8             # los conjuntos más grandes no cuentan
+form_after = 4         # usos juntos que forman un engrama
+rate = 0.2             # fuerza que suma una activación, hacia 1
+half_life_days = 30    # la fuerza se reduce a la mitad sin uso
+min_strength = 0.6     # recall no sigue engramas más débiles
+```
+
+Cada uno se cambia por comando y el servidor lo lee al arrancar:
+
+```sh
+grafeno config set engrams.learn true
+grafeno config set engrams.form_after 3
+```
+
+`GET /v1/settings` los muestra. `grafeno mcp` sobre un archivo de base de
+datos propio no tiene archivo de ajustes: `--learn-engrams` (o
+`GRAFENO_LEARN_ENGRAMS`) activa el aprendizaje; con `--url` decide el
+`[engrams]` del servidor.

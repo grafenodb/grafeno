@@ -496,6 +496,11 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?, passes?}]` |
 | `GET`    | `/v1/{ns}/matches`                    | `?label=&limit=`                                        | `[{a, b, match}]`: pairs the rule calls same or to review |
 | `POST`   | `/v1/{ns}/touch`                      | `{ids, together?}`                                      | 204                           |
+| `GET`    | `/v1/{ns}/engrams`                    | `?node=`                                                | the node's engrams (groups of memories used together), strongest first: `[{id, members, strength, effective, activations, last_activation, origin, reason}]` |
+| `POST`   | `/v1/{ns}/engrams`                    | `{members: [id], reason?, strength?}`                   | 201 `{engram, created: true}`; the same members again activate it: 200 `{engram, created: false}` (`create`) |
+| `POST`   | `/v1/{ns}/engrams/complete`           | `{nodes: [id], min_strength?, limit?}`                  | `[{node, score, engrams}]`: the other members of the engrams `nodes` share, by how many of them each holds times its strength (`read`) |
+| `GET`    | `/v1/{ns}/engrams/weak`               | `?threshold=&limit=`                                    | `{weak, overlapping}`: engrams that faded or kept fewer than two live members, and pairs sharing 80 % of their members; changes nothing |
+| `DELETE` | `/v1/{ns}/engrams/{id}`               |                                                         | 204; 404 for what is not an engram |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |
 | `POST`   | `/v1/{ns}/archive`                    | `{ids}`                                                 | `{archived}`                  |
 | `GET`    | `/v1/{ns}/consolidation`              | `?older_than_days=&min_size=&labels=a,b&limit=`         | `[{entity, memories}]`        |
@@ -560,7 +565,7 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 - **filter**: `{labels?, valid_at?, known_at?}`. Without `known_at`, retracted
   edges are left out.
 - **recall query**: `{text?, embedding?, limit?, labels?, candidates?,
-  expand?, ranking?, include_archived?, superseded_weight?, palace?, room?, around?, touch?}`, where `expand` is `true`
+  expand?, ranking?, include_archived?, superseded_weight?, palace?, room?, around?, touch?, engrams?}`, where `expand` is `true`
   (default), `false`, or `{depth, direction, filter, decay, seeds, hubs,
   fanout}`, where `hubs` (default 1, 0 to turn it off) damps nodes by
   their number of edges and `fanout` (default 100, 0 for all) caps the
@@ -574,7 +579,10 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
   `POST /v1/{ns}/touch` records an access to each of `ids`; with
   `together: true` they were used together in one task, and with
   `[engrams] learn` on they count toward engrams (groups of memories used
-  together, `docs/roadmap/ENGRAMS.md`), in the same write.
+  together, [docs/engrams.md](../../docs/engrams.md)), in the same write.
+  `engrams` on recall and context (`true`, or `{seeds, min_strength,
+  max_members}`; off by default) brings the other members of the best
+  matches' engrams right after them, each with an `engram` signal.
   `context` ranks its memories the same way. In a namespace with a
   `language` (`en` or `es`, set on `/v1/namespaces/{ns}`), the words of
   node texts and of the question are reduced to their stem, verbs too:
@@ -780,7 +788,7 @@ another group's file. See [docs/cluster-runbooks.md](../../docs/cluster-runbooks
 | `extract`  | Reads new and changed memories and links what they mention (names, emails, URLs, handles, hashtags, dates, amounts, recurring new names). |
 | `add_mentions` | The entities a memory mentions, and the relations between them, from the agent's own reading: entities linked, created or queued; relations stored as facts with the memory as source, `inferred` unless said `stated`. |
 | `review` / `resolve_review` | What extraction could not decide, and settling it (link, create, dismiss). |
-| `maintain` | The namespace's size, its vector graphs' wear and contradictions on record (with `check: true`, an integrity check too); likely duplicates, weak memories, groups ready to consolidate, and older memories a newer one may overtake. |
+| `maintain` | The namespace's size, its vector graphs' wear and contradictions on record (with `check: true`, an integrity check too); likely duplicates, weak memories, groups ready to consolidate, older memories a newer one may overtake, and engrams that faded or overlap. |
 | `consolidate` | Stores a summary of several memories and archives them; `undo` deletes a summary and brings them back. |
 | `overview` | For broad questions: community summaries that match a topic, or the top ones; with `id`, a community's parts and members. |
 | `summarize_communities` | Finds the communities (and communities of communities) and writes or refreshes their summaries. |
@@ -791,6 +799,10 @@ another group's file. See [docs/cluster-runbooks.md](../../docs/cluster-runbooks
 | `ingest`   | Stores a long text as a whole and its chunks: a document cut at headings and paragraphs, a conversation between turns, code at its definitions; then extracts what they mention. The same `source` again replaces it. |
 | `contradictions` | Facts that contradicted earlier ones under a constraint, and what was done (the earlier one ended, the new one refused, or both flagged). |
 | `timeline` | How a node changed, oldest first: its facts beginning and ending, earlier property values, merges, contradictions. For a memory replaced through `supersedes`, its `history` with each change's reason; with `compare`, the facts that ended, began or changed between two times. |
+| `used_together` | The memories that helped together in one task (two to eight): an access each and, with `[engrams] learn` (or `grafeno mcp --learn-engrams`), a use toward engrams. |
+| `engram_create` | States that some memories belong together; the same members again strengthen the engram. |
+| `engrams` | A memory's engrams (`id`), or the rest of the engrams some memories share (`nodes`). |
+| `engram_dissolve` | Deletes engrams by id; their memories stay. |
 | `feedback` | `useful` raises a memory's importance; `verified` records a check, with the `source` that supports it, and keeps what it was before; `obsolete` archives a memory or ends a fact; `wrong` archives a memory or retracts a fact. The verdict stays on the memory. |
 | `palace_create` / `palace_create_room` | Makes a palace, or a room in one with its loci (places inside it); returns the one there is when it exists. |
 | `palace_anchor` | Puts an existing memory at a locus of a room, without copying or changing it; with `remove`, takes the anchor away. |

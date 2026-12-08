@@ -255,6 +255,63 @@ pub struct RecallInput {
     pub k: Option<f32>,
     #[serde(default)]
     pub text_weight: Option<f32>,
+    /// Follow engrams: `true` with the server's `[engrams]` settings, or
+    /// `{seeds, min_strength, max_members}`. Off when absent or `false`.
+    #[serde(default)]
+    pub engrams: Option<EngramsSetting>,
+}
+
+/// How recall follows engrams (groups of memories used together): `true`,
+/// `false`, or the settings to change.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum EngramsSetting {
+    On(bool),
+    With(EngramsInput),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngramsInput {
+    #[serde(default)]
+    pub seeds: Option<usize>,
+    #[serde(default)]
+    pub min_strength: Option<f32>,
+    #[serde(default)]
+    pub max_members: Option<usize>,
+}
+
+impl EngramsSetting {
+    /// The completion recall runs, with `settings` for what is not given.
+    pub fn resolve(
+        &self,
+        settings: &crate::engrams::Settings,
+    ) -> Result<Option<grafeno_memory::EngramRecall>> {
+        let base = grafeno_memory::EngramRecall {
+            min_strength: settings.min_strength,
+            dynamics: settings.learning.dynamics,
+            ..grafeno_memory::EngramRecall::default()
+        };
+        Ok(match self {
+            EngramsSetting::On(false) => None,
+            EngramsSetting::On(true) => Some(base),
+            EngramsSetting::With(input) => {
+                if let Some(strength) = input.min_strength
+                    && !(0.0..=1.0).contains(&strength)
+                {
+                    return Err(Error::Invalid(
+                        "engrams.min_strength goes from 0 to 1".into(),
+                    ));
+                }
+                Some(grafeno_memory::EngramRecall {
+                    seeds: input.seeds.unwrap_or(base.seeds),
+                    min_strength: input.min_strength.unwrap_or(base.min_strength),
+                    max_members: input.max_members.unwrap_or(base.max_members),
+                    ..base
+                })
+            }
+        })
+    }
 }
 
 /// The fusion a request names: `default` when it names none, unless it

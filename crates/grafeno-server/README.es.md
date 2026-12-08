@@ -505,6 +505,11 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 | `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?, passes?}]` |
 | `GET`    | `/v1/{ns}/matches`                    | `?label=&limit=`                                        | `[{a, b, match}]`: pares que la regla considera iguales o para revisar |
 | `POST`   | `/v1/{ns}/touch`                      | `{ids, together?}`                                      | 204                           |
+| `GET`    | `/v1/{ns}/engrams`                    | `?node=`                                                | los engramas del nodo (grupos de recuerdos usados juntos), del más fuerte al más débil: `[{id, members, strength, effective, activations, last_activation, origin, reason}]` |
+| `POST`   | `/v1/{ns}/engrams`                    | `{members: [id], reason?, strength?}`                   | 201 `{engram, created: true}`; los mismos miembros otra vez lo activan: 200 `{engram, created: false}` (`create`) |
+| `POST`   | `/v1/{ns}/engrams/complete`           | `{nodes: [id], min_strength?, limit?}`                  | `[{node, score, engrams}]`: los otros miembros de los engramas que comparten `nodes`, según cuántos de ellos tiene cada uno por su fuerza (`read`) |
+| `GET`    | `/v1/{ns}/engrams/weak`               | `?threshold=&limit=`                                    | `{weak, overlapping}`: engramas que se debilitaron o se quedaron con menos de dos miembros vivos, y pares que comparten el 80 % de sus miembros; no cambia nada |
+| `DELETE` | `/v1/{ns}/engrams/{id}`               |                                                         | 204; 404 para lo que no es un engrama |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |
 | `POST`   | `/v1/{ns}/archive`                    | `{ids}`                                                 | `{archived}`                  |
 | `GET`    | `/v1/{ns}/consolidation`              | `?older_than_days=&min_size=&labels=a,b&limit=`         | `[{entity, memories}]`        |
@@ -573,7 +578,7 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 - **filtro** (`filter`): `{labels?, valid_at?, known_at?}`. Sin `known_at`,
   las aristas retractadas se omiten.
 - **consulta de recall**: `{text?, embedding?, limit?, labels?, candidates?,
-  expand?, ranking?, include_archived?, superseded_weight?, palace?, room?, around?, touch?}`, donde `expand` es `true`
+  expand?, ranking?, include_archived?, superseded_weight?, palace?, room?, around?, touch?, engrams?}`, donde `expand` es `true`
   (por defecto), `false`, o `{depth, direction, filter, decay, seeds, hubs,
   fanout}`, donde `hubs` (1 por defecto, 0 lo desactiva) atenúa los nodos
   según su número de aristas y `fanout` (100 por defecto, 0 para todos)
@@ -588,7 +593,11 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
   registra un acceso a cada uno de `ids`; con `together: true` se usaron
   juntos en una tarea, y con `[engrams] learn` activo cuentan para los
   engramas (grupos de recuerdos usados juntos,
-  `docs/roadmap/ENGRAMS.md`), en la misma escritura. `context` ordena sus
+  [docs/engramas.md](../../docs/engramas.md)), en la misma escritura.
+  `engrams` en recall y context (`true`, o `{seeds, min_strength,
+  max_members}`; desactivado por defecto) trae los otros miembros de los
+  engramas de las mejores coincidencias justo detrás de ellas, cada uno
+  con una señal `engram`. `context` ordena sus
   recuerdos del mismo modo. En un namespace con `language` (`en` o `es`,
   fijado en `/v1/namespaces/{ns}`), las palabras de los textos y de la
   pregunta se reducen a su raíz, también los verbos: «decidimos» encuentra
@@ -796,7 +805,7 @@ herramientas:
 | `extract`  | Lee los recuerdos nuevos y modificados y enlaza lo que mencionan (nombres, correos, URLs, usuarios, hashtags, fechas, montos, nombres nuevos recurrentes). |
 | `add_mentions` | Las entidades que menciona un recuerdo, y las relaciones entre ellas, según la lectura del propio agente: entidades enlazadas, creadas o en cola; relaciones guardadas como hechos con el recuerdo como fuente, `inferred` salvo que se diga `stated`. |
 | `review` / `resolve_review` | Lo que la extracción no pudo decidir, y resolverlo (enlazar, crear, descartar). |
-| `maintain` | El tamaño del namespace, el desgaste de sus grafos vectoriales y las contradicciones registradas (con `check: true`, también una revisión de integridad); los posibles duplicados, los recuerdos débiles, los grupos listos para consolidar y los recuerdos antiguos que uno más nuevo puede haber superado. |
+| `maintain` | El tamaño del namespace, el desgaste de sus grafos vectoriales y las contradicciones registradas (con `check: true`, también una revisión de integridad); los posibles duplicados, los recuerdos débiles, los grupos listos para consolidar los recuerdos antiguos que uno más nuevo puede haber superado y los engramas que se debilitaron o se solapan. |
 | `consolidate` | Guarda un resumen de varios recuerdos y los archiva; `undo` borra un resumen y los recupera. |
 | `overview` | Para preguntas amplias: los resúmenes de comunidades que coinciden con un tema, o los principales; con `id`, las partes y miembros de una comunidad. |
 | `summarize_communities` | Encuentra las comunidades (y comunidades de comunidades) y escribe o actualiza sus resúmenes. |
@@ -807,6 +816,10 @@ herramientas:
 | `ingest`   | Guarda un texto largo como un todo y sus fragmentos: un documento cortado por encabezados y párrafos, una conversación entre turnos, código por sus definiciones; luego extrae lo que mencionan. La misma `source` de nuevo lo reemplaza. |
 | `contradictions` | Hechos que contradijeron a otros anteriores bajo una restricción, y lo que se hizo (el anterior terminó, el nuevo se rechazó, o ambos quedaron marcados). |
 | `timeline` | Cómo cambió un nodo, del más antiguo al más reciente: sus hechos comenzando y terminando, valores anteriores de sus propiedades, fusiones, contradicciones.. Para un recuerdo reemplazado mediante `supersedes`, su `history` con el motivo de cada cambio; con `compare`, los hechos que terminaron, empezaron o cambiaron entre dos momentos. |
+| `used_together` | Los recuerdos que sirvieron juntos en una tarea (de dos a ocho): un acceso a cada uno y, con `[engrams] learn` (o `grafeno mcp --learn-engrams`), un uso que cuenta para los engramas. |
+| `engram_create` | Declara que unos recuerdos van juntos; los mismos miembros otra vez refuerzan el engrama. |
+| `engrams` | Los engramas de un recuerdo (`id`), o el resto de los engramas que comparten unos recuerdos (`nodes`). |
+| `engram_dissolve` | Borra engramas por id; sus recuerdos se quedan. |
 | `feedback` | `useful` sube la importancia de un recuerdo; `verified` registra una comprobación, con la `source` que la respalda, y guarda lo que era antes; `obsolete` archiva un recuerdo o termina un hecho; `wrong` archiva un recuerdo o retracta un hecho. El veredicto queda en el recuerdo. |
 | `palace_create` / `palace_create_room` | Crea un palacio, o una sala en uno con sus loci (lugares dentro de ella); devuelve el que ya hay cuando existe. |
 | `palace_anchor` | Pone un recuerdo que ya existe en un locus de una sala, sin copiarlo ni cambiarlo; con `remove`, quita el ancla. |

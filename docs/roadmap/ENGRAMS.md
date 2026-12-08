@@ -1,6 +1,6 @@
 # Engrams: memories that are recalled together
 
-Status: phases 0 to 3 done. Phase 0 (the benchmark) changed how
+Status: phases 0 to 4 done. Phase 0 (the benchmark) changed how
 engrams are learned and how recall brings them back (see Measuring).
 Phase 1 is the library model, `grafeno_memory::engram`: stated engrams,
 strength, activation, `engrams_of`, `complete`, `weak_engrams` and
@@ -9,9 +9,15 @@ is completion in recall: `RecallQuery::engrams` (`EngramRecall`, off by
 default) bundles members after their seed, with `Signal::Engram`, tested
 in `crates/grafeno-memory/tests/engram_recall.rs`. Phase 3 is learning:
 `learn` and `prune_pairs`, and `[engrams] learn` in the server, which
-learns from `POST /v1/{ns}/touch` with `together: true`. Recall over HTTP
-and MCP does not follow engrams yet, and MCP has no way to report use. No model runs in the engine for any of
-this; everything below is counting, decay and graph reads.
+learns from `POST /v1/{ns}/touch` with `together: true`. Phase 4 is the
+surfaces: `engrams` on recall and context over HTTP and MCP, the
+`/v1/{ns}/engrams` routes, the MCP tools `used_together`,
+`engram_create`, `engrams` and `engram_dissolve`, weak and overlapping
+engrams in `maintain`, members released when a memory is deleted, and the
+user guide ([engrams.md](../engrams.md), [engramas.md](../engramas.md)).
+Offering consolidation groups as engrams and per-namespace counts in the
+status are left for later. No model runs in the engine for any of this;
+everything below is counting, decay and graph reads.
 
 ## Goal
 
@@ -189,8 +195,11 @@ A separate read answers "what goes with this":
   them; like `weak_memories`, it proposes first and deletes on request.
 - `maintain` reports engrams that overlap by more than 80% of their
   members, as candidates to merge.
-- Forgetting or archiving a member detaches it (`OnHyperEdges::Detach`,
-  which already deletes a hyperedge left with fewer than two nodes).
+- Deleting a member releases it first (`engram::release`, on every
+  delete path of HTTP, MCP, batches, documents and consolidation): an
+  engram left with fewer than two members goes, so engrams never block a
+  forget. An archived member stays in the engram, recall leaves it out,
+  and `weak_engrams` reports an engram with fewer than two live members.
   Merging two members moves the participation, as merges already do.
 
 ## Surfaces
@@ -198,11 +207,11 @@ A separate read answers "what goes with this":
 | Surface | Additions |
 | --- | --- |
 | Library (`grafeno-memory`) | `engram.rs`: model, effective strength, activation, `engrams_of`, `complete`, `weak_engrams`, `dissolve`; `EngramRecall` on `RecallQuery` |
-| HTTP | `GET /v1/{ns}/engrams?node=`, `POST /v1/{ns}/engrams` (stated), `POST /v1/{ns}/engrams/complete`, `DELETE /v1/{ns}/engrams/{id}`; `engrams` on `recall` and `context` |
-| MCP | tools `engrams` (for a node or a query), `engram_create`; `engrams` argument on `recall` and `context`; `maintain` reports weak and overlapping engrams |
+| HTTP | `GET /v1/{ns}/engrams?node=`, `POST /v1/{ns}/engrams` (stated), `POST /v1/{ns}/engrams/complete`, `GET /v1/{ns}/engrams/weak`, `DELETE /v1/{ns}/engrams/{id}`; `engrams` on `recall` and `context`; `together` on `touch` |
+| MCP | tools `used_together` (in `core`), `engrams` (for a node, or completion from `nodes`), `engram_create`, `engram_dissolve` (`admin`); `engrams` argument on `recall` and `context`; `maintain` reports weak and overlapping engrams; `grafeno mcp --learn-engrams` for a local database |
 | GQ | nothing new: `MATCH HYPEREDGE (e:Engram)` already reads them |
 | Settings | `[engrams]`: `learn` (false), `window` (8), `form_after` (4), `rate` (0.2), `min_strength` (0.6), `half_life_days` (30); every one by `grafeno config set engrams.<key>`, read when the server starts |
-| Status | `GET /v1/settings` shows `[engrams]`; counts of pairs and engrams per namespace come with phase 4 |
+| Status | `GET /v1/settings` shows `[engrams]`; counts of pairs and engrams per namespace later |
 | Studio | later: a member's engrams in the node panel, members outlined together in the graph |
 
 ## Measuring
@@ -246,7 +255,7 @@ numbers go in `docs/benchmarks.md` either way.
 | 1 | Model, effective strength, activation, stated engrams, `engrams_of`, `complete`, dissolve; library tests (done 2026-12-08) | 3–4 days |
 | 2 | Recall completion: `EngramRecall`, signal, bundling, supersedes, archive, label and permission rules; tests that seeds keep their places (done 2026-12-08) | 3–4 days |
 | 3 | Learning: pair table and its pruning, formation and joining rules, in the touch's write; `[engrams]` settings (done 2026-12-08) | 4–5 days |
-| 4 | Maintenance (weak and overlapping engrams, consolidation groups as engrams), HTTP, MCP, status, docs in both languages | 3–4 days |
+| 4 | Maintenance (weak and overlapping engrams), HTTP, MCP, docs in both languages (done 2026-12-08; consolidation groups as engrams and status counts deferred) | 3–4 days |
 | 5 | Run the benchmark, decide the default, write the results | 2–3 days |
 
 About four to five weeks in all. Phases 0 to 2 are useful on their own:

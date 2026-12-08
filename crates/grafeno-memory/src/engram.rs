@@ -791,3 +791,110 @@ pub fn prune_pairs(
     }
     Ok((deleted, next))
 }
+
+/// Two engrams that hold mostly the same members.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Overlap {
+    pub a: Engram,
+    pub b: Engram,
+    /// Members in common over the members of the smaller one (0 to 1).
+    pub overlap: f32,
+}
+
+/// Pairs of engrams whose members overlap by `min_overlap` or more (of the
+/// smaller one), most overlapping first: candidates to dissolve one of, or
+/// to state as one. Nothing is changed.
+pub fn overlapping_engrams(
+    read: &ReadTx,
+    ns: &str,
+    now: Timestamp,
+    dynamics: &Dynamics,
+    min_overlap: f32,
+    limit: usize,
+) -> Result<Vec<Overlap>> {
+    let mut out = Vec::new();
+    let mut after = None;
+    let filter = HyperEdgeFilter::any();
+    let mut known: HashMap<HyperEdgeId, Engram> = HashMap::new();
+    loop {
+        let page = read.hyperedges_with_label(ns, ENGRAM, &filter, after, 500)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.id);
+        for edge in &page {
+            let Some(engram) = Engram::from_hyperedge(edge, now, dynamics) else {
+                continue;
+            };
+            let mut others: BTreeSet<HyperEdgeId> = BTreeSet::new();
+            for &member in &engram.members {
+                for id in read.hyperedge_ids_of(ns, member, Some(ENGRAM))? {
+                    if id > engram.id {
+                        others.insert(id);
+                    }
+                }
+            }
+            for id in others {
+                let other = match known.get(&id) {
+                    Some(other) => other.clone(),
+                    None => match self::engram(read, ns, id, now, dynamics)? {
+                        Some(other) => {
+                            known.insert(id, other.clone());
+                            other
+                        }
+                        None => continue,
+                    },
+                };
+                let common = engram
+                    .members
+                    .iter()
+                    .filter(|m| other.members.contains(m))
+                    .count();
+                let smaller = engram.members.len().min(other.members.len()).max(1);
+                let overlap = common as f32 / smaller as f32;
+                if overlap >= min_overlap {
+                    out.push(Overlap {
+                        a: engram.clone(),
+                        b: other,
+                        overlap,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|x, y| {
+        y.overlap
+            .total_cmp(&x.overlap)
+            .then(x.a.id.cmp(&y.a.id))
+            .then(x.b.id.cmp(&y.b.id))
+    });
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Takes `node` out of its engrams before it is deleted: an engram left
+/// with fewer than two members is deleted. Engrams are derived from use and
+/// never keep a memory from being forgotten. Returns how many engrams
+/// changed.
+pub fn release(tx: &mut WriteTx, ns: &str, node: NodeId) -> Result<usize> {
+    let mut changed = 0;
+    for id in tx.hyperedge_ids_of(ns, node, Some(ENGRAM))? {
+        let Some(edge) = tx.hyperedge(ns, id)? else {
+            continue;
+        };
+        let rest: Vec<grafeno::Participant> = edge
+            .participants
+            .iter()
+            .filter(|p| p.node != node)
+            .cloned()
+            .collect();
+        let distinct: BTreeSet<NodeId> = rest.iter().map(|p| p.node).collect();
+        if distinct.len() < 2 {
+            tx.delete_hyperedge(ns, id)?;
+        } else {
+            tx.set_hyperedge_participants(ns, id, rest)?;
+        }
+        changed += 1;
+    }
+    Ok(changed)
+}

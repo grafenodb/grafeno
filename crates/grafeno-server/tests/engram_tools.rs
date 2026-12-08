@@ -1,0 +1,173 @@
+//! The engram tools over MCP: `used_together`, `engram_create`, `engrams`,
+//! `engram_dissolve`, `engrams` on `recall`, and `maintain`'s section.
+
+use std::sync::Arc;
+
+use grafeno::{Grafeno, NewNode, NodeId};
+use grafeno_memory::engram::LearnOptions;
+use grafeno_server::engrams::Settings;
+use grafeno_server::mcp::{McpAccess, McpServer};
+use serde_json::{Value, json};
+
+fn setup(settings: Settings) -> (McpServer, Vec<NodeId>) {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let ids = db
+        .write(|tx| {
+            Ok(vec![
+                tx.create_node("agent", NewNode::new("Experience").text("Orion outage"))?,
+                tx.create_node(
+                    "agent",
+                    NewNode::new("Document").text("Runbook basalt: drain the queue"),
+                )?,
+                tx.create_node("agent", NewNode::new("Person").text("Ask heron"))?,
+            ])
+        })
+        .unwrap();
+    let server = McpServer::shared(db, "agent".into()).with_engrams(settings);
+    (server, ids)
+}
+
+fn call(server: &McpServer, tool: &str, arguments: Value) -> Value {
+    server.call(tool, arguments).expect("a result")
+}
+
+fn ok(result: &Value) -> &Value {
+    assert_eq!(result["isError"], false, "{result}");
+    &result["structuredContent"]
+}
+
+#[test]
+fn memories_used_together_become_an_engram_recall_follows() {
+    let settings = Settings {
+        learn: true,
+        learning: LearnOptions {
+            form_after: 2,
+            ..LearnOptions::default()
+        },
+        min_strength: 0.3,
+    };
+    let (server, ids) = setup(settings);
+    let used = json!({ "ids": [ids[0], ids[1], ids[2]] });
+    let first = call(&server, "used_together", used.clone());
+    assert_eq!(ok(&first)["learning"], true);
+    assert!(ok(&first)["formed"].as_array().unwrap().is_empty());
+    let second = call(&server, "used_together", used);
+    assert_eq!(
+        ok(&second)["formed"].as_array().unwrap().len(),
+        1,
+        "{second}"
+    );
+
+    let found = call(&server, "engrams", json!({ "id": ids[0] }));
+    let engrams = ok(&found)["engrams"].as_array().unwrap();
+    assert_eq!(engrams.len(), 1);
+    assert_eq!(engrams[0]["members"].as_array().unwrap().len(), 3);
+    assert_eq!(engrams[0]["origin"], "coactivation");
+
+    let recalled = call(
+        &server,
+        "recall",
+        json!({ "query": "orion", "engrams": true }),
+    );
+    let results = ok(&recalled)["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{recalled}");
+    assert_eq!(results[0]["id"], ids[0].to_string());
+    let why = results[1]["why"].to_string();
+    assert!(why.contains("used together"), "{why}");
+    let plain = call(&server, "recall", json!({ "query": "orion" }));
+    assert_eq!(ok(&plain)["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn engrams_are_stated_completed_reported_and_dissolved() {
+    let (server, ids) = setup(Settings::default());
+    // Without learning, used_together only records accesses.
+    let used = call(&server, "used_together", json!({ "ids": [ids[0], ids[1]] }));
+    assert_eq!(ok(&used)["learning"], false);
+    let one = call(&server, "used_together", json!({ "ids": [ids[0]] }));
+    assert_eq!(one["isError"], true);
+
+    let stated = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[1]], "reason": "fixed together" }),
+    );
+    assert_eq!(ok(&stated)["created"], true);
+    let engram = ok(&stated)["engram"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(ok(&stated)["engram"]["reason"], "fixed together");
+    let near = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[1], ids[2]] }),
+    );
+    assert_eq!(ok(&near)["created"], true);
+
+    let completed = call(&server, "engrams", json!({ "nodes": [ids[0]] }));
+    let completed = ok(&completed)["completed"].as_array().unwrap();
+    assert_eq!(completed[0]["id"], ids[1].to_string());
+    assert_eq!(completed.len(), 2);
+    let both = call(
+        &server,
+        "engrams",
+        json!({ "id": ids[0], "nodes": [ids[1]] }),
+    );
+    assert_eq!(both["isError"], true);
+
+    let report = call(&server, "maintain", json!({}));
+    let overlapping = ok(&report)["engrams"]["overlapping"].as_array().unwrap();
+    assert_eq!(overlapping.len(), 1, "{report}");
+
+    let dissolved = call(&server, "engram_dissolve", json!({ "ids": [engram] }));
+    assert_eq!(ok(&dissolved)["dissolved"], 1);
+    let report = call(&server, "maintain", json!({}));
+    assert!(
+        ok(&report)["engrams"]["overlapping"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_read_only_agent_cannot_write_engrams() {
+    let (server, ids) = setup(Settings::default());
+    let server = server.with_access(McpAccess {
+        read_only: true,
+        ..McpAccess::default()
+    });
+    for (tool, arguments) in [
+        ("used_together", json!({ "ids": [ids[0], ids[1]] })),
+        ("engram_create", json!({ "members": [ids[0], ids[1]] })),
+        ("engram_dissolve", json!({ "ids": [ids[0]] })),
+    ] {
+        let refused = call(&server, tool, arguments);
+        assert_eq!(refused["isError"], true, "{tool}: {refused}");
+    }
+    let read = call(&server, "engrams", json!({ "id": ids[0] }));
+    assert_eq!(read["isError"], false);
+}
+
+#[test]
+fn forgetting_a_member_is_never_blocked_by_its_engrams() {
+    let (server, ids) = setup(Settings::default());
+    let stated = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[1], ids[2]] }),
+    );
+    let engram = ok(&stated)["engram"]["id"].as_str().unwrap().to_owned();
+    let pair = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[1], ids[2]] }),
+    );
+    assert_eq!(ok(&pair)["created"], true);
+    let forgot = call(&server, "forget", json!({ "id": ids[2], "mode": "delete" }));
+    assert_eq!(forgot["isError"], false, "{forgot}");
+    // The engram of three keeps two members; the pair is gone.
+    let found = call(&server, "engrams", json!({ "id": ids[1] }));
+    let engrams = ok(&found)["engrams"].as_array().unwrap();
+    assert_eq!(engrams.len(), 1, "{found}");
+    assert_eq!(engrams[0]["id"], engram);
+    assert_eq!(engrams[0]["members"].as_array().unwrap().len(), 2);
+}
