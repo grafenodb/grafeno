@@ -277,7 +277,9 @@ silently where it can:
    ([benchmarks](benchmarks.md#hyperedges-in-recall-an-experiment-cratesgrafeno-memoryexampleshyperedge_recall_evalrs)).
    What helped was packing an event with its participants and roles,
    which does not need hyperedges; that is the thing to measure next, on
-   real memories.
+   real memories. Hyperedges are followed, not returned, in the engram
+   design ([roadmap/ENGRAMS.md](roadmap/ENGRAMS.md)): groups of memories
+   used together, completed from part of them in recall.
 4. **More kinds.** Weights per participant, directed hyperedges (roles that
    order) and hyperedges among hyperedges.
 
