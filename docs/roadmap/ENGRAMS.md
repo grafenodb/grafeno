@@ -1,7 +1,11 @@
 # Engrams: memories that are recalled together
 
-Status: design; phase 0 (the benchmark) done, and its results changed
-how engrams are learned and how recall brings them back (see Measuring). No model runs in the engine for any of
+Status: phases 0 and 1 done. Phase 0 (the benchmark) changed how
+engrams are learned and how recall brings them back (see Measuring).
+Phase 1 is the library model, `grafeno_memory::engram`: stated engrams,
+strength, activation, `engrams_of`, `complete`, `weak_engrams` and
+`dissolve`, tested in `crates/grafeno-memory/tests/engrams.rs`. Recall
+does not follow engrams yet, and nothing reaches them over HTTP or MCP. No model runs in the engine for any of
 this; everything below is counting, decay and graph reads.
 
 ## Goal
@@ -102,7 +106,9 @@ Three sources, all producing the same record:
    - Pairs not seen for `half_life` are dropped at the next flush, so the
      table stays small.
 2. **Stated** by an agent: `engram_create` with the members and a reason,
-   strength 0.5. For "these belong together", said once.
+   strength 0.5. For "these belong together", said once. Stating exactly
+   the members of an engram that exists activates it instead of writing
+   another; a subset or a superset is an engram of its own.
 3. **From consolidation groups**: `consolidation_groups` already finds
    clusters of memories, so maintenance can offer each one as an engram
    (`origin: consolidation`) instead of, or beside, a summary.
@@ -227,7 +233,7 @@ numbers go in `docs/benchmarks.md` either way.
 | Phase | Work | Estimate |
 | --- | --- | --- |
 | 0 | The benchmark above, with engrams stubbed as stated groups (done 2026-12-08) | 3 days |
-| 1 | Model, effective strength, activation, stated engrams, `engrams_of`, `complete`, dissolve; library tests | 3–4 days |
+| 1 | Model, effective strength, activation, stated engrams, `engrams_of`, `complete`, dissolve; library tests (done 2026-12-08) | 3–4 days |
 | 2 | Recall completion: `EngramRecall`, signal, ceiling, supersedes, archive and permission rules; tests that a member never overtakes its seed | 3–4 days |
 | 3 | Learning: accumulator, flush runner, pair table and its pruning, formation and joining rules, cluster forwarding; settings | 4–5 days |
 | 4 | Maintenance (weak and overlapping engrams, consolidation groups as engrams), HTTP, MCP, status, docs in both languages | 3–4 days |

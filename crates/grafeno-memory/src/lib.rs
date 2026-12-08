@@ -31,6 +31,7 @@ pub mod collab;
 pub mod communities;
 mod context;
 pub mod documents;
+pub mod engram;
 pub mod extract;
 pub mod history;
 pub mod knowledge;
