@@ -378,6 +378,7 @@ impl RecallInput {
                 grafeno::Fusion::default(),
             )?,
             within: None,
+            engrams: None,
         })
     }
 }

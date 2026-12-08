@@ -77,7 +77,8 @@ pub use palace::{
     within,
 };
 pub use recall::{
-    ARCHIVED, Expansion, Ranking, RecallQuery, Recalled, SUPERSEDED_WEIGHT, Signal, recall,
+    ARCHIVED, EngramRecall, Expansion, Ranking, RecallQuery, Recalled, SUPERSEDED_WEIGHT, Signal,
+    recall,
 };
 pub use reconcile::{
     AgentMention, AgentRelation, ExtractOptions, ExtractReport, MENTIONS, MentionRef, Occurrence,

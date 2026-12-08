@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use grafeno::{Direction, EdgeFilter, Fusion, Node, NodeId, ReadTx, Result, SearchMode, Timestamp};
+use grafeno::{
+    Direction, EdgeFilter, Fusion, HyperEdgeId, Node, NodeId, ReadTx, Result, SearchMode, Timestamp,
+};
 use serde::Serialize;
 
 /// How recall spreads relevance through the graph.
@@ -106,6 +108,37 @@ pub struct RecallQuery {
     /// [`crate::reach`]): candidates are found among them, not taken from
     /// the whole namespace and filtered. `None`: the whole namespace.
     pub within: Option<std::sync::Arc<HashSet<NodeId>>>,
+    /// Engram completion ([`crate::engram`]): the best direct matches bring
+    /// back the other members of their engrams, right after them. `None`
+    /// (the default) leaves engrams out.
+    pub engrams: Option<EngramRecall>,
+}
+
+/// How recall follows engrams. Members come right after their seed, in the
+/// seed's place in the ranking; the results are then cut to the limit, so
+/// members take the places of the weakest matches. A seed never moves down
+/// for its members, and no member goes before the first result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngramRecall {
+    /// Direct matches (text or vector) that bring back their engrams, best
+    /// first.
+    pub seeds: usize,
+    /// Engrams weaker than this (strength decayed to now) are not followed.
+    pub min_strength: f32,
+    /// Members brought back per seed at most, strongest engram first.
+    pub max_members: usize,
+    pub dynamics: crate::engram::Dynamics,
+}
+
+impl Default for EngramRecall {
+    fn default() -> Self {
+        Self {
+            seeds: 5,
+            min_strength: 0.6,
+            max_members: 5,
+            dynamics: crate::engram::Dynamics::default(),
+        }
+    }
 }
 
 impl Default for RecallQuery {
@@ -125,6 +158,7 @@ impl Default for RecallQuery {
             mode: None,
             fusion: Fusion::default(),
             within: None,
+            engrams: None,
         }
     }
 }
@@ -186,6 +220,13 @@ pub enum Signal {
     Superseded {
         by: Vec<NodeId>,
         weight: f32,
+    },
+    /// Brought back by `seed`, a fellow member of `engram`, whose strength
+    /// (decayed to now) was `strength`.
+    Engram {
+        engram: HyperEdgeId,
+        seed: NodeId,
+        strength: f32,
     },
 }
 
@@ -421,18 +462,7 @@ pub fn recall(read: &ReadTx, ns: &str, query: &RecallQuery) -> Result<Vec<Recall
         // A memory something newer replaced goes down, whoever recorded
         // either.
         if query.superseded_weight < 1.0 {
-            let by: Vec<NodeId> = read
-                .neighbor_ids(
-                    ns,
-                    id,
-                    Direction::In,
-                    &EdgeFilter::any()
-                        .label(crate::knowledge::SUPERSEDES)
-                        .valid_at(now),
-                )?
-                .into_iter()
-                .map(|(_, other)| other)
-                .collect();
+            let by = superseders(read, ns, id, now)?;
             if !by.is_empty() {
                 let weight = query.superseded_weight.max(0.0);
                 score *= weight;
@@ -457,7 +487,144 @@ pub fn recall(read: &ReadTx, ns: &str, query: &RecallQuery) -> Result<Vec<Recall
         });
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.node.id.cmp(&b.node.id)));
+    if let Some(engrams) = &query.engrams {
+        out = bundle_engrams(read, ns, query, engrams, out, &hidden, now)?;
+    }
     out.truncate(query.limit);
+    Ok(out)
+}
+
+/// The memories that replace `id` now (`supersedes` facts true at `now`).
+fn superseders(read: &ReadTx, ns: &str, id: NodeId, now: Timestamp) -> Result<Vec<NodeId>> {
+    Ok(read
+        .neighbor_ids(
+            ns,
+            id,
+            Direction::In,
+            &EdgeFilter::any()
+                .label(crate::knowledge::SUPERSEDES)
+                .valid_at(now),
+        )?
+        .into_iter()
+        .map(|(_, other)| other)
+        .collect())
+}
+
+/// Puts the other members of the seeds' engrams right after their seed.
+/// A member already ranked above its seed stays where it is; one ranked
+/// below moves up. Members the query would not return (filtered by label,
+/// outside `within`, archived, replaced, a palace's structure, unseen)
+/// are left out.
+fn bundle_engrams(
+    read: &ReadTx,
+    ns: &str,
+    query: &RecallQuery,
+    options: &EngramRecall,
+    ranked: Vec<Recalled>,
+    hidden: &HashSet<NodeId>,
+    now: Timestamp,
+) -> Result<Vec<Recalled>> {
+    let seeds: Vec<NodeId> = ranked
+        .iter()
+        .filter(|r| {
+            r.signals
+                .iter()
+                .any(|s| matches!(s, Signal::Text { .. } | Signal::Vector { .. }))
+        })
+        .take(options.seeds)
+        .map(|r| r.node.id)
+        .collect();
+    if seeds.is_empty() || options.max_members == 0 {
+        return Ok(ranked);
+    }
+    let position: HashMap<NodeId, usize> = ranked
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.node.id, i))
+        .collect();
+    // Members of each seed, strongest engram first: (member, engram,
+    // strength).
+    let mut members: HashMap<NodeId, Vec<(NodeId, HyperEdgeId, f32)>> = HashMap::new();
+    for &seed in &seeds {
+        let mut found: Vec<(NodeId, HyperEdgeId, f32)> = Vec::new();
+        for engram in crate::engram::engrams_of(read, ns, seed, now, &options.dynamics)? {
+            if engram.effective < options.min_strength {
+                continue;
+            }
+            for &member in &engram.members {
+                if member != seed && !found.iter().any(|(m, _, _)| *m == member) {
+                    found.push((member, engram.id, engram.effective));
+                }
+            }
+        }
+        members.insert(seed, found);
+    }
+    let mut slots: Vec<Option<Recalled>> = ranked.into_iter().map(Some).collect();
+    let mut placed: HashSet<NodeId> = HashSet::new();
+    let mut out: Vec<Recalled> = Vec::with_capacity(slots.len());
+    for i in 0..slots.len() {
+        let Some(result) = slots[i].take() else {
+            continue;
+        };
+        let id = result.node.id;
+        let seed_score = result.score;
+        placed.insert(id);
+        out.push(result);
+        let Some(found) = members.get(&id) else {
+            continue;
+        };
+        let mut brought = 0;
+        for &(member, engram, strength) in found {
+            if brought >= options.max_members {
+                break;
+            }
+            if placed.contains(&member) {
+                continue;
+            }
+            let signal = Signal::Engram {
+                engram,
+                seed: id,
+                strength,
+            };
+            let recalled = match position.get(&member) {
+                // Ranked below its seed: moves up, with its own score.
+                Some(&at) => match slots[at].take() {
+                    Some(mut recalled) => {
+                        recalled.signals.push(signal);
+                        recalled
+                    }
+                    None => continue,
+                },
+                None => {
+                    let Some(node) = read.node(ns, member)? else {
+                        continue;
+                    };
+                    let excluded = hidden.contains(&member)
+                        || (!query.labels.is_empty()
+                            && !query.labels.iter().any(|label| node.has_label(label)))
+                        || (query.labels.is_empty()
+                            && node.has_label(crate::communities::COMMUNITY))
+                        || query
+                            .within
+                            .as_ref()
+                            .is_some_and(|within| !within.contains(&member))
+                        || (!query.include_archived && node.has_label(ARCHIVED))
+                        || !superseders(read, ns, member, now)?.is_empty();
+                    if excluded {
+                        continue;
+                    }
+                    Recalled {
+                        node,
+                        score: seed_score * GRAPH_CEILING * strength,
+                        signals: vec![signal],
+                    }
+                }
+            };
+            placed.insert(member);
+            out.push(recalled);
+            brought += 1;
+        }
+    }
     Ok(out)
 }
 

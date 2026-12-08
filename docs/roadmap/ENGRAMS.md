@@ -1,11 +1,14 @@
 # Engrams: memories that are recalled together
 
-Status: phases 0 and 1 done. Phase 0 (the benchmark) changed how
+Status: phases 0 to 2 done. Phase 0 (the benchmark) changed how
 engrams are learned and how recall brings them back (see Measuring).
 Phase 1 is the library model, `grafeno_memory::engram`: stated engrams,
 strength, activation, `engrams_of`, `complete`, `weak_engrams` and
-`dissolve`, tested in `crates/grafeno-memory/tests/engrams.rs`. Recall
-does not follow engrams yet, and nothing reaches them over HTTP or MCP. No model runs in the engine for any of
+`dissolve`, tested in `crates/grafeno-memory/tests/engrams.rs`. Phase 2
+is completion in recall: `RecallQuery::engrams` (`EngramRecall`, off by
+default) bundles members after their seed, with `Signal::Engram`, tested
+in `crates/grafeno-memory/tests/engram_recall.rs`. Nothing learns
+engrams yet, and nothing reaches them over HTTP or MCP. No model runs in the engine for any of
 this; everything below is counting, decay and graph reads.
 
 ## Goal
@@ -131,17 +134,21 @@ A new option on `RecallQuery`, beside `expand`:
 
 ```rust
 pub struct EngramRecall {
+    /// Direct matches that bring back their engrams, best first (5).
+    pub seeds: usize,
     /// Engrams weaker than this are not followed (0.6).
     pub min_strength: f32,
     /// Members brought back per seed at most, strongest engram first (5).
     pub max_members: usize,
+    /// Half-life and rate, to decay strength to now.
+    pub dynamics: Dynamics,
 }
 ```
 
 After ranking, before the results are cut to `limit`:
 
-- **Seeds:** the same seeds as expansion (the best `seeds` direct
-  matches) look up their engrams through the incidence index.
+- **Seeds:** the best `seeds` direct matches (text or vector), after
+  ranking, look up their engrams through the incidence index.
 - **Bundled, not ranked:** the other members of each engram at or above
   `min_strength` come right after their seed, strongest engram first, up
   to `max_members` per seed; a member already above its seed stays where
@@ -151,9 +158,11 @@ After ranking, before the results are cut to `limit`:
   works while direct matches are fewer than `limit`, and fails when they
   crowd the results (a member ranks after every match that ties its
   seed). Bundling brought whole chains back in both cases.
-- **Seeds stay first:** a seed never moves down for its members, and no
-  member goes before the first result, so the numbered-article test
-  (`crates/grafeno-memory/tests/documents.rs`) cannot change.
+- **Order kept:** results keep their order among themselves; only
+  members move, to just after their seed. The first result stays first,
+  so the numbered-article test (`crates/grafeno-memory/tests/documents.rs`)
+  cannot change; results after a seed move down by the members it
+  brought, and the weakest fall past the limit.
 - **Skipped members:** archived members are skipped, and so is a member
   superseded by another (its replacement comes instead when it is a
   member too). A member the caller cannot read is skipped without saying
@@ -234,7 +243,7 @@ numbers go in `docs/benchmarks.md` either way.
 | --- | --- | --- |
 | 0 | The benchmark above, with engrams stubbed as stated groups (done 2026-12-08) | 3 days |
 | 1 | Model, effective strength, activation, stated engrams, `engrams_of`, `complete`, dissolve; library tests (done 2026-12-08) | 3–4 days |
-| 2 | Recall completion: `EngramRecall`, signal, ceiling, supersedes, archive and permission rules; tests that a member never overtakes its seed | 3–4 days |
+| 2 | Recall completion: `EngramRecall`, signal, bundling, supersedes, archive, label and permission rules; tests that seeds keep their places (done 2026-12-08) | 3–4 days |
 | 3 | Learning: accumulator, flush runner, pair table and its pruning, formation and joining rules, cluster forwarding; settings | 4–5 days |
 | 4 | Maintenance (weak and overlapping engrams, consolidation groups as engrams), HTTP, MCP, status, docs in both languages | 3–4 days |
 | 5 | Run the benchmark, decide the default, write the results | 2–3 days |

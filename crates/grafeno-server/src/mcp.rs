@@ -1053,6 +1053,13 @@ impl McpServer {
                             .collect();
                         format!("replaced by {} (ranked lower)", newer.join(", "))
                     }
+                    Signal::Engram { seed, strength, .. } => {
+                        let seed_name = match names.get(seed) {
+                            Some(name) => name.clone(),
+                            None => name_of(&read, ns, *seed),
+                        };
+                        format!("used together with {seed_name} (engram {strength:.2})")
+                    }
                 });
             }
             let mut item = json!({
@@ -3792,6 +3799,7 @@ impl QueryArgs {
             mode: self.mode,
             fusion: self.fusion()?,
             within: None,
+            engrams: None,
         })
     }
 }
