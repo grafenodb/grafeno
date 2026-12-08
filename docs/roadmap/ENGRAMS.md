@@ -1,6 +1,7 @@
 # Engrams: memories that are recalled together
 
-Status: design, not started. No model runs in the engine for any of
+Status: design; phase 0 (the benchmark) done, and its results changed
+how engrams are learned and how recall brings them back (see Measuring). No model runs in the engine for any of
 this; everything below is counting, decay and graph reads.
 
 ## Goal
@@ -83,15 +84,17 @@ every flush.
 Three sources, all producing the same record:
 
 1. **Learned from co-activation** (opt-in, `[engrams] learn = true`).
-   - When a `recall` or `context` with `touch` returns its results, the
-     members of the top `window` (5 by default) whose direct score is at
-     least `min_score` (0.3) of the best's are *co-activated*.
-   - The graph's own expansions don't count: only direct matches do.
-     Otherwise engrams would just copy edges.
-   - Each pair of them gets a count. That is 10 pairs for 5 results, kept
-     in the namespace's state table (`put_state`, kind `engram-pairs`), with
-     the time it was last seen.
-   - A pair seen `form_after` (3) times within `half_life` becomes an
+   - Memories the agent *used* in one task are *co-activated*: the ids it
+     passes to `touch` together, and the memories it marks as helpful
+     with `feedback` within one task (a checkpoint's task, or a
+     `session` the agent names). What recall merely returned does not
+     count: in phase 0, notes that matched as well as the members got
+     into the counted window, and chains split or never formed.
+   - A set larger than `window` (8 by default) is not counted: it says
+     little about which of its memories belong together.
+   - Each pair of them gets a count, kept in the namespace's state table
+     (`put_state`, kind `engram-pairs`), with the time it was last seen.
+   - A pair seen `form_after` (4) times within `half_life` becomes an
      engram, or joins the engram one of its two members is already in when
      that engram's other members co-occur with it too.
    - An engram already holding the co-activated members is activated
@@ -111,8 +114,8 @@ Three sources, all producing the same record:
   leader, through the writer: pair counts, activations and new engrams in
   one transaction. This is the same way the text embedder runs today
   (`crates/grafeno-server/src/embeddings.rs`).
-- In a cluster, a follower's recalls forward their co-activations with
-  the `touch` they already send.
+- In a cluster, a follower forwards co-activations with the `touch` it
+  already sends.
 - A server that stops before a flush loses at most `flush_secs` of
   learning, never data.
 
@@ -122,38 +125,39 @@ A new option on `RecallQuery`, beside `expand`:
 
 ```rust
 pub struct EngramRecall {
-    /// Share of a seed's score passed to the other members (0.5).
-    pub share: f32,
-    /// Engrams weaker than this are not followed (0.2).
+    /// Engrams weaker than this are not followed (0.6).
     pub min_strength: f32,
-    /// Members brought back per engram at most, strongest first (20).
+    /// Members brought back per seed at most, strongest engram first (5).
     pub max_members: usize,
 }
 ```
 
-After direct scores and before graph expansion:
+After ranking, before the results are cut to `limit`:
 
 - **Seeds:** the same seeds as expansion (the best `seeds` direct
   matches) look up their engrams through the incidence index.
-- **Score passed:** each other member of an engram at or above
-  `min_strength` receives `seed_score × share × effective`. A member
-  reached from several seeds adds up the same way graph shares do.
-- **Ceiling:** the same `GRAPH_CEILING` rule caps every member just below
-  the seed that reached it. A member that matches better on its own keeps
-  its own score. This is the guard that kept graph neighbors from
-  overtaking direct matches (the numbered-article test in
-  `crates/grafeno-memory/tests/documents.rs`), and it applies here
-  unchanged.
-- **Skipped or weakened members:** archived members are skipped. A member
-  superseded by another counts `SUPERSEDED_WEIGHT` of its share. A member
-  the caller cannot read is skipped without saying it exists, as graph
-  expansion does under collaborative memory.
+- **Bundled, not ranked:** the other members of each engram at or above
+  `min_strength` come right after their seed, strongest engram first, up
+  to `max_members` per seed; a member already above its seed stays where
+  it is. The results are then cut to `limit`, so members take the places
+  of the weakest matches. Phase 0 tried ranking members by a share of
+  their seed's score, capped just below it as graph neighbors are: that
+  works while direct matches are fewer than `limit`, and fails when they
+  crowd the results (a member ranks after every match that ties its
+  seed). Bundling brought whole chains back in both cases.
+- **Seeds stay first:** a seed never moves down for its members, and no
+  member goes before the first result, so the numbered-article test
+  (`crates/grafeno-memory/tests/documents.rs`) cannot change.
+- **Skipped members:** archived members are skipped, and so is a member
+  superseded by another (its replacement comes instead when it is a
+  member too). A member the caller cannot read is skipped without saying
+  it exists, as graph expansion does under collaborative memory.
 - **Signal:** each member says why it came back, with a new signal
   `Signal::Engram { engram, seed, strength }`.
 
-`None` by default until the benchmark shows a gain (see Measuring); then
-the default becomes the measured setting. HTTP and MCP `recall` and
-`context` take `engrams: true | {share, min_strength, max_members}`.
+`None` by default until it is measured on real usage (see Measuring).
+HTTP and MCP `recall` and `context` take
+`engrams: true | {min_strength, max_members}`.
 
 A separate read answers "what goes with this":
 - `engrams_of(node)` returns a node's engrams, strongest first, with their
@@ -181,14 +185,22 @@ A separate read answers "what goes with this":
 | HTTP | `GET /v1/{ns}/engrams?node=`, `POST /v1/{ns}/engrams` (stated), `POST /v1/{ns}/engrams/complete`, `DELETE /v1/{ns}/engrams/{id}`; `engrams` on `recall` and `context` |
 | MCP | tools `engrams` (for a node or a query), `engram_create`; `engrams` argument on `recall` and `context`; `maintain` reports weak and overlapping engrams |
 | GQ | nothing new: `MATCH HYPEREDGE (e:Engram)` already reads them |
-| Settings | `[engrams]`: `learn` (false), `window` (5), `min_score` (0.3), `form_after` (3), `rate` (0.2), `half_life_days` (30), `flush_secs` (10); every one by `grafeno config set engrams.<key>` |
+| Settings | `[engrams]`: `learn` (false), `window` (8), `form_after` (4), `rate` (0.2), `min_strength` (0.6), `half_life_days` (30), `flush_secs` (10); every one by `grafeno config set engrams.<key>` |
 | Status | `GET /v1/background` shows the engram runner: pairs held, engrams formed and activated, last flush |
 | Studio | later: a member's engrams in the node panel, members outlined together in the graph |
 
 ## Measuring
 
-Build the benchmark before the feature, as an example beside
-`retrieval_quality` (`crates/grafeno-memory/examples/engram_quality.rs`):
+Phase 0 is done: `crates/grafeno-memory/examples/engram_quality.rs`,
+with engrams stubbed in the example; results and limits in
+[benchmarks](../benchmarks.md#engrams-phase-0-cratesgrafeno-memoryexamplesengram_qualityrs).
+In short: stated engrams, and engrams learned from what the agent used,
+brought back 100 % of the chains, which recall alone never did (0 %),
+when members were bundled after their seed; ranked below the seed they
+failed once direct matches crowded the results, as event nodes did.
+Learning from returned results did not help. Repeated chance pairs
+formed wrong engrams unless `min_strength` sat above their strength.
+Latency did not move. What it measures:
 
 - **Co-used, not related.** Chains of three or four memories that share
   no words, no vector neighborhood and no edge: an incident, the runbook
@@ -214,7 +226,7 @@ numbers go in `docs/benchmarks.md` either way.
 
 | Phase | Work | Estimate |
 | --- | --- | --- |
-| 0 | The benchmark above, with engrams stubbed as stated groups | 3 days |
+| 0 | The benchmark above, with engrams stubbed as stated groups (done 2026-12-08) | 3 days |
 | 1 | Model, effective strength, activation, stated engrams, `engrams_of`, `complete`, dissolve; library tests | 3–4 days |
 | 2 | Recall completion: `EngramRecall`, signal, ceiling, supersedes, archive and permission rules; tests that a member never overtakes its seed | 3–4 days |
 | 3 | Learning: accumulator, flush runner, pair table and its pruning, formation and joining rules, cluster forwarding; settings | 4–5 days |
@@ -228,15 +240,24 @@ any learning.
 ## Risks and open questions
 
 - **Learning from noise.** Co-activation records what the agent did, not
-  what is true. `min_score`, `form_after` and decay are the guards, and
-  the noise benchmark sizes them. An agent can always dissolve an engram.
-- **Feedback loop.** An engram brings its members back, so they are
-  co-activated again and grow stronger. To break the loop, only direct
-  matches count as co-activation, never members that came back through
-  engrams or graph expansion.
+  what is true. `window`, `form_after`, `min_strength` and decay are the
+  guards; phase 0 showed a chance pair repeated as often as `form_after`
+  forms a wrong engram, and only `min_strength` above its strength kept
+  it out. Their defaults must come from real usage. An agent can always
+  dissolve an engram.
+- **Agents that rarely touch or give feedback** learn nothing. Learning
+  from what recall returned was the alternative, and phase 0 rules it
+  out; stated engrams remain for those agents.
+- **Feedback loop.** An engram brings its members back, the agent uses
+  them, and they are co-activated again. That is reinforcement by use,
+  as intended, but a wrong engram would feed itself the same way. To
+  break the loop, a member that came back only through an engram counts
+  as co-activated only when the agent marks it as helpful, not when it
+  is merely touched with the rest.
 - **Write volume.** One flush per `flush_secs` per namespace, at most.
-  The pair table is bounded by `window` pairs per recall and pruned by
-  age. Watch it on a namespace with heavy recall traffic.
+  The pair table grows by at most `window × (window − 1) / 2` pairs per
+  co-activated set and is pruned by age. Watch it on a namespace with
+  heavy traffic.
 - **Shared namespaces.** In collaborative memory, two agents with
   different views co-activate different sets. Open question: one pair
   table per namespace, or one per agent. Per namespace is simpler, and

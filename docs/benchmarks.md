@@ -1547,6 +1547,84 @@ with the ranking that exists. Limits as above, plus: sprints differ in a
 single word, a sharper test than real memories may pose; the vectors are
 not a model's; and C2 is tuned on the data it is scored on.
 
+## Engrams, phase 0 (`crates/grafeno-memory/examples/engram_quality.rs`)
+
+Whether following groups of memories that were used together
+([the engram design](roadmap/ENGRAMS.md)) brings back what recall cannot
+reach. 200 chains of three memories that share no words and no edge: an
+incident, the runbook that fixed it, the person who knew. Each memory
+also has notes that share its words and point to it. The test question
+names the incident only, and recall returns 10 results (default
+expansion and ranking, no embeddings, so runs differ only in latency).
+Engrams are stubbed in the example, outside the engine: a hyperedge
+`Engram` with a `strength`, followed after recall from the five best
+direct matches. Training works on each chain 5 times and, by chance, on
+the incident of one chain with the runbook of the next, once or three
+times. A pair seen 3 times forms an engram, with strength
+`1 − 0.8^count` (0.67 for a chain, 0.49 for a chance pair seen three
+times). Release build, 2026-12-08.
+
+With 2 distractor notes per memory (3 direct matches, fewer than the 10
+results):
+
+| Way | Whole chain | Chain found | Wrong members | Incident first | p50 ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| recall, no engrams | 0 % | 33 % | 0 % | 100 % | 0.02 | 0.02 |
+| event nodes, recall at depth 2 | 100 % | 100 % | 0 % | 100 % | 0.03 | 0.04 |
+| stated engrams, ranked below the seed | 100 % | 100 % | 0 % | 100 % | 0.02 | 0.03 |
+| stated engrams, bundled after the seed | 100 % | 100 % | 0 % | 100 % | 0.02 | 0.02 |
+| learned from returned results, noise ×1, bundled | 0 % | 67 % | 0 % | 100 % | 0.02 | 0.03 |
+| learned from used results, noise ×1, bundled, min strength 0.2 | 100 % | 100 % | 0 % | 100 % | 0.02 | 0.05 |
+| learned from used results, noise ×3, bundled, min strength 0.2 | 100 % | 100 % | 100 % | 100 % | 0.02 | 0.03 |
+| learned from used results, noise ×3, bundled, min strength 0.6 | 100 % | 100 % | 0 % | 100 % | 0.02 | 0.04 |
+
+With 8 distractor notes per memory (9 direct matches that tie the
+incident, for 10 results):
+
+| Way | Whole chain | Chain found | Wrong members | Incident first | p50 ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| recall, no engrams | 0 % | 33 % | 0 % | 100 % | 0.04 | 0.06 |
+| event nodes, recall at depth 2 | 0 % | 33 % | 0 % | 100 % | 0.08 | 0.11 |
+| stated engrams, ranked below the seed | 0 % | 67 % | 0 % | 100 % | 0.05 | 0.07 |
+| stated engrams, bundled after the seed | 100 % | 100 % | 0 % | 100 % | 0.05 | 0.06 |
+| learned from returned results, noise ×1, bundled | 0 % | 33 % | 0 % | 100 % | 0.05 | 0.07 |
+| learned from used results, noise ×1, bundled, min strength 0.2 | 100 % | 100 % | 0 % | 100 % | 0.05 | 0.10 |
+| learned from used results, noise ×3, bundled, min strength 0.2 | 100 % | 100 % | 100 % | 100 % | 0.05 | 0.07 |
+| learned from used results, noise ×3, bundled, min strength 0.6 | 100 % | 100 % | 0 % | 100 % | 0.05 | 0.07 |
+
+What it shows, and what it changes in the design:
+
+- **Ranking members below their seed fails when matches crowd the
+  results.** It works while the direct matches are fewer than the limit.
+  With nine notes that tie the incident, a member capped below its seed
+  ranks after all of them, and so does an event node's member two hops
+  away. Bundling the members right after their seed brings the whole
+  chain back in both cases, at the cost of the weakest direct matches,
+  and the incident stays first. Completion is bundled in the design now.
+- **Learning from what recall returns does not form the right engrams.**
+  The distractor notes match the training questions as well as the
+  members do, so the counted window mixes them in and chains split or
+  never form (67 % and 33 %, no better than without engrams with 8
+  notes). Learning from what the agent *used* (the memories it touched
+  or said helped in one task) forms one engram per chain. The design
+  learns from used memories now.
+- **Repeated chance pairs form wrong engrams.** A chance pair seen as
+  often as `form_after` forms an engram, and completion brings a member
+  of another chain back for every question (100 % wrong members). A
+  minimum strength above what a chance pair reaches (0.6 here) removes
+  them without losing a chain, but only because the chains were used
+  more often. `form_after` and `min_strength` need real usage to be set.
+- **Latency does not move**: a few hundredths of a millisecond, since a
+  node's engrams are one range read.
+
+Limits: the chains are built so that nothing else can find them, the
+sharpest case for engrams; distractors are notes, not memories that
+could be right; "used" is given exactly, while a real agent's feedback
+would be partial; strength does not decay during training. Event nodes
+reach chains as well as stated engrams do while results are not
+crowded, so stated engrams are worth it mainly for crowded namespaces
+and for groups an agent never states.
+
 ## CPU per request under concurrent users (`tools/bench-http`)
 
 Measured in containers, 2026-11-23: the server's CPU per request with 1,
