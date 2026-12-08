@@ -123,7 +123,8 @@ pub struct EngramRecall {
     /// Direct matches (text or vector) that bring back their engrams, best
     /// first.
     pub seeds: usize,
-    /// Engrams weaker than this (strength decayed to now) are not followed.
+    /// Engrams weaker than this (strength decayed to now) are not followed:
+    /// they faded. Chance pairs are kept out by `form_after`, not by this.
     pub min_strength: f32,
     /// Members brought back per seed at most, strongest engram first.
     pub max_members: usize,
@@ -134,7 +135,7 @@ impl Default for EngramRecall {
     fn default() -> Self {
         Self {
             seeds: 5,
-            min_strength: 0.6,
+            min_strength: 0.3,
             max_members: 5,
             dynamics: crate::engram::Dynamics::default(),
         }

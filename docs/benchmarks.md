@@ -1625,6 +1625,59 @@ reach chains as well as stated engrams do while results are not
 crowded, so stated engrams are worth it mainly for crowded namespaces
 and for groups an agent never states.
 
+## Engrams, phase 5 (`crates/grafeno-memory/examples/engram_defaults.rs`)
+
+The engine's engrams on the phase 0 fixture, to choose the defaults:
+200 chains of three memories, 8 distractor notes per memory, recall of
+"tell me {incident}" with 10 results. Engrams are written through the
+engine as an agent would: stated once (`create_engram`, strength 0.5), or
+learned with `engram::learn` and the default `window` 8 and `form_after`
+4 from uses of the whole chain, one a day, while each chance pair (the
+incident of one chain with the runbook of the next) is used as often as
+shown. The last use is some days before the test, so strength has
+decayed by then. Release build, 2026-12-08.
+
+| Settings | Engrams | 0 d | 7 d | 30 d | 90 d | 180 d |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| half-life 30 d, min 0.6 (before) | stated once | 0 % | 0 % | 0 % | 0 % | 0 % |
+| half-life 30 d, min 0.6 (before) | used 5 times, chance pairs 3 | 100 % | 100 % | 0 % | 0 % | 0 % |
+| half-life 30 d, min 0.6 (before) | used 8 times, chance pairs 3 | 100 % | 100 % | 0 % | 0 % | 0 % |
+| half-life 30 d, min 0.6 (before) | used 5 times, chance pairs 4 | 100 % | 100 % | 0 % | 0 % | 0 % |
+| half-life 90 d, min 0.3 (defaults) | stated once | 100 % | 100 % | 100 % | 0 % | 0 % |
+| half-life 90 d, min 0.3 (defaults) | used 5 times, chance pairs 3 | 100 % | 100 % | 100 % | 100 % | 0 % |
+| half-life 90 d, min 0.3 (defaults) | used 8 times, chance pairs 3 | 100 % | 100 % | 100 % | 100 % | 0 % |
+| half-life 90 d, min 0.3 (defaults) | used 5 times, chance pairs 4 | 100 % ✗ | 100 % ✗ | 100 % ✗ | 100 % | 0 % |
+
+Whole chains returned, by days since the last use; ✗ marks rows where
+every question also brought back a member of another chain (100 % wrong
+members); every other row had none. The incident stayed first in every
+row. With no engrams, following them changed nothing (0 % whole chains,
+p50 0.04 ms either way); with engrams, p50 was 0.05–0.06 ms and p95
+0.06–0.12 ms.
+
+What it shows, and what it changed:
+
+- **A stated engram was never followed** with the old defaults: it starts
+  at 0.5, below the minimum of 0.6. With 0.3 it is followed for about two
+  months without a use (0.5 halves to 0.25 in 90 days), and each use
+  strengthens it again.
+- **The old minimum kept chance pairs out by a hair, and real engrams
+  with them.** A pair used 4 times forms at 0.59, just under 0.6, so the
+  minimum hid it; but a week without a use took the real chains under
+  0.6 too, so learned engrams were forgotten within a month. Chance pairs
+  are now kept out by `form_after` alone (3 chance uses form nothing),
+  and `min_strength` only says when an engram has faded.
+- **A chance pair used as often as `form_after` is an engram.** Nothing
+  in the counts tells it from a real one; an agent can dissolve it, and
+  `maintain` lists weak and overlapping engrams. This is why `learn`
+  stays off by default.
+
+Defaults chosen: `half_life_days` 90 (was 30), `min_strength` 0.3 (was
+0.6); `window` 8, `form_after` 4, `rate` 0.2 and the stated strength 0.5
+stay. Learning and following engrams in recall stay off by default: the
+gain is real where chains exist, but whether agents report use well
+enough, and how often chance pairs repeat, needs real usage.
+
 ## CPU per request under concurrent users (`tools/bench-http`)
 
 Measured in containers, 2026-11-23: the server's CPU per request with 1,

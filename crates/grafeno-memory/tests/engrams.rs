@@ -29,9 +29,39 @@ fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-4
 }
 
+/// The tests count in days with a 30-day half-life.
+fn monthly() -> Dynamics {
+    Dynamics {
+        half_life_secs: 30.0 * 86_400.0,
+        ..Dynamics::default()
+    }
+}
+
+fn learning() -> LearnOptions {
+    LearnOptions {
+        dynamics: monthly(),
+        ..LearnOptions::default()
+    }
+}
+
+#[test]
+fn the_defaults_are_those_phase_5_chose() {
+    // docs/benchmarks.md, "Engrams, phase 5".
+    let defaults = Dynamics::default();
+    assert_eq!(defaults.half_life_secs, 90.0 * 86_400.0);
+    assert_eq!(defaults.rate, 0.2);
+    let learning = LearnOptions::default();
+    assert_eq!((learning.window, learning.form_after), (8, 4));
+    let min = grafeno_memory::EngramRecall::default().min_strength;
+    assert_eq!(min, 0.3);
+    // A stated engram and a freshly formed one are followed by recall.
+    let formed = 1.0 - (1.0 - defaults.rate).powi(learning.form_after as i32);
+    assert!(STATED_STRENGTH >= min && formed >= min);
+}
+
 #[test]
 fn strength_halves_each_half_life_and_activation_moves_it_toward_one() {
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     assert!(close(dynamics.effective(0.8, at(0), at(0)), 0.8));
     assert!(close(dynamics.effective(0.8, at(0), at(30)), 0.4));
     assert!(close(dynamics.effective(0.8, at(0), at(60)), 0.2));
@@ -49,7 +79,7 @@ fn strength_halves_each_half_life_and_activation_moves_it_toward_one() {
 fn a_stated_engram_is_found_from_each_member() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 4);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     let written = db
         .write(|tx| {
             create_engram(
@@ -94,7 +124,7 @@ fn a_stated_engram_is_found_from_each_member() {
 fn stating_the_same_members_again_activates_the_engram() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 3);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     let first = db
         .write(|tx| create_engram(tx, NS, NewEngram::stated(ids.clone()), at(0), &dynamics))
         .unwrap();
@@ -143,7 +173,7 @@ fn stating_the_same_members_again_activates_the_engram() {
 fn invalid_engrams_are_refused() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 2);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     for new in [
         NewEngram::stated(vec![ids[0]]),
         NewEngram::stated(vec![ids[0], ids[0]]),
@@ -170,7 +200,7 @@ fn invalid_engrams_are_refused() {
 fn engrams_of_a_node_come_strongest_first_after_decay() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 3);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     let (old, new) = db
         .write(|tx| {
             let old = create_engram(
@@ -209,7 +239,7 @@ fn completion_ranks_by_cue_nodes_held_times_strength() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 6);
     let (a, b, c, d, e, f) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     db.write(|tx| {
         create_engram(
             tx,
@@ -275,7 +305,7 @@ fn completion_ranks_by_cue_nodes_held_times_strength() {
 fn weak_engrams_are_proposed_and_dissolved_on_request() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 5);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     let (faded, few, strong, event) = db
         .write(|tx| {
             let faded = create_engram(
@@ -308,6 +338,7 @@ fn weak_engrams_are_proposed_and_dissolved_on_request() {
     let read = db.begin_read().unwrap();
     let options = WeakOptions {
         now: at(100),
+        dynamics,
         ..WeakOptions::default()
     };
     let weak = weak_engrams(&read, NS, &options).unwrap();
@@ -335,7 +366,7 @@ fn weak_engrams_are_proposed_and_dissolved_on_request() {
 fn deleting_or_merging_members_keeps_engrams_consistent() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 5);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     let (three, two) = db
         .write(|tx| {
             let three = create_engram(
@@ -395,7 +426,7 @@ fn learn_at(
 fn memories_used_together_often_enough_form_one_engram() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 4);
-    let options = LearnOptions::default();
+    let options = learning();
     let chain = [ids[0], ids[1], ids[2]];
     for day in 0..3 {
         let learned = learn_at(&db, &chain, day, &options);
@@ -432,7 +463,7 @@ fn a_memory_joins_an_engram_only_when_used_with_every_member() {
     let ids = nodes(&db, 4);
     let options = LearnOptions {
         form_after: 2,
-        ..LearnOptions::default()
+        ..learning()
     };
     let (a, b, c) = (ids[0], ids[1], ids[2]);
     learn_at(&db, &[a, b], 0, &options);
@@ -456,7 +487,7 @@ fn sets_too_large_or_too_small_and_old_pairs_do_not_count() {
     let options = LearnOptions {
         window: 3,
         form_after: 2,
-        ..LearnOptions::default()
+        ..learning()
     };
     assert!(learn_at(&db, &ids, 0, &options).skipped);
     assert!(learn_at(&db, &ids[..1], 0, &options).skipped);
@@ -486,7 +517,7 @@ fn sets_too_large_or_too_small_and_old_pairs_do_not_count() {
 fn stale_pair_counts_are_pruned() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 4);
-    let options = LearnOptions::default();
+    let options = learning();
     learn_at(&db, &[ids[0], ids[1]], 0, &options);
     learn_at(&db, &[ids[2], ids[3]], 20, &options);
     let half_life = options.dynamics.half_life_secs;
@@ -514,7 +545,7 @@ fn stale_pair_counts_are_pruned() {
 fn engrams_that_hold_mostly_the_same_members_are_reported() {
     let db = Grafeno::in_memory().unwrap();
     let ids = nodes(&db, 6);
-    let dynamics = Dynamics::default();
+    let dynamics = monthly();
     let (big, near, apart) = db
         .write(|tx| {
             let big = create_engram(

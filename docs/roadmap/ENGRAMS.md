@@ -1,6 +1,6 @@
 # Engrams: memories that are recalled together
 
-Status: phases 0 to 4 done. Phase 0 (the benchmark) changed how
+Status: phases 0 to 5 done. Phase 0 (the benchmark) changed how
 engrams are learned and how recall brings them back (see Measuring).
 Phase 1 is the library model, `grafeno_memory::engram`: stated engrams,
 strength, activation, `engrams_of`, `complete`, `weak_engrams` and
@@ -15,6 +15,9 @@ surfaces: `engrams` on recall and context over HTTP and MCP, the
 `engram_create`, `engrams` and `engram_dissolve`, weak and overlapping
 engrams in `maintain`, members released when a memory is deleted, and the
 user guide ([engrams.md](../engrams.md), [engramas.md](../engramas.md)).
+Phase 5 ran the engine's engrams on the benchmark with time between uses
+and chose the defaults: `half_life_days` 90 and `min_strength` 0.3 (see
+Measuring); learning and recall completion stay off by default.
 Offering consolidation groups as engrams and per-namespace counts in the
 status are left for later. No model runs in the engine for any of this;
 everything below is counting, decay and graph reads.
@@ -143,7 +146,7 @@ A new option on `RecallQuery`, beside `expand`:
 pub struct EngramRecall {
     /// Direct matches that bring back their engrams, best first (5).
     pub seeds: usize,
-    /// Engrams weaker than this are not followed (0.6).
+    /// Engrams weaker than this are not followed (0.3).
     pub min_strength: f32,
     /// Members brought back per seed at most, strongest engram first (5).
     pub max_members: usize,
@@ -210,7 +213,7 @@ A separate read answers "what goes with this":
 | HTTP | `GET /v1/{ns}/engrams?node=`, `POST /v1/{ns}/engrams` (stated), `POST /v1/{ns}/engrams/complete`, `GET /v1/{ns}/engrams/weak`, `DELETE /v1/{ns}/engrams/{id}`; `engrams` on `recall` and `context`; `together` on `touch` |
 | MCP | tools `used_together` (in `core`), `engrams` (for a node, or completion from `nodes`), `engram_create`, `engram_dissolve` (`admin`); `engrams` argument on `recall` and `context`; `maintain` reports weak and overlapping engrams; `grafeno mcp --learn-engrams` for a local database |
 | GQ | nothing new: `MATCH HYPEREDGE (e:Engram)` already reads them |
-| Settings | `[engrams]`: `learn` (false), `window` (8), `form_after` (4), `rate` (0.2), `min_strength` (0.6), `half_life_days` (30); every one by `grafeno config set engrams.<key>`, read when the server starts |
+| Settings | `[engrams]`: `learn` (false), `window` (8), `form_after` (4), `rate` (0.2), `min_strength` (0.3), `half_life_days` (90); every one by `grafeno config set engrams.<key>`, read when the server starts |
 | Status | `GET /v1/settings` shows `[engrams]`; counts of pairs and engrams per namespace later |
 | Studio | later: a member's engrams in the node panel, members outlined together in the graph |
 
@@ -225,7 +228,19 @@ when members were bundled after their seed; ranked below the seed they
 failed once direct matches crowded the results, as event nodes did.
 Learning from returned results did not help. Repeated chance pairs
 formed wrong engrams unless `min_strength` sat above their strength.
-Latency did not move. What it measures:
+Latency did not move.
+
+Phase 5 is done: `crates/grafeno-memory/examples/engram_defaults.rs`,
+through the engine, with days between uses and between the last use and
+the question
+([benchmarks](../benchmarks.md#engrams-phase-5-cratesgrafeno-memoryexamplesengram_defaultsrs)).
+With the first defaults (half-life 30 days, minimum 0.6) a stated engram
+was never followed and learned ones were lost within a month without a
+use; with half-life 90 days and minimum 0.3, stated engrams are followed
+for a month and learned ones for three, and chance pairs used fewer times
+than `form_after` form nothing. A chance pair used as often as
+`form_after` is indistinguishable from a real engram, so `learn` stays
+off by default. What phase 0 measures:
 
 - **Co-used, not related.** Chains of three or four memories that share
   no words, no vector neighborhood and no edge: an incident, the runbook
@@ -256,7 +271,7 @@ numbers go in `docs/benchmarks.md` either way.
 | 2 | Recall completion: `EngramRecall`, signal, bundling, supersedes, archive, label and permission rules; tests that seeds keep their places (done 2026-12-08) | 3–4 days |
 | 3 | Learning: pair table and its pruning, formation and joining rules, in the touch's write; `[engrams]` settings (done 2026-12-08) | 4–5 days |
 | 4 | Maintenance (weak and overlapping engrams), HTTP, MCP, docs in both languages (done 2026-12-08; consolidation groups as engrams and status counts deferred) | 3–4 days |
-| 5 | Run the benchmark, decide the default, write the results | 2–3 days |
+| 5 | Run the benchmark, decide the default, write the results (done 2026-12-08: half-life 90 days, minimum 0.3, learning and completion off by default) | 2–3 days |
 
 About four to five weeks in all. Phases 0 to 2 are useful on their own:
 stated engrams with completion give agents "these go together" without
@@ -265,11 +280,12 @@ any learning.
 ## Risks and open questions
 
 - **Learning from noise.** Co-activation records what the agent did, not
-  what is true. `window`, `form_after`, `min_strength` and decay are the
-  guards; phase 0 showed a chance pair repeated as often as `form_after`
-  forms a wrong engram, and only `min_strength` above its strength kept
-  it out. Their defaults must come from real usage. An agent can always
-  dissolve an engram.
+  what is true. `window` and `form_after` are the guards; phase 0 showed
+  a chance pair repeated as often as `form_after` forms a wrong engram,
+  and phase 5 that keeping it out with `min_strength` also hid real
+  engrams after a week without a use, so `min_strength` now only marks
+  faded engrams. The guards should be checked against real usage. An
+  agent can always dissolve an engram.
 - **Agents that rarely touch or give feedback** learn nothing. Learning
   from what recall returned was the alternative, and phase 0 rules it
   out; stated engrams remain for those agents.

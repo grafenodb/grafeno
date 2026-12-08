@@ -27,10 +27,10 @@ pub struct EngramsConfig {
     /// Share of what is missing to 1 an activation adds (0.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<f32>,
-    /// Strength halves every this many days without a use (30).
+    /// Strength halves every this many days without a use (90).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub half_life_days: Option<f64>,
-    /// Engrams weaker than this are not followed by recall (0.6).
+    /// Engrams weaker than this are not followed by recall (0.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_strength: Option<f32>,
 }
@@ -89,7 +89,7 @@ impl Default for Settings {
         Self {
             learn: false,
             learning: LearnOptions::default(),
-            min_strength: 0.6,
+            min_strength: 0.3,
         }
     }
 }

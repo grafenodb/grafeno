@@ -10,7 +10,7 @@ engrama sí: una vez que existe, un recall que encuentra a un miembro puede
 traer a los demás justo detrás.
 
 Los engramas se refuerzan cada vez que se usan y se debilitan cuando no
-(su fuerza se reduce a la mitad cada 30 días sin uso, calculado al leer).
+(su fuerza se reduce a la mitad cada 90 días sin uso, calculado al leer).
 No corre ningún modelo dentro del motor para nada de esto: conteo,
 decaimiento y lecturas de índices. El diseño, sus mediciones y lo que
 falta están en [roadmap/ENGRAMS.md](roadmap/ENGRAMS.md).
@@ -45,7 +45,7 @@ defecto:
 ```
 
 Las mejores coincidencias directas (5) traen a los otros miembros de sus
-engramas, de fuerza 0,6 o más, justo detrás de ellas, hasta 5 por
+engramas, de fuerza 0,3 o más, justo detrás de ellas, hasta 5 por
 coincidencia; después los resultados se cortan al límite, así que los
 miembros ocupan el lugar de las coincidencias más débiles. El primer
 resultado sigue primero, y los resultados mantienen su orden entre sí.
@@ -80,8 +80,8 @@ learn = false          # true: aprende de touch `together` y used_together
 window = 8             # los conjuntos más grandes no cuentan
 form_after = 4         # usos juntos que forman un engrama
 rate = 0.2             # fuerza que suma una activación, hacia 1
-half_life_days = 30    # la fuerza se reduce a la mitad sin uso
-min_strength = 0.6     # recall no sigue engramas más débiles
+half_life_days = 90    # la fuerza se reduce a la mitad sin uso
+min_strength = 0.3     # recall no sigue engramas más débiles
 ```
 
 Cada uno se cambia por comando y el servidor lo lee al arrancar:

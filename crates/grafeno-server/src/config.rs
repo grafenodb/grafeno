@@ -109,8 +109,8 @@
 //! window = 8             # larger sets are not counted
 //! form_after = 4         # uses together that form one
 //! rate = 0.2             # strength an activation adds, toward 1
-//! half_life_days = 30    # strength halves this often unused
-//! min_strength = 0.6     # weaker ones are not followed by recall
+//! half_life_days = 90    # strength halves this often unused
+//! min_strength = 0.3     # weaker ones are not followed by recall
 //!
 //! [embeddings]           # vectors from an embeddings endpoint
 //! url = "http://127.0.0.1:1234/v1/embeddings"

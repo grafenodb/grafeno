@@ -78,7 +78,7 @@ pub struct Dynamics {
 impl Default for Dynamics {
     fn default() -> Self {
         Self {
-            half_life_secs: 30.0 * DAY_SECS,
+            half_life_secs: 90.0 * DAY_SECS,
             rate: 0.2,
         }
     }

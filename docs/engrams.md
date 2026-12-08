@@ -9,7 +9,7 @@ do not lead from one to the others. An engram does: once it exists, a
 recall that finds one member can bring the others back right after it.
 
 Engrams grow stronger each time they are used and fade when they are not
-(their strength halves every 30 days without a use, computed when read).
+(their strength halves every 90 days without a use, computed when read).
 No model runs in the engine for any of this: counting, decay and index
 reads. The design, its measurements and what is left are in
 [roadmap/ENGRAMS.md](roadmap/ENGRAMS.md).
@@ -42,7 +42,7 @@ Report the memories you actually used, two to eight at a time.
 ```
 
 The best direct matches (5) bring the other members of their engrams, of
-strength 0.6 or more, right after them, up to 5 per match; then the
+strength 0.3 or more, right after them, up to 5 per match; then the
 results are cut to the limit, so members take the places of the weakest
 matches. The first result stays first, and results keep their order among
 themselves. Each member says why it came back with an `engram` signal (in
@@ -75,8 +75,8 @@ learn = false          # true: learn from touches `together` and used_together
 window = 8             # larger sets are not counted
 form_after = 4         # uses together that form an engram
 rate = 0.2             # strength an activation adds, toward 1
-half_life_days = 30    # strength halves this often without a use
-min_strength = 0.6     # weaker engrams are not followed by recall
+half_life_days = 90    # strength halves this often without a use
+min_strength = 0.3     # weaker engrams are not followed by recall
 ```
 
 Each is set by command and read when the server starts:

@@ -107,7 +107,7 @@ fn members_come_right_after_their_seed_even_when_matches_crowd_the_results() {
 
 #[test]
 fn weak_engrams_are_followed_only_below_the_minimum_asked() {
-    let f = fixture(2, 0.3);
+    let f = fixture(2, 0.25);
     let read = f.db.begin_read().unwrap();
     let got = ids(&ask(&read, 10, Some(EngramRecall::default())));
     assert!(!got.contains(&f.runbook));
