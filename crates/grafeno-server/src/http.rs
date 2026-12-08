@@ -87,6 +87,8 @@ pub struct AppState {
     pub collaboration: Arc<crate::collaboration::Collaboration>,
     /// Live traversal (`[live]`).
     pub live: crate::live::Settings,
+    /// Engrams (`[engrams]`).
+    pub engrams: crate::engrams::Settings,
     /// The embeddings providers (`[embeddings]`), if any is set.
     pub embeddings: Option<Arc<crate::embeddings::Embeddings>>,
     /// Which refusals reach the audit log, per source.
@@ -403,6 +405,7 @@ impl AppState {
             transactions: Arc::new(crate::transactions::Transactions::new(Default::default())),
             collaboration: Arc::default(),
             live: crate::live::Settings::default(),
+            engrams: crate::engrams::Settings::default(),
             embeddings: None,
         }
     }
@@ -480,6 +483,12 @@ impl AppState {
     /// Live traversal's settings (`[live]`).
     pub fn with_live(mut self, settings: crate::live::Settings) -> Self {
         self.live = settings;
+        self
+    }
+
+    /// Engrams' settings (`[engrams]`).
+    pub fn with_engrams(mut self, settings: crate::engrams::Settings) -> Self {
+        self.engrams = settings;
         self
     }
 
@@ -5950,14 +5959,31 @@ struct IdsInput {
     ids: Vec<NodeId>,
 }
 
-/// Records an access to each node now (as recall with `touch` does).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TouchInput {
+    ids: Vec<NodeId>,
+    /// The memories were used together, in one task: with `[engrams]
+    /// learn`, they count toward engrams.
+    #[serde(default)]
+    together: bool,
+}
+
+/// Records an access to each node now (as recall with `touch` does); with
+/// `together` and `[engrams] learn`, learns from them in the same write.
 async fn touch(
     State(state): State<AppState>,
     Path(ns): Path<String>,
-    Body(input): Body<IdsInput>,
+    Body(input): Body<TouchInput>,
 ) -> ApiResult<StatusCode> {
+    let learn = (input.together && state.engrams.learn).then_some(state.engrams.learning);
     write(&state, move |tx| {
-        tx.touch(&ns, &input.ids, Timestamp::now())
+        let now = Timestamp::now();
+        tx.touch(&ns, &input.ids, now)?;
+        if let Some(options) = &learn {
+            grafeno_memory::engram::learn(tx, &ns, &input.ids, now, options)?;
+        }
+        Ok(())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

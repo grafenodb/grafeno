@@ -4,8 +4,9 @@
 use grafeno::{Grafeno, NewHyperEdge, NewNode, NodeId, OnHyperEdges, Timestamp};
 use grafeno_memory::archive;
 use grafeno_memory::engram::{
-    CompleteOptions, Dynamics, ENGRAM, MEMBER, NewEngram, Origin, STATED_STRENGTH, WeakOptions,
-    Weakness, activate, complete, create_engram, dissolve, engrams_of, weak_engrams,
+    CompleteOptions, Dynamics, ENGRAM, LearnOptions, MEMBER, NewEngram, Origin, PAIRS,
+    STATED_STRENGTH, WeakOptions, Weakness, activate, complete, create_engram, dissolve,
+    engrams_of, learn, prune_pairs, weak_engrams,
 };
 
 const NS: &str = "engrams";
@@ -378,4 +379,133 @@ fn deleting_or_merging_members_keeps_engrams_consistent() {
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].id, three);
     assert!(moved[0].members.contains(&ids[0]) && moved[0].members.contains(&ids[3]));
+}
+
+fn learn_at(
+    db: &Grafeno,
+    used: &[NodeId],
+    day: i64,
+    options: &LearnOptions,
+) -> grafeno_memory::engram::Learned {
+    db.write(|tx| learn(tx, NS, used, at(day), options))
+        .unwrap()
+}
+
+#[test]
+fn memories_used_together_often_enough_form_one_engram() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 4);
+    let options = LearnOptions::default();
+    let chain = [ids[0], ids[1], ids[2]];
+    for day in 0..3 {
+        let learned = learn_at(&db, &chain, day, &options);
+        assert_eq!(learned.pairs, 3);
+        assert!(learned.formed.is_empty());
+    }
+    // The fourth use forms it: one pair forms, the third member joins.
+    let learned = learn_at(&db, &chain, 3, &options);
+    assert_eq!(learned.formed.len(), 1);
+    assert_eq!(learned.joined, learned.formed);
+    let read = db.begin_read().unwrap();
+    let found = engrams_of(&read, NS, ids[0], at(3), &options.dynamics).unwrap();
+    assert_eq!(found.len(), 1);
+    let mut members = chain.to_vec();
+    members.sort();
+    assert_eq!(found[0].members, members);
+    assert_eq!(found[0].origin, Origin::Coactivation);
+    assert!(found[0].strength > 0.59);
+    drop(read);
+
+    // The next use activates it instead of forming another.
+    let learned = learn_at(&db, &chain, 4, &options);
+    assert_eq!(learned.activated, vec![found[0].id]);
+    assert!(learned.formed.is_empty() && learned.joined.is_empty());
+    let read = db.begin_read().unwrap();
+    let again = engrams_of(&read, NS, ids[0], at(4), &options.dynamics).unwrap();
+    assert_eq!(again.len(), 1);
+    assert!(again[0].strength > found[0].strength);
+}
+
+#[test]
+fn a_memory_joins_an_engram_only_when_used_with_every_member() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 4);
+    let options = LearnOptions {
+        form_after: 2,
+        ..LearnOptions::default()
+    };
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    learn_at(&db, &[a, b], 0, &options);
+    let formed = learn_at(&db, &[a, b], 1, &options).formed;
+    assert_eq!(formed.len(), 1);
+    // c is used with a only: a pair of its own, not a member of {a, b}.
+    learn_at(&db, &[a, c], 2, &options);
+    let learned = learn_at(&db, &[a, c], 3, &options);
+    assert_eq!(learned.formed.len(), 1);
+    assert!(learned.joined.is_empty());
+    let read = db.begin_read().unwrap();
+    let of_a = engrams_of(&read, NS, a, at(3), &options.dynamics).unwrap();
+    assert_eq!(of_a.len(), 2);
+    assert!(of_a.iter().all(|e| e.members.len() == 2));
+}
+
+#[test]
+fn sets_too_large_or_too_small_and_old_pairs_do_not_count() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 4);
+    let options = LearnOptions {
+        window: 3,
+        form_after: 2,
+        ..LearnOptions::default()
+    };
+    assert!(learn_at(&db, &ids, 0, &options).skipped);
+    assert!(learn_at(&db, &ids[..1], 0, &options).skipped);
+    assert!(learn_at(&db, &[ids[0], ids[0]], 0, &options).skipped);
+    let read = db.begin_read().unwrap();
+    assert!(read.state_range(NS, PAIRS, "", 10).unwrap().is_empty());
+    drop(read);
+
+    // Two uses more than a half-life apart start over.
+    learn_at(&db, &[ids[0], ids[1]], 0, &options);
+    assert!(
+        learn_at(&db, &[ids[0], ids[1]], 31, &options)
+            .formed
+            .is_empty()
+    );
+    assert_eq!(
+        learn_at(&db, &[ids[0], ids[1]], 40, &options).formed.len(),
+        1
+    );
+
+    // Archived memories are left out of a set.
+    db.write(|tx| archive(tx, NS, &[ids[3]])).unwrap();
+    assert!(learn_at(&db, &[ids[2], ids[3]], 41, &options).skipped);
+}
+
+#[test]
+fn stale_pair_counts_are_pruned() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 4);
+    let options = LearnOptions::default();
+    learn_at(&db, &[ids[0], ids[1]], 0, &options);
+    learn_at(&db, &[ids[2], ids[3]], 20, &options);
+    let half_life = options.dynamics.half_life_secs;
+    let (deleted, next) = db
+        .write(|tx| prune_pairs(tx, NS, at(40), half_life, "", 100))
+        .unwrap();
+    assert_eq!((deleted, next), (1, None));
+    let read = db.begin_read().unwrap();
+    assert_eq!(read.state_range(NS, PAIRS, "", 10).unwrap().len(), 1);
+    drop(read);
+    // Page by page.
+    learn_at(&db, &[ids[0], ids[1]], 0, &options);
+    let (deleted, next) = db
+        .write(|tx| prune_pairs(tx, NS, at(100), half_life, "", 1))
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let next = next.expect("another page");
+    let (deleted, next) = db
+        .write(|tx| prune_pairs(tx, NS, at(100), half_life, &next, 1))
+        .unwrap();
+    assert_eq!((deleted, next), (1, None));
 }

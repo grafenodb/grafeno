@@ -504,7 +504,7 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 | `POST`   | `/v1/{ns}/match-rules/{label}/train`  | `{sample?, random_pairs?, candidates?, scan?, iterations?, seed?, save?}` | `{rule, scanned, random_pairs, candidate_pairs, labelled_pairs, matches, iterations}`: entrena la regla para el modelo `fellegi_sunter` sobre una instantánea y la guarda salvo que `save` sea false (admin) |
 | `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?, passes?}]` |
 | `GET`    | `/v1/{ns}/matches`                    | `?label=&limit=`                                        | `[{a, b, match}]`: pares que la regla considera iguales o para revisar |
-| `POST`   | `/v1/{ns}/touch`                      | `{ids}`                                                 | 204                           |
+| `POST`   | `/v1/{ns}/touch`                      | `{ids, together?}`                                      | 204                           |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |
 | `POST`   | `/v1/{ns}/archive`                    | `{ids}`                                                 | `{archived}`                  |
 | `GET`    | `/v1/{ns}/consolidation`              | `?older_than_days=&min_size=&labels=a,b&limit=`         | `[{entity, memories}]`        |
@@ -584,7 +584,11 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
   que un hecho `supersedes` vigente reemplazó tiene su puntuación
   multiplicada por `superseded_weight` (0,2 por defecto, 1 la deja como
   está), sin importar quién grabó cada uno, y lo dice en sus señales;
-  `touch` registra un acceso a cada resultado. `context` ordena sus
+  `touch` registra un acceso a cada resultado. `POST /v1/{ns}/touch`
+  registra un acceso a cada uno de `ids`; con `together: true` se usaron
+  juntos en una tarea, y con `[engrams] learn` activo cuentan para los
+  engramas (grupos de recuerdos usados juntos,
+  `docs/roadmap/ENGRAMS.md`), en la misma escritura. `context` ordena sus
   recuerdos del mismo modo. En un namespace con `language` (`en` o `es`,
   fijado en `/v1/namespaces/{ns}`), las palabras de los textos y de la
   pregunta se reducen a su raíz, también los verbos: «decidimos» encuentra

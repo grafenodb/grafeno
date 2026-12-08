@@ -297,3 +297,30 @@ async fn a_server_without_a_settings_file_says_so() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("settings file"), "{body}");
 }
+
+#[test]
+fn engram_settings_are_set_by_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grafeno.toml");
+    std::fs::write(&path, FILE).unwrap();
+    for (key, value) in [
+        ("learn", json!(true)),
+        ("window", json!(6)),
+        ("form_after", json!(3)),
+        ("rate", json!(0.3)),
+        ("half_life_days", json!(14)),
+        ("min_strength", json!(0.5)),
+    ] {
+        settings::set(&path, &format!("engrams.{key}"), &value).unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[engrams]"), "{text}");
+    let config: grafeno_server::config::Config = toml::from_str(&text).unwrap();
+    let engrams = config.engrams.settings();
+    assert!(engrams.learn);
+    assert_eq!(engrams.learning.window, 6);
+    assert_eq!(engrams.learning.form_after, 3);
+    assert_eq!(engrams.min_strength, 0.5);
+    // A key the section does not have is refused.
+    assert!(settings::set(&path, "engrams.learns", &json!(true)).is_err());
+}

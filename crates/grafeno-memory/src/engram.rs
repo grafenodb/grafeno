@@ -9,8 +9,10 @@
 //! (completion from part of a pattern); [`weak_engrams`] and [`dissolve`]
 //! clear the ones that faded.
 //!
-//! No model runs here: counting, decay and index reads only. Recall does not
-//! follow engrams yet (phase 2 of the roadmap).
+//! [`learn`] counts the memories an agent used together and forms, joins
+//! or activates engrams from them; recall follows them with
+//! [`crate::EngramRecall`]. No model runs here: counting, decay and index
+//! reads only.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -512,4 +514,280 @@ pub fn dissolve(tx: &mut WriteTx, ns: &str, ids: &[HyperEdgeId]) -> Result<usize
         }
     }
     Ok(dissolved)
+}
+
+/// The state kind that holds co-activation counts, one entry per pair.
+pub const PAIRS: &str = "engram-pairs";
+
+/// How engrams are learned from memories used together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LearnOptions {
+    /// Sets of more memories than this are not counted: they say little
+    /// about which of them belong together.
+    pub window: usize,
+    /// Times a pair must be used together, each within a half-life of the
+    /// last, to form an engram.
+    pub form_after: u32,
+    pub dynamics: Dynamics,
+}
+
+impl Default for LearnOptions {
+    fn default() -> Self {
+        Self {
+            window: 8,
+            form_after: 4,
+            dynamics: Dynamics::default(),
+        }
+    }
+}
+
+/// What [`learn`] did.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Learned {
+    /// Pairs counted.
+    pub pairs: usize,
+    /// Engrams that held two or more of the memories, activated.
+    pub activated: Vec<HyperEdgeId>,
+    /// Engrams formed.
+    pub formed: Vec<HyperEdgeId>,
+    /// Engrams a memory joined.
+    pub joined: Vec<HyperEdgeId>,
+    /// The set was larger than the window (or smaller than two) and was
+    /// not counted.
+    pub skipped: bool,
+}
+
+/// A pair's count and when it was last used together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pair {
+    count: u32,
+    last: Timestamp,
+}
+
+fn pair_key(a: NodeId, b: NodeId) -> String {
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    format!("{low}:{high}")
+}
+
+fn decode_pair(bytes: &[u8]) -> Option<Pair> {
+    let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    let last = i64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
+    Some(Pair {
+        count,
+        last: Timestamp::from_micros(last),
+    })
+}
+
+fn encode_pair(pair: Pair) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[..4].copy_from_slice(&pair.count.to_le_bytes());
+    out[4..].copy_from_slice(&pair.last.as_micros().to_le_bytes());
+    out
+}
+
+/// A pair's count as of `now`: a pair not used together for a half-life
+/// starts over.
+fn pair_count(
+    tx: &WriteTx,
+    ns: &str,
+    a: NodeId,
+    b: NodeId,
+    now: Timestamp,
+    half_life_secs: f64,
+) -> Result<u32> {
+    Ok(tx
+        .state(ns, PAIRS, &pair_key(a, b))?
+        .as_deref()
+        .and_then(decode_pair)
+        .filter(|pair| fresh(pair.last, now, half_life_secs))
+        .map_or(0, |pair| pair.count))
+}
+
+fn fresh(last: Timestamp, now: Timestamp, half_life_secs: f64) -> bool {
+    (now.as_micros() - last.as_micros()) as f64 / 1e6 <= half_life_secs
+}
+
+/// Learns from memories an agent used together (touched together, or said
+/// helped in one task), in the caller's transaction:
+///
+/// 1. every engram holding two or more of them is activated;
+/// 2. each pair of them counts one more use (a pair unused for a
+///    half-life starts over);
+/// 3. a pair used `form_after` times that no engram holds yet joins an
+///    engram one of its two memories is in, when the other memory was used
+///    that often with every member of it; otherwise it forms an engram of
+///    its own, with the strength its uses would have given it.
+///
+/// Memories that do not exist, or are archived, are left out. What recall
+/// merely returned is not a use: phase 0 of the roadmap showed it forms the
+/// wrong engrams.
+pub fn learn(
+    tx: &mut WriteTx,
+    ns: &str,
+    used: &[NodeId],
+    at: Timestamp,
+    options: &LearnOptions,
+) -> Result<Learned> {
+    let mut set: BTreeSet<NodeId> = BTreeSet::new();
+    for &id in used {
+        if tx
+            .node(ns, id)?
+            .is_some_and(|node| !node.has_label(ARCHIVED))
+        {
+            set.insert(id);
+        }
+    }
+    let mut learned = Learned::default();
+    if set.len() < 2 || set.len() > options.window {
+        learned.skipped = true;
+        return Ok(learned);
+    }
+    let set: Vec<NodeId> = set.into_iter().collect();
+    let half_life = options.dynamics.half_life_secs;
+
+    // 1. Engrams that hold two or more of the memories.
+    let mut seen: BTreeSet<HyperEdgeId> = BTreeSet::new();
+    for &id in &set {
+        for engram_id in tx.hyperedge_ids_of(ns, id, Some(ENGRAM))? {
+            if !seen.insert(engram_id) {
+                continue;
+            }
+            if let Some(edge) = tx.hyperedge(ns, engram_id)?
+                && edge.expired_at.is_none()
+                && members_of(&edge).iter().filter(|m| set.contains(m)).count() >= 2
+            {
+                activate(tx, ns, engram_id, at, &options.dynamics)?;
+                learned.activated.push(engram_id);
+            }
+        }
+    }
+
+    // 2. Count the pairs.
+    let mut counts: Vec<((NodeId, NodeId), u32)> = Vec::new();
+    for (i, &a) in set.iter().enumerate() {
+        for &b in &set[i + 1..] {
+            let count = pair_count(tx, ns, a, b, at, half_life)?.saturating_add(1);
+            tx.put_state(
+                ns,
+                PAIRS,
+                &pair_key(a, b),
+                &encode_pair(Pair { count, last: at }),
+            )?;
+            counts.push(((a, b), count));
+            learned.pairs += 1;
+        }
+    }
+
+    // 3. Pairs that reached the threshold.
+    let max = grafeno::DEFAULT_MAX_PARTICIPANTS;
+    for ((a, b), count) in counts {
+        if count < options.form_after {
+            continue;
+        }
+        let engrams_of_a = current_engrams(tx, ns, a)?;
+        if engrams_of_a.iter().any(|(_, members)| members.contains(&b)) {
+            continue;
+        }
+        let engrams_of_b = current_engrams(tx, ns, b)?;
+        let mut joined = None;
+        for (newcomer, engrams) in [(b, &engrams_of_a), (a, &engrams_of_b)] {
+            for (id, members) in engrams {
+                if members.len() >= max {
+                    continue;
+                }
+                let mut fits = true;
+                for &member in members {
+                    if pair_count(tx, ns, member, newcomer, at, half_life)? < options.form_after {
+                        fits = false;
+                        break;
+                    }
+                }
+                if fits {
+                    joined = Some((*id, members.clone(), newcomer));
+                    break;
+                }
+            }
+            if joined.is_some() {
+                break;
+            }
+        }
+        match joined {
+            Some((id, members, newcomer)) => {
+                let mut participants: Vec<grafeno::Participant> = members
+                    .iter()
+                    .chain(std::iter::once(&newcomer))
+                    .map(|&node| grafeno::Participant::with_role(node, MEMBER))
+                    .collect();
+                participants.sort_by_key(|p| p.node);
+                tx.set_hyperedge_participants(ns, id, participants)?;
+                activate(tx, ns, id, at, &options.dynamics)?;
+                learned.joined.push(id);
+            }
+            None => {
+                let strength = 1.0 - (1.0 - options.dynamics.rate).powi(count as i32);
+                let written = create_engram(
+                    tx,
+                    ns,
+                    NewEngram {
+                        members: vec![a, b],
+                        strength: strength.clamp(0.0, 1.0),
+                        origin: Origin::Coactivation,
+                        reason: None,
+                    },
+                    at,
+                    &options.dynamics,
+                )?;
+                if written.created {
+                    let mut props = Props::new();
+                    props.insert("activations".into(), Value::from(count));
+                    tx.set_hyperedge_props(ns, written.engram.id, props)?;
+                    learned.formed.push(written.engram.id);
+                }
+            }
+        }
+    }
+    Ok(learned)
+}
+
+/// The engrams `node` is a member of now, with their members.
+fn current_engrams(
+    tx: &WriteTx,
+    ns: &str,
+    node: NodeId,
+) -> Result<Vec<(HyperEdgeId, BTreeSet<NodeId>)>> {
+    let mut out = Vec::new();
+    for id in tx.hyperedge_ids_of(ns, node, Some(ENGRAM))? {
+        if let Some(edge) = tx.hyperedge(ns, id)?
+            && edge.expired_at.is_none()
+        {
+            let members = members_of(&edge);
+            if members.contains(&node) {
+                out.push((id, members));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Deletes up to `limit` pair counts not used together for a half-life,
+/// from the key `start` on; returns how many were deleted and where to go
+/// on (`None` once every pair was looked at).
+pub fn prune_pairs(
+    tx: &mut WriteTx,
+    ns: &str,
+    now: Timestamp,
+    half_life_secs: f64,
+    start: &str,
+    limit: usize,
+) -> Result<(usize, Option<String>)> {
+    let page = tx.state_range(ns, PAIRS, start, limit.max(1) + 1)?;
+    let next = (page.len() > limit.max(1)).then(|| page[limit.max(1)].0.clone());
+    let mut deleted = 0;
+    for (key, value) in page.into_iter().take(limit.max(1)) {
+        let stale = decode_pair(&value).is_none_or(|pair| !fresh(pair.last, now, half_life_secs));
+        if stale && tx.delete_state(ns, PAIRS, &key)? {
+            deleted += 1;
+        }
+    }
+    Ok((deleted, next))
 }

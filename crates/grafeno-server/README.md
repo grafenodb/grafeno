@@ -495,7 +495,7 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `POST`   | `/v1/{ns}/match-rules/{label}/train`  | `{sample?, random_pairs?, candidates?, scan?, iterations?, seed?, save?}` | `{rule, scanned, random_pairs, candidate_pairs, labelled_pairs, matches, iterations}`: trains the rule for the `fellegi_sunter` model on a snapshot and stores it unless `save` is false (admin) |
 | `POST`   | `/v1/{ns}/match`                      | `{label, props, neighbors?, limit?, rule?}`             | `[{node, score, decision, decided_by, fields, neighbors, bits?, passes?}]` |
 | `GET`    | `/v1/{ns}/matches`                    | `?label=&limit=`                                        | `[{a, b, match}]`: pairs the rule calls same or to review |
-| `POST`   | `/v1/{ns}/touch`                      | `{ids}`                                                 | 204                           |
+| `POST`   | `/v1/{ns}/touch`                      | `{ids, together?}`                                      | 204                           |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |
 | `POST`   | `/v1/{ns}/archive`                    | `{ids}`                                                 | `{archived}`                  |
 | `GET`    | `/v1/{ns}/consolidation`              | `?older_than_days=&min_size=&labels=a,b&limit=`         | `[{entity, memories}]`        |
@@ -571,6 +571,10 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
   fact true now replaced has its score multiplied by `superseded_weight`
   (0.2 by default, 1 to leave it as it is), whoever recorded either, and
   says so in its signals; `touch` records an access to each result.
+  `POST /v1/{ns}/touch` records an access to each of `ids`; with
+  `together: true` they were used together in one task, and with
+  `[engrams] learn` on they count toward engrams (groups of memories used
+  together, `docs/roadmap/ENGRAMS.md`), in the same write.
   `context` ranks its memories the same way. In a namespace with a
   `language` (`en` or `es`, set on `/v1/namespaces/{ns}`), the words of
   node texts and of the question are reduced to their stem, verbs too:

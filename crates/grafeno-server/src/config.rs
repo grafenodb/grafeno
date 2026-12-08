@@ -104,6 +104,14 @@
 //! enabled = true         # false: the stream is off
 //! max_watchers = 8       # streams open at once
 //!
+//! [engrams]              # groups of memories used together
+//! learn = false          # true: learn them from touches `together`
+//! window = 8             # larger sets are not counted
+//! form_after = 4         # uses together that form one
+//! rate = 0.2             # strength an activation adds, toward 1
+//! half_life_days = 30    # strength halves this often unused
+//! min_strength = 0.6     # weaker ones are not followed by recall
+//!
 //! [embeddings]           # vectors from an embeddings endpoint
 //! url = "http://127.0.0.1:1234/v1/embeddings"
 //! model = "an-embedding-model"
@@ -193,6 +201,12 @@ pub struct Config {
     /// Live traversal (`GET /v1/{ns}/live`).
     #[serde(default, skip_serializing_if = "crate::live::LiveConfig::is_empty")]
     pub live: crate::live::LiveConfig,
+    /// Engrams: groups of memories used together.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::engrams::EngramsConfig::is_empty"
+    )]
+    pub engrams: crate::engrams::EngramsConfig,
     /// Embeddings from a provider outside the engine.
     #[serde(
         default,

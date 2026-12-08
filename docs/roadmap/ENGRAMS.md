@@ -1,14 +1,16 @@
 # Engrams: memories that are recalled together
 
-Status: phases 0 to 2 done. Phase 0 (the benchmark) changed how
+Status: phases 0 to 3 done. Phase 0 (the benchmark) changed how
 engrams are learned and how recall brings them back (see Measuring).
 Phase 1 is the library model, `grafeno_memory::engram`: stated engrams,
 strength, activation, `engrams_of`, `complete`, `weak_engrams` and
 `dissolve`, tested in `crates/grafeno-memory/tests/engrams.rs`. Phase 2
 is completion in recall: `RecallQuery::engrams` (`EngramRecall`, off by
 default) bundles members after their seed, with `Signal::Engram`, tested
-in `crates/grafeno-memory/tests/engram_recall.rs`. Nothing learns
-engrams yet, and nothing reaches them over HTTP or MCP. No model runs in the engine for any of
+in `crates/grafeno-memory/tests/engram_recall.rs`. Phase 3 is learning:
+`learn` and `prune_pairs`, and `[engrams] learn` in the server, which
+learns from `POST /v1/{ns}/touch` with `together: true`. Recall over HTTP
+and MCP does not follow engrams yet, and MCP has no way to report use. No model runs in the engine for any of
 this; everything below is counting, decay and graph reads.
 
 ## Goal
@@ -84,7 +86,7 @@ never returned, only followed, and the benchmark below must show they
 bring back what neither event nodes nor edges do.
 
 Property history must stay off for the `Engram` label: strengths change on
-every flush.
+every activation.
 
 ## Forming engrams
 
@@ -92,22 +94,24 @@ Three sources, all producing the same record:
 
 1. **Learned from co-activation** (opt-in, `[engrams] learn = true`).
    - Memories the agent *used* in one task are *co-activated*: the ids it
-     passes to `touch` together, and the memories it marks as helpful
-     with `feedback` within one task (a checkpoint's task, or a
-     `session` the agent names). What recall merely returned does not
+     passes to `POST /v1/{ns}/touch` with `together: true` (phase 3), and
+     in phase 4 the memories an MCP agent marks as useful within one
+     task. What recall merely returned does not
      count: in phase 0, notes that matched as well as the members got
      into the counted window, and chains split or never formed.
    - A set larger than `window` (8 by default) is not counted: it says
      little about which of its memories belong together.
+   - Every engram holding two or more of the set is activated.
    - Each pair of them gets a count, kept in the namespace's state table
-     (`put_state`, kind `engram-pairs`), with the time it was last seen.
-   - A pair seen `form_after` (4) times within `half_life` becomes an
-     engram, or joins the engram one of its two members is already in when
-     that engram's other members co-occur with it too.
-   - An engram already holding the co-activated members is activated
-     instead.
-   - Pairs not seen for `half_life` are dropped at the next flush, so the
-     table stays small.
+     (kind `engram-pairs`), with the time it was last used together; a
+     pair unused for `half_life` starts over.
+   - A pair used `form_after` (4) times that no engram holds yet joins an
+     engram one of its two members is in, when the other member was used
+     that often with every member of it; otherwise it forms an engram of
+     its own, with the strength its uses would have given it
+     (`1 − (1 − rate)^count`).
+   - `prune_pairs` deletes the counts unused for `half_life`, page by
+     page (maintenance runs it in phase 4).
 2. **Stated** by an agent: `engram_create` with the members and a reason,
    strength 0.5. For "these belong together", said once. Stating exactly
    the members of an engram that exists activates it instead of writing
@@ -116,17 +120,14 @@ Three sources, all producing the same record:
    clusters of memories, so maintenance can offer each one as an engram
    (`origin: consolidation`) instead of, or beside, a summary.
 
-**Writes stay off the read path.**
-- Recall stays a read. Co-activations go into an in-memory accumulator
-  per namespace.
-- A background runner flushes them every `flush_secs` (10), on the
-  leader, through the writer: pair counts, activations and new engrams in
-  one transaction. This is the same way the text embedder runs today
-  (`crates/grafeno-server/src/embeddings.rs`).
-- In a cluster, a follower forwards co-activations with the `touch` it
-  already sends.
-- A server that stops before a flush loses at most `flush_secs` of
-  learning, never data.
+**Writes stay off the read path.** Recall stays a read. Learning happens
+in the write a `touch` already makes (`grafeno_memory::engram::learn`,
+called by the server when `[engrams] learn` is on): pair counts,
+activations and new engrams commit with the accesses, go to the leader
+on a cluster like any write, and nothing is held in memory or lost on a
+restart. The design first had an accumulator flushed by a background
+runner; once learning came from explicit touches instead of every
+recall, the write it needed was already there.
 
 ## Recall: completing an engram
 
@@ -200,8 +201,8 @@ A separate read answers "what goes with this":
 | HTTP | `GET /v1/{ns}/engrams?node=`, `POST /v1/{ns}/engrams` (stated), `POST /v1/{ns}/engrams/complete`, `DELETE /v1/{ns}/engrams/{id}`; `engrams` on `recall` and `context` |
 | MCP | tools `engrams` (for a node or a query), `engram_create`; `engrams` argument on `recall` and `context`; `maintain` reports weak and overlapping engrams |
 | GQ | nothing new: `MATCH HYPEREDGE (e:Engram)` already reads them |
-| Settings | `[engrams]`: `learn` (false), `window` (8), `form_after` (4), `rate` (0.2), `min_strength` (0.6), `half_life_days` (30), `flush_secs` (10); every one by `grafeno config set engrams.<key>` |
-| Status | `GET /v1/background` shows the engram runner: pairs held, engrams formed and activated, last flush |
+| Settings | `[engrams]`: `learn` (false), `window` (8), `form_after` (4), `rate` (0.2), `min_strength` (0.6), `half_life_days` (30); every one by `grafeno config set engrams.<key>`, read when the server starts |
+| Status | `GET /v1/settings` shows `[engrams]`; counts of pairs and engrams per namespace come with phase 4 |
 | Studio | later: a member's engrams in the node panel, members outlined together in the graph |
 
 ## Measuring
@@ -244,7 +245,7 @@ numbers go in `docs/benchmarks.md` either way.
 | 0 | The benchmark above, with engrams stubbed as stated groups (done 2026-12-08) | 3 days |
 | 1 | Model, effective strength, activation, stated engrams, `engrams_of`, `complete`, dissolve; library tests (done 2026-12-08) | 3–4 days |
 | 2 | Recall completion: `EngramRecall`, signal, bundling, supersedes, archive, label and permission rules; tests that seeds keep their places (done 2026-12-08) | 3–4 days |
-| 3 | Learning: accumulator, flush runner, pair table and its pruning, formation and joining rules, cluster forwarding; settings | 4–5 days |
+| 3 | Learning: pair table and its pruning, formation and joining rules, in the touch's write; `[engrams]` settings (done 2026-12-08) | 4–5 days |
 | 4 | Maintenance (weak and overlapping engrams, consolidation groups as engrams), HTTP, MCP, status, docs in both languages | 3–4 days |
 | 5 | Run the benchmark, decide the default, write the results | 2–3 days |
 
@@ -269,7 +270,8 @@ any learning.
   break the loop, a member that came back only through an engram counts
   as co-activated only when the agent marks it as helpful, not when it
   is merely touched with the rest.
-- **Write volume.** One flush per `flush_secs` per namespace, at most.
+- **Write volume.** Only touches `together` write pairs, in their own
+  write.
   The pair table grows by at most `window × (window − 1) / 2` pairs per
   co-activated set and is pruned by age. Watch it on a namespace with
   heavy traffic.

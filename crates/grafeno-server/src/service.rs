@@ -52,6 +52,8 @@ pub struct ServerSettings {
     pub collaboration: crate::collaboration::CollaborationSettings,
     /// Live traversal (`[live]`).
     pub live: crate::live::Settings,
+    /// Engrams (`[engrams]`).
+    pub engrams: crate::engrams::Settings,
     /// Embeddings from a provider outside the engine (`[embeddings]`).
     pub embeddings: crate::embeddings::EmbeddingsConfig,
     /// How much of the audit log is kept (14.5).
@@ -128,6 +130,7 @@ impl ServerSettings {
             transactions: config.transactions.settings(),
             collaboration: config.collaboration.settings(),
             live: config.live.settings(),
+            engrams: config.engrams.settings(),
             embeddings: config.embeddings.clone(),
             audit: config.audit.retention(),
             background: config.background.clone(),
@@ -208,6 +211,7 @@ impl ServerSettings {
                 "enabled": self.live.enabled,
                 "max_watchers": self.live.max_watchers,
             },
+            "engrams": self.engrams.public_view(),
             "changes": {
                 "enabled": self.changes.enabled,
                 "max_entries": self.changes.max_entries,
@@ -271,6 +275,7 @@ pub fn run(
         .with_transactions(settings.transactions)
         .with_collaboration(settings.collaboration)
         .with_live(settings.live.clone())
+        .with_engrams(settings.engrams)
         .with_embedding_providers(embeddings)
         .with_import_chunk(settings.import_chunk)
         .with_limits(settings.limits.clone())
