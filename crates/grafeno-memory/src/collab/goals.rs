@@ -12,6 +12,8 @@
 use grafeno::{Error, NewNode, NodeId, ReadTx, Result, Timestamp, WriteTx};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use super::identity::{StateRead, load, store};
 use super::tasks::{self, Status as TaskStatus};
@@ -106,18 +108,23 @@ pub struct Progress {
     pub open: Vec<Value>,
 }
 
-/// A title compared with another: case, spaces and punctuation left out.
+/// A title compared with another: case, accents, spaces and punctuation left out.
 fn normal(title: &str) -> String {
-    title
-        .chars()
+    folded(title)
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
 }
 
+/// The title's letters without their accents (`é` is `e`).
+fn folded(title: &str) -> impl Iterator<Item = char> + '_ {
+    title.nfkd().filter(|c| !is_combining_mark(*c))
+}
+
 /// A key made from a title: its first words, lowercase, joined by `-`.
 fn slug(title: &str) -> String {
     let mut out = String::new();
+    let title: String = folded(title).collect();
     for word in title
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -419,4 +426,22 @@ pub fn end(
     let event = if complete { "completed" } else { "cancelled" };
     save(tx, ns, &mut goal, event, agent)?;
     Ok(Ok(goal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_match_and_key_without_their_accents() {
+        assert_eq!(
+            slug("Créame una aplicación, ¡ya!"),
+            "creame-una-aplicacion-ya"
+        );
+        assert_eq!(
+            normal("Créame una aplicación."),
+            normal("creame una aplicacion")
+        );
+        assert_eq!(slug("¿?"), "goal");
+    }
 }

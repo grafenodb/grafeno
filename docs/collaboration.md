@@ -178,8 +178,8 @@ goal_join {title: "<the request, as the user gave it>"}
 - **The others join it** (`role: "member"`): they claim its tasks instead
   of starting on their own; with no task yet, they wait for the plan
   (`events_sync` with `wait_seconds`).
-- **A goal is found** by `id`, else by the same title (case, spaces and
-  punctuation aside), else it is the namespace's one open goal (the same
+- **A goal is found** by `id`, else by the same title (case, accents, spaces
+  and punctuation aside), else it is the namespace's one open goal (the same
   request, worded otherwise). Pass an `id` for a separate piece of work
   while another goal is open.
 - **Closing it**: `goal_end {id, how: "complete", summary}` once every
