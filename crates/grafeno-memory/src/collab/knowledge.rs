@@ -405,6 +405,8 @@ pub fn supersede(
     }
     fact.sources = evidence.to_vec();
     let fact = tx.create_edge(ns, fact)?;
+    // The engrams the old version was in hold the new one in its place.
+    crate::engram::reconsolidate(tx, ns, old, crate::engram::Change::Replaced { by: id }, now)?;
     // Where the old version was, the new one is.
     for (_, locus) in tx.neighbor_ids(
         ns,
@@ -575,6 +577,17 @@ pub fn resolve(
             tx.add_label(ns, id, ARCHIVED)?;
             archived.push(id);
         }
+    }
+    // An engram does not keep what was settled as wrong: a newer version
+    // takes its place, or it leaves.
+    for &id in &archived {
+        let current = crate::engram::current_of(tx, ns, id, now)?;
+        let change = if current == id {
+            crate::engram::Change::Obsolete
+        } else {
+            crate::engram::Change::Replaced { by: current }
+        };
+        crate::engram::reconsolidate(tx, ns, id, change, now)?;
     }
     if outcome == Outcome::Both {
         tx.retract_edge(ns, fact)?;

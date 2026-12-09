@@ -200,3 +200,52 @@ fn a_context_leaves_out_facts_about_archived_memories() {
     );
     let _ = owner;
 }
+
+#[test]
+fn a_new_version_or_a_settled_contradiction_reconsolidates_engrams() {
+    use grafeno_memory::collab::knowledge::{
+        Change as Version, Outcome, Replacement, contradict, resolve, supersede,
+    };
+    let (db, ids) = setup(5);
+    let engram = state(&db, &[ids[0], ids[1], ids[2], ids[3]]);
+    let now = Timestamp::now();
+    // A new version of ids[0] takes its place.
+    let newer = db
+        .write(|tx| {
+            supersede(
+                tx,
+                NS,
+                "codex",
+                ids[0],
+                None,
+                Version::Supersession,
+                &Replacement {
+                    text: "memory 0, revised".into(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+                now,
+            )
+        })
+        .unwrap()
+        .unwrap()
+        .new;
+    let members = |db: &Grafeno| {
+        let read = db.begin_read().unwrap();
+        let edge = read.hyperedge(NS, engram).unwrap().unwrap();
+        let mut members: Vec<NodeId> = edge.participants.iter().map(|p| p.node).collect();
+        members.sort();
+        members
+    };
+    assert!(members(&db).contains(&newer));
+    assert!(!members(&db).contains(&ids[0]));
+    // ids[4] contradicts ids[1] and wins: ids[1] is archived and leaves.
+    db.write(|tx| {
+        let (fact, _) = contradict(tx, NS, "grok", ids[4], ids[1], Some("wrong"), &[], now)?;
+        resolve(tx, NS, "claude", fact, Outcome::First, None, &[], now)
+    })
+    .unwrap();
+    assert!(!members(&db).contains(&ids[1]));
+    assert!(members(&db).contains(&ids[2]));
+}
