@@ -13,6 +13,15 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## Unreleased
+
+- Goals for collaborative memory: `goal_join`, `goal_get` and `goal_end`
+  (and `goal` on `task_create`). Agents given the same request share one
+  goal: the first opens and plans it as tasks, the others join it and
+  take its tasks, and once it is completed an agent asking for it is told
+  there is nothing left to do (`role: "done"`); everyone on it sees
+  `goal.completed`. `agent_start` lists the goals.
+
 ## 0.10.0 (2026-12-09)
 
 Engrams and an associative palace: memories that were used together come

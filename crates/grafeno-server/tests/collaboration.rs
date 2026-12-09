@@ -109,6 +109,9 @@ fn profiles_decide_which_tools_are_offered() {
             "knowledge_contradict",
             "knowledge_resolve",
             "events_sync",
+            "goal_join",
+            "goal_get",
+            "goal_end",
             "batch"
         ]
     );
@@ -359,7 +362,7 @@ async fn agents_over_http_are_bound_to_their_keys() {
     )
     .await;
     assert!(ok, "{listed}");
-    assert_eq!(names(&listed["tools"]).len(), 24);
+    assert_eq!(names(&listed["tools"]).len(), 27);
 
     let ana = key(&app, "ana").await;
     let bob = key(&app, "bob").await;
@@ -1341,4 +1344,115 @@ fn an_agent_that_stops_its_heartbeats_shows_as_absent() {
             .any(|c| c["type"] == "agent.absent"),
         "{again}"
     );
+}
+
+#[test]
+fn agents_given_the_same_request_share_one_goal_and_stop_once_it_is_done() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let ana = server(&db, &collab, "ana");
+    let bo = server(&db, &collab, "bo");
+    let cy = server(&db, &collab, "cy");
+    let a = call(&ana, "agent_register", json!({ "agent_id": "ana-bot" })).unwrap();
+    call(&bo, "agent_register", json!({ "agent_id": "bo-bot" })).unwrap();
+    call(&cy, "agent_register", json!({ "agent_id": "cy-bot" })).unwrap();
+
+    // The first opens it and plans it; the next, worded alike, joins it.
+    let opened = call(
+        &ana,
+        "goal_join",
+        json!({ "title": "Build me a notes app" }),
+    )
+    .unwrap();
+    assert_eq!(opened["role"], "planner", "{opened}");
+    assert_eq!(opened["opened"], true);
+    let goal = opened["id"].as_str().unwrap().to_owned();
+    let joined = call(
+        &bo,
+        "goal_join",
+        json!({ "title": "build me a notes app." }),
+    )
+    .unwrap();
+    assert_eq!(joined["role"], "member", "{joined}");
+    assert_eq!(joined["id"], goal.as_str());
+    assert!(joined["next"].as_str().unwrap().contains("wait"));
+    // Worded otherwise, it joins the one open goal too.
+    let other = call(
+        &cy,
+        "goal_join",
+        json!({ "title": "Make a note taking application" }),
+    )
+    .unwrap();
+    assert_eq!(other["id"], goal.as_str());
+    assert_eq!(other["members"], json!(["ana-bot", "bo-bot", "cy-bot"]));
+
+    // Nothing to close before it is planned and done.
+    let early = call(&ana, "goal_end", json!({ "id": goal, "how": "complete" })).unwrap();
+    assert_eq!(early["error"], "unplanned");
+    call(
+        &ana,
+        "task_create",
+        json!({ "id": "model", "title": "Model", "goal": goal }),
+    )
+    .unwrap();
+    let started = call(&bo, "agent_start", json!({ "agent_id": "bo-bot" })).unwrap();
+    assert_eq!(started["goals"][0]["tasks"]["pending"], 1, "{started}");
+    let lease = call(
+        &ana,
+        "task_claim",
+        json!({ "id": "model", "session": a["session"], "lease_seconds": 120 }),
+    )
+    .unwrap();
+    let open = call(&ana, "goal_end", json!({ "id": goal, "how": "complete" })).unwrap();
+    assert_eq!(open["error"], "open_tasks");
+    assert_eq!(open["open"], json!(["model"]));
+    let got = call(&bo, "goal_get", json!({ "id": goal })).unwrap();
+    assert_eq!(got["open"][0]["owner"], "ana-bot");
+    call(
+        &ana,
+        "task_end",
+        json!({ "id": "model", "lease": lease["lease"], "fence": lease["fence"], "how": "complete" }),
+    )
+    .unwrap();
+    let done = call(
+        &ana,
+        "goal_end",
+        json!({ "id": goal, "how": "complete", "summary": "Notes app built and tested" }),
+    )
+    .unwrap();
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["status"], "completed");
+
+    // Others see it end, and an agent asking later is told to stop.
+    let seen = call(
+        &bo,
+        "events_sync",
+        json!({ "name": "bo-bot", "types": ["goal"] }),
+    )
+    .unwrap();
+    let kinds: Vec<&str> = seen["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"goal.completed"), "{seen}");
+    let late = call(&cy, "goal_join", json!({ "title": "Build me a notes app" })).unwrap();
+    assert_eq!(late["role"], "done");
+    assert_eq!(late["summary"], "Notes app built and tested");
+    // A later, different request opens a goal of its own.
+    let next = call(
+        &cy,
+        "goal_join",
+        json!({ "title": "Add sync to the notes app" }),
+    )
+    .unwrap();
+    assert_eq!(next["role"], "planner");
+    assert_ne!(next["id"], goal.as_str());
+    let closed = call(
+        &cy,
+        "task_create",
+        json!({ "id": "late", "title": "Late", "goal": goal }),
+    );
+    assert!(closed.is_err(), "{closed:?}");
 }

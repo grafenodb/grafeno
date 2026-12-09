@@ -47,7 +47,7 @@ existed). The profiles, combinable with commas (also
 | `core` | the memory tools an agent at work uses: `context`, `recall`, `remember`, `relate`, `update`, `forget`, `get_node`, `checkpoint`, `resume`, `changes`, `feedback`, `palace_map`, `palace_enter`, `palace_anchor`, `used_together` (the memories that helped together, toward engrams), and, when a fact relates several nodes at once, `relate_group` (a hyperedge) |
 | `admin` | the memory tools that look after the memory: maintenance, merges, reviews, summaries, contradictions, timelines |
 | `worker` | what an agent taking tasks uses: `agent_start`, `agent_heartbeat`, `agent_disconnect`, `task_list`, `task_claim`, `task_renew`, `task_checkpoint`, `task_resume`, `task_end`, `resource_reserve`, `resource_release`, `knowledge_get`, `knowledge_supersede`, `knowledge_contradict`, `events_sync` |
-| `collaboration` | every collaboration tool: the above and `agent_register`, `agent_list`, `task_create`, `task_get`, `task_cancel`, `task_depend`, `task_unblock`, `knowledge_resolve` |
+| `collaboration` | every collaboration tool: the above and `agent_register`, `agent_list`, `task_create`, `task_get`, `task_cancel`, `task_depend`, `task_unblock`, `knowledge_resolve`, `goal_join`, `goal_get`, `goal_end` |
 | `all` | everything |
 | `read-only` | only the tools that read |
 | `lean` | a modifier: each answer's JSON once, compact, in its text (about half the tokens) |
@@ -159,6 +159,39 @@ own `checkpoint` and `resume` work as before, and take a `room`.
 
 `task_get` (with `history`) and `task_list` (`status`, `ready`, pages)
 read tasks.
+
+## Goals: one piece of work for agents given the same request
+
+Agents of different people, given the same request ("build me a notes
+app"), would each do it alone, and the fastest one finishing would not
+stop the others. A goal makes it one piece of work:
+
+```text
+goal_join {title: "<the request, as the user gave it>"}
+  → {id, role: "planner" | "member" | "done", tasks: {...}, open: [...], next}
+```
+
+- **The first to ask opens it** (`role: "planner"`) and plans it as tasks:
+  `task_create` with `goal` (and `depends_on` between them). Of agents
+  asking at once, one opens it and the rest join: it is decided in one
+  write transaction.
+- **The others join it** (`role: "member"`): they claim its tasks instead
+  of starting on their own; with no task yet, they wait for the plan
+  (`events_sync` with `wait_seconds`).
+- **A goal is found** by `id`, else by the same title (case, spaces and
+  punctuation aside), else it is the namespace's one open goal (the same
+  request, worded otherwise). Pass an `id` for a separate piece of work
+  while another goal is open.
+- **Closing it**: `goal_end {id, how: "complete", summary}` once every
+  task tied to it is completed or cancelled (otherwise `open_tasks` names
+  the rest; with no task, `unplanned`), or `how: "cancel"`. Everyone on it
+  sees `goal.completed` in `events_sync`, and an agent asking for it
+  afterwards gets `role: "done"` with the summary: there is nothing left
+  to do.
+- `agent_start` lists the goals (open first) with where their tasks stand,
+  and `goal_get` shows one with its open tasks and their holders. A goal
+  is a `:Goal` node in the graph; events are `goal.opened`, `goal.joined`,
+  `goal.planned`, `goal.completed` and `goal.cancelled`.
 
 ## Resources
 

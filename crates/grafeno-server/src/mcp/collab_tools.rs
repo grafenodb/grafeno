@@ -4,7 +4,7 @@
 //! ids, versions and states, no prose.
 
 use grafeno::Timestamp;
-use grafeno_memory::collab::{self, AgentSpec, events, knowledge, tasks};
+use grafeno_memory::collab::{self, AgentSpec, events, goals, knowledge, tasks};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,10 +35,15 @@ pub(super) const TOOLS: &[&str] = &[
     "knowledge_contradict",
     "knowledge_resolve",
     "events_sync",
+    "goal_join",
+    "goal_get",
+    "goal_end",
 ];
 
 /// Those that write.
 pub(super) const WRITING: &[&str] = &[
+    "goal_join",
+    "goal_end",
     "agent_register",
     "agent_start",
     "agent_disconnect",
@@ -240,6 +245,9 @@ impl McpServer {
             "knowledge_contradict" => self.knowledge_contradict(arguments),
             "knowledge_resolve" => self.knowledge_resolve(arguments),
             "events_sync" => self.events_sync(arguments),
+            "goal_join" => self.goal_join(arguments),
+            "goal_get" => self.goal_get(arguments),
+            "goal_end" => self.goal_end(arguments),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -408,6 +416,14 @@ impl McpServer {
             pending["gap"] = json!(true);
         }
         out["events"] = pending;
+        let goals = goals::list(&read, &ns, 5).map_err(describe)?;
+        if !goals.is_empty() {
+            out["goals"] = goals
+                .iter()
+                .map(|goal| goal_brief(&read, &ns, goal, now))
+                .collect::<Result<Vec<_>, String>>()?
+                .into();
+        }
         Ok(ToolOutput::Compact(out))
     }
 
@@ -582,8 +598,19 @@ impl McpServer {
             #[serde(default)]
             namespace: Option<String>,
         }
-        // `id` is the key, as the answers name it.
+        // `goal` ties the task to a goal; the rest is the task.
         let mut arguments = arguments;
+        let goal = arguments
+            .as_object_mut()
+            .and_then(|map| map.remove("goal"))
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "goal: a goal id".to_string())
+            })
+            .transpose()?;
+        // `id` is the key, as the answers name it.
         if let Some(map) = arguments.as_object_mut()
             && let Some(id) = map.remove("id")
         {
@@ -592,12 +619,21 @@ impl McpServer {
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace).to_owned();
         let (principal, _) = self.principal();
+        let by = self.acting_as(&ns, &principal);
         let task = self
-            .write(|tx| tasks::create(tx, &ns, &principal, &args.task))
+            .write(|tx| {
+                let task = tasks::create(tx, &ns, &principal, &args.task)?;
+                if let Some(goal) = &goal {
+                    goals::tie(tx, &ns, goal, &task.key, &by)?;
+                }
+                Ok(task)
+            })
             .map_err(describe)?;
-        Ok(ToolOutput::Compact(
-            json!({ "ok": true, "id": task.key, "v": task.version }),
-        ))
+        let mut out = json!({ "ok": true, "id": task.key, "v": task.version });
+        if let Some(goal) = goal {
+            out["goal"] = json!(goal);
+        }
+        Ok(ToolOutput::Compact(out))
     }
 
     fn task_get(&self, arguments: Value) -> ToolResult {
@@ -1458,6 +1494,154 @@ impl McpServer {
     }
 }
 
+/// A goal as answers show it: its status, who planned and joined it, and
+/// where its tasks stand.
+fn goal_brief(
+    read: &grafeno::ReadTx,
+    ns: &str,
+    goal: &goals::Goal,
+    now: Timestamp,
+) -> Result<Value, String> {
+    let progress = goals::progress(read, ns, goal, now).map_err(describe)?;
+    let mut out = json!({
+        "id": goal.key,
+        "title": goal.title,
+        "status": goal.status.as_str(),
+        "planner": goal.planner,
+        "members": goal.members,
+        "tasks": {
+            "total": progress.total,
+            "pending": progress.pending,
+            "held": progress.held,
+            "blocked": progress.blocked,
+            "completed": progress.completed,
+            "cancelled": progress.cancelled,
+        },
+        "v": goal.version,
+    });
+    if !progress.open.is_empty() {
+        out["open"] = Value::Array(progress.open.into_iter().take(50).collect());
+    }
+    if let Some(summary) = &goal.summary {
+        out["summary"] = json!(summary);
+    }
+    if let (Some(at), Some(by)) = (goal.ended_at, &goal.ended_by) {
+        out["ended_at"] = json!(at.iso());
+        out["ended_by"] = json!(by);
+    }
+    Ok(out)
+}
+
+impl McpServer {
+    /// Opens the goal or joins it: one answer says what to do next.
+    fn goal_join(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            title: String,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let by = self.acting_as(&ns, &principal);
+        let joined = self
+            .write(|tx| goals::join(tx, &ns, &by, args.id.as_deref(), &args.title))
+            .map_err(describe)?;
+        let read = self.db.begin_read().map_err(describe)?;
+        let mut out = goal_brief(&read, &ns, &joined.goal, Timestamp::now())?;
+        out["role"] = json!(joined.role);
+        out["opened"] = json!(joined.opened);
+        out["next"] = json!(match joined.role {
+            goals::Role::Planner if joined.goal.tasks.is_empty() =>
+                "you opened this goal: plan it as tasks (task_create with goal and depends_on), then claim them with the others",
+            goals::Role::Planner =>
+                "your goal: claim its tasks (task_claim) and close it with goal_end once all are done",
+            goals::Role::Member if joined.goal.tasks.is_empty() =>
+                "another agent opened this goal and is planning it: wait for its tasks (events_sync with wait_seconds), then claim them; do not start the work on your own",
+            goals::Role::Member =>
+                "join the work: claim its tasks (task_claim); do not redo what others hold or finished",
+            goals::Role::Done =>
+                "this goal is over: do not work on it; tell the user what was done (summary)",
+        });
+        Ok(ToolOutput::Compact(out))
+    }
+
+    fn goal_get(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let read = self.db.begin_read().map_err(describe)?;
+        let now = Timestamp::now();
+        if let Some(id) = &args.id {
+            let goal = goals::get(&read, &ns, id)
+                .map_err(describe)?
+                .ok_or_else(|| format!("no goal {id:?}"))?;
+            let mut out = goal_brief(&read, &ns, &goal, now)?;
+            out["task_ids"] = json!(goal.tasks);
+            return Ok(ToolOutput::Compact(out));
+        }
+        let goals = goals::list(&read, &ns, 20).map_err(describe)?;
+        let list: Vec<Value> = goals
+            .iter()
+            .map(|goal| goal_brief(&read, &ns, goal, now))
+            .collect::<Result<_, String>>()?;
+        Ok(ToolOutput::Compact(json!({ "goals": list })))
+    }
+
+    fn goal_end(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: String,
+            how: String,
+            #[serde(default)]
+            summary: Option<String>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let complete = match args.how.as_str() {
+            "complete" => true,
+            "cancel" => false,
+            other => return Err(format!("how {other:?}: complete or cancel")),
+        };
+        let ns = self.ns(&args.namespace).to_owned();
+        let (principal, _) = self.principal();
+        let by = self.acting_as(&ns, &principal);
+        let outcome = self
+            .write(|tx| goals::end(tx, &ns, &by, &args.id, complete, args.summary.clone()))
+            .map_err(describe)?;
+        Ok(ToolOutput::Compact(match outcome {
+            Ok(goal) => {
+                let read = self.db.begin_read().map_err(describe)?;
+                let mut out = goal_brief(&read, &ns, &goal, Timestamp::now())?;
+                out["ok"] = json!(true);
+                out
+            }
+            Err(goals::Refusal::Unplanned) => {
+                json!({ "ok": false, "error": "unplanned", "hint": "the goal has no task yet: plan it with task_create and goal" })
+            }
+            Err(goals::Refusal::OpenTasks(open)) => {
+                json!({ "ok": false, "error": "open_tasks", "open": open, "hint": "finish or cancel these tasks first" })
+            }
+            Err(goals::Refusal::Over(status)) => {
+                json!({ "ok": false, "error": "over", "status": status.as_str() })
+            }
+        }))
+    }
+}
+
 /// The longest an `events_sync` waits for something new.
 const MAX_WAIT_SECS: u64 = 60;
 /// How often a waiting `events_sync` looks again.
@@ -1807,6 +1991,7 @@ pub(super) fn definitions() -> Value {
                     ] }, "description": "Task ids that must be completed first (optional ones only order)." },
                     "resources": resources.clone(),
                     "room": { "type": "string", "description": "Id of the palace room the work belongs to." },
+                    "goal": { "type": "string", "description": "Id of the open goal this task is part of (goal_join)." },
                     "namespace": namespace.clone()
                 },
                 "required": ["id", "title"]
@@ -2062,7 +2247,7 @@ pub(super) fn definitions() -> Value {
             "name": "events_sync",
             "description": "What happened since your cursor, oldest first: {cursor, changes:[{seq, type, id, v, key, agent, other}], more}. \
                 Pass back the cursor you got once you handled it: it is kept for you (by name), and you get exactly what came after; until you do, the same events come again. \
-                By default: tasks, knowledge (versions, contradictions), agents and the memories others record (memory.recorded). \
+                By default: tasks, goals, knowledge (versions, contradictions), agents and the memories others record (memory.recorded). \
                 gap: the log no longer holds it; snapshot is the open tasks now. \
                 Leases that ran out show as task.expired and agents that stopped sending heartbeats as agent.absent.",
             "inputSchema": {
@@ -2077,8 +2262,50 @@ pub(super) fn definitions() -> Value {
                     "changes": { "type": "boolean", "description": "Also ordinary changes (type change)." },
                     "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 60, "description": "When nothing new is there yet, wait up to this long for it (a task freed, a lease run out, a teammate's memory) instead of calling again and again. Default 0." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
-                    "namespace": namespace
+                    "namespace": namespace.clone()
                 }
+            }
+        },
+        {
+            "name": "goal_join",
+            "description": "Call first, with the user's request as title, before planning or writing anything: \
+                agents given the same request share one goal. The first opens it (role planner: plan it as tasks with task_create and goal), \
+                the others join it (role member: claim its tasks, do not start the work alone); \
+                a goal already over answers role done: stop and report its summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "The request, as the user gave it." },
+                    "id": { "type": "string", "description": "A goal id, when known (otherwise found by title, or the one open goal)." },
+                    "namespace": namespace.clone()
+                },
+                "required": ["title"]
+            }
+        },
+        {
+            "name": "goal_get",
+            "description": "A goal and where its tasks stand (open ones with their holders); without id, the goals, open first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "namespace": namespace.clone()
+                }
+            }
+        },
+        {
+            "name": "goal_end",
+            "description": "Close a goal: complete (every task tied to it must be completed or cancelled) or cancel, with a summary of what was done. \
+                Every agent on it then sees goal.completed and stops.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "how": { "type": "string", "enum": ["complete", "cancel"] },
+                    "summary": { "type": "string", "description": "What was done, for the user and the other agents." },
+                    "namespace": namespace
+                },
+                "required": ["id", "how"]
             }
         }
     ])
