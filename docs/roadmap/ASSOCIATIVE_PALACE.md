@@ -1,6 +1,7 @@
 # The associative palace: engrams inside the mental palace
 
-Status: design. Builds on [ENGRAMS.md](ENGRAMS.md) (phases 0 to 5 done)
+Status: phases 1 to 5 done; phase 6 (docs, SDKs, Studio) in progress.
+Builds on [ENGRAMS.md](ENGRAMS.md) (phases 0 to 5 done)
 and the mental palace ([mental-palace.md](../mental-palace.md)).
 
 ## Goal
@@ -98,6 +99,8 @@ An engram left with fewer than two members goes. Each update stamps
   relations (one hop each).
 - `palace_review` proposes `AssociatedRooms`: two rooms with no door
   between them whose memories share engrams of total strength 1 or more.
+- A walk's step through an engram is a `Hop` with no `edge`, its
+  `engram` set and the label `engram`.
 
 ## 5. Unified context
 
@@ -111,7 +114,9 @@ checkpoint's text counts against it):
 | experiences | Experience engrams that hold a room memory: their task and the members outside the room. |
 | associated | Members of the room memories' engrams anchored in other rooms or nowhere, strongest engram first. |
 
-Each packed item says its section. Options: `decisions`, `experiences`,
+The answer lists, apart from the packed memories, which were packed as
+`decisions` and `associated` (id and name) and the `experiences` (engram,
+task, strength, members, checkpoint). Options: `decisions`, `experiences`,
 `associated` (how many of each, 0 to leave a section out); MCP defaults 5,
 5 and 5.
 

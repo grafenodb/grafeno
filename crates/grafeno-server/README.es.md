@@ -832,7 +832,7 @@ herramientas:
 | `palace_associate` | Desde una sala, las salas con cuyos recuerdos se usaron los suyos (engramas), de la más fuerte a la más débil, con los recuerdos que hacen de puente, si ya hay una puerta entre ellas, y los miembros que no están anclados en ningún sitio. No escribe nada. |
 | `palace_review` | Propuestas para ordenar mejor un palacio (dividir, fusionar, mover, lugares vacíos, salas para comunidades sin lugar, hechos registrados dos veces, recuerdos sin relación con el resto de su sala, una puerta entre salas cuyos recuerdos se usan juntos a menudo), cada una con su motivo; no aplica nada. |
 | `palace_reflect` | Lo que se sabe de un tema, una sala o un nodo, y lo que no: contado por tipo, origen y evidencia, lo incierto, lo afirmado sin fuente, los conflictos (un cambio o una contradicción), lo desactualizado, los huecos (preguntas abiertas, y lo que le falta a un recuerdo según la forma esperada de su tipo, `expected`), qué comprobar después; cada elemento con su registro y sus fuentes. No escribe nada. |
-| `palace_enter` | El contexto de una sala para empezar una sesión: sus recuerdos y hechos como texto dentro de un presupuesto de tokens, y el último checkpoint sobre la sala. |
+| `palace_enter` | El contexto de una sala para empezar una sesión: sus recuerdos y hechos como texto dentro de un presupuesto de tokens, y el último checkpoint sobre la sala; en el mismo presupuesto (el checkpoint cuenta en él), las decisiones alrededor de la sala (`decisions`), las experiencias que contienen sus recuerdos (`experiences`) y los recuerdos de otros sitios usados con ellos (`associated`), 5 de cada uno por defecto. |
 
 Las herramientas `palace_*` ordenan en lugares recuerdos que ya existen y
 los traen de vuelta por dónde están; véase

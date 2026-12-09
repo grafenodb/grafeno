@@ -132,3 +132,38 @@ fn a_walk_follows_engrams_when_asked() {
     assert_eq!(person.via[0].label, "engram");
     assert!(person.via[0].engram.is_some() && person.via[0].edge.is_none());
 }
+
+#[test]
+fn entering_a_room_brings_what_surrounds_it_in_one_budget() {
+    let f = fixture(0.9);
+    let decision =
+        f.db.write(|tx| {
+            let decision = tx.create_node(
+                NS,
+                NewNode::new(grafeno_memory::DECISION).text("Decided granite failover"),
+            )?;
+            tx.create_edge(NS, NewEdge::new(decision, "about", f.incident))?;
+            Ok(decision)
+        })
+        .unwrap();
+    let read = f.db.begin_read().unwrap();
+    let plain = grafeno_memory::enter(
+        &read,
+        NS,
+        f.ops,
+        &grafeno_memory::EnterOptions::with_budget(1_000),
+    )
+    .unwrap();
+    assert!(plain.decisions.is_empty() && plain.associated.is_empty());
+    let unified = grafeno_memory::enter(
+        &read,
+        NS,
+        f.ops,
+        &grafeno_memory::EnterOptions::with_budget(1_000).unified(5),
+    )
+    .unwrap();
+    assert_eq!(unified.decisions, vec![decision]);
+    assert!(unified.associated.contains(&f.person), "{unified:?}");
+    assert!(unified.context.rendered.contains("granite"));
+    assert!(unified.context.rendered.contains("heron"));
+}

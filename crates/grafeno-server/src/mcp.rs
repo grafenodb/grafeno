@@ -3545,6 +3545,12 @@ impl McpServer {
             #[serde(default)]
             budget: Option<usize>,
             #[serde(default)]
+            decisions: Option<usize>,
+            #[serde(default)]
+            experiences: Option<usize>,
+            #[serde(default)]
+            associated: Option<usize>,
+            #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
@@ -3554,6 +3560,11 @@ impl McpServer {
         let mut options = grafeno_memory::EnterOptions::with_budget(
             args.budget.unwrap_or(1_500).clamp(50, 20_000),
         );
+        options.decisions = args.decisions.unwrap_or(5).min(50);
+        options.experiences = args.experiences.unwrap_or(5).min(50);
+        options.associated = args.associated.unwrap_or(5).min(50);
+        options.engrams.min_strength = self.engrams.min_strength;
+        options.engrams.dynamics = self.engrams.learning.dynamics;
         // A memory stored twice in other words is packed once, and what
         // goes together is packed together.
         options.context.redundancy = Some(grafeno_memory::REDUNDANT);
@@ -3611,6 +3622,29 @@ impl McpServer {
                     })
                     .collect(),
             );
+        }
+        let named = |ids: &[NodeId]| -> Vec<Value> {
+            ids.iter()
+                .map(|id| {
+                    let name = entered
+                        .context
+                        .items
+                        .iter()
+                        .find(|item| item.node == *id)
+                        .map(|item| item.name.clone())
+                        .unwrap_or_default();
+                    json!({ "id": id, "name": name })
+                })
+                .collect()
+        };
+        if !entered.decisions.is_empty() {
+            output["decisions"] = Value::Array(named(&entered.decisions));
+        }
+        if !entered.experiences.is_empty() {
+            output["experiences"] = json!(entered.experiences);
+        }
+        if !entered.associated.is_empty() {
+            output["associated"] = Value::Array(named(&entered.associated));
         }
         if !entered.conflicts.is_empty() {
             output["conflicts"] = Value::Array(
@@ -4878,6 +4912,9 @@ fn tools() -> Value {
                     "room": { "type": "string", "description": "The room: its name or its id." },
                     "palace": { "type": "string", "description": "The room's palace (name or id), needed when two palaces have a room of that name." },
                     "budget": { "type": "integer", "minimum": 50, "description": "Tokens for the memories and facts. Default: 1500." },
+                    "decisions": { "type": "integer", "minimum": 0, "description": "Decisions (memories labeled Decision) in the room or one relation or engram away, newest first, packed in the same budget. Default: 5; 0 for none." },
+                    "experiences": { "type": "integer", "minimum": 0, "description": "Experiences (engrams from validated checkpoints) that hold a room memory, with their members packed in the same budget. Default: 5; 0 for none." },
+                    "associated": { "type": "integer", "minimum": 0, "description": "Memories from other rooms used together with the room's (engrams), packed last in the same budget. Default: 5; 0 for none." },
                     "versions": { "type": "boolean", "description": "Give each memory its v, to send `known` next time." },
                     "known": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "Memories you hold, id → v: left out while unchanged." },
                     "known_cursor": { "type": "integer", "description": "The `cursor` of the answer you got them from." },

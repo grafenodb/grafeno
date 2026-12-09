@@ -23,7 +23,9 @@ use crate::context::{Context, ContextOptions, context_of, readable_name};
 use crate::recall::{ARCHIVED, RecallQuery, recall};
 
 mod associate;
+mod unified;
 pub use associate::{Association, Associations, Bridge, associations};
+pub use unified::{DECISION, ExperienceNote};
 
 /// The label of palaces.
 pub const PALACE: &str = "Palace";
@@ -1524,13 +1526,38 @@ const RELEVANCE_CANDIDATES: usize = 1_000;
 pub struct EnterOptions {
     /// How the room's memories are packed, and into how many tokens.
     pub context: ContextOptions,
+    /// Decisions (memories labeled [`DECISION`]) among the room's memories
+    /// or one relation or engram away, newest first, packed after the
+    /// room's memories (0: none).
+    pub decisions: usize,
+    /// Experience engrams holding a room memory, with their members from
+    /// elsewhere packed too (0: none).
+    pub experiences: usize,
+    /// Memories used with the room's (engrams) from other rooms or none,
+    /// packed last (0: none).
+    pub associated: usize,
+    /// Which engrams count, and how they fade.
+    pub engrams: crate::EngramRecall,
 }
 
 impl EnterOptions {
     pub fn with_budget(budget: usize) -> Self {
         Self {
             context: ContextOptions::with_budget(budget),
+            decisions: 0,
+            experiences: 0,
+            associated: 0,
+            engrams: crate::EngramRecall::default(),
         }
+    }
+
+    /// Decisions, experiences and memories used with the room's, up to
+    /// `each` of each.
+    pub fn unified(mut self, each: usize) -> Self {
+        self.decisions = each;
+        self.experiences = each;
+        self.associated = each;
+        self
     }
 }
 
@@ -1560,6 +1587,16 @@ pub struct Entered {
     /// Open contradictions among the memories packed: (fact, one, other).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<(grafeno::EdgeId, NodeId, NodeId)>,
+    /// The decisions packed, newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<NodeId>,
+    /// Experiences that hold a room memory, strongest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub experiences: Vec<ExperienceNote>,
+    /// Memories from elsewhere packed because they were used with the
+    /// room's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub associated: Vec<NodeId>,
 }
 
 /// Enters a room: its loci, its memories packed into a token budget, where
@@ -1598,7 +1635,6 @@ pub fn enter(read: &ReadTx, ns: &str, room: NodeId, options: &EnterOptions) -> R
             .then(b.1.total_cmp(&a.1))
             .then(a.0.id.cmp(&b.0.id))
     });
-    let context = context_of(read, ns, memories, &options.context)?;
     let checkpoint = resume(
         read,
         ns,
@@ -1607,6 +1643,70 @@ pub fn enter(read: &ReadTx, ns: &str, room: NodeId, options: &EnterOptions) -> R
             ..ResumeQuery::default()
         },
     )?;
+    // Around the room: packed after its own memories, in one budget.
+    let room_nodes: Vec<Node> = memories.iter().map(|(node, _)| node.clone()).collect();
+    let around = unified::around(
+        read,
+        ns,
+        &room_nodes,
+        options.decisions,
+        options.experiences,
+        options.associated,
+        &options.engrams,
+    )?;
+    let floor = memories.last().map_or(0.0, |(_, score)| *score) * 0.9;
+    let mut packed: HashSet<NodeId> = seen.clone();
+    let mut extra: Vec<(Node, f32)> = Vec::new();
+    for (node, inside) in &around.decisions {
+        if !inside && packed.insert(node.id) {
+            extra.push((node.clone(), floor));
+        }
+    }
+    for note in &around.experiences {
+        for member in &note.members {
+            if packed.insert(*member)
+                && let Some(node) = read.node(ns, *member)?
+                && !node.has_label(ARCHIVED)
+            {
+                extra.push((node, floor * note.strength));
+            }
+        }
+    }
+    for (node, strength) in &around.associated {
+        if packed.insert(node.id) {
+            extra.push((node.clone(), floor * strength));
+        }
+    }
+    memories.extend(extra);
+    // The checkpoint's text counts against the budget.
+    let mut context_options = options.context.clone();
+    if let Some(checkpoint) = &checkpoint
+        && (options.decisions + options.experiences + options.associated) > 0
+    {
+        let text = format!(
+            "{} {} {} {}",
+            checkpoint.task,
+            checkpoint.summary,
+            checkpoint.done.join(" "),
+            checkpoint.next.join(" ")
+        );
+        let cost = (context_options.count_tokens)(&text);
+        context_options.budget = context_options.budget.saturating_sub(cost).max(50);
+    }
+    let context = context_of(read, ns, memories, &context_options)?;
+    let in_context: HashSet<NodeId> = context.items.iter().map(|item| item.node).collect();
+    let decisions: Vec<NodeId> = around
+        .decisions
+        .iter()
+        .map(|(node, _)| node.id)
+        .filter(|id| in_context.contains(id))
+        .collect();
+    let associated: Vec<NodeId> = around
+        .associated
+        .iter()
+        .map(|(node, _)| node.id)
+        .filter(|id| in_context.contains(id))
+        .collect();
     let tasks = crate::collab::tasks::in_room(
         read,
         ns,
@@ -1644,6 +1744,9 @@ pub fn enter(read: &ReadTx, ns: &str, room: NodeId, options: &EnterOptions) -> R
         checkpoint,
         tasks,
         conflicts,
+        decisions,
+        experiences: around.experiences,
+        associated,
     })
 }
 
