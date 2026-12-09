@@ -212,3 +212,58 @@ fn a_member_an_engram_brought_back_counts_once_it_is_marked_useful() {
     let used = call(&server, "used_together", json!({ "ids": [ids[0], ids[1]] }));
     assert_eq!(ok(&used)["activated"], json!([engram]), "{used}");
 }
+
+#[test]
+fn feedback_and_supersedes_reconsolidate_engrams_as_they_go() {
+    let (server, ids) = setup(Settings::default());
+    let newer = call(
+        &server,
+        "remember",
+        json!({ "text": "Runbook basalt v2: drain, then restart twice" }),
+    );
+    let newer = ok(&newer)["id"].as_str().unwrap().to_owned();
+    call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[1], ids[2]] }),
+    );
+    // The newer runbook replaces the old one in the engram.
+    let related = call(
+        &server,
+        "relate",
+        json!({ "from": newer, "label": "supersedes", "to": ids[1] }),
+    );
+    assert_eq!(related["isError"], false, "{related}");
+    let found = call(&server, "engrams", json!({ "id": newer }));
+    let members: Vec<String> = ok(&found)["engrams"][0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(members.contains(&newer) && !members.contains(&ids[1].to_string()));
+    // A wrong member leaves.
+    let wrong = call(
+        &server,
+        "feedback",
+        json!({ "id": ids[2], "verdict": "wrong" }),
+    );
+    assert_eq!(wrong["isError"], false, "{wrong}");
+    let found = call(&server, "engrams", json!({ "id": ids[0] }));
+    assert_eq!(
+        ok(&found)["engrams"][0]["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let report = call(&server, "maintain", json!({}));
+    assert!(
+        ok(&report)["engrams"]["stale"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let swept = call(&server, "engram_reconsolidate", json!({}));
+    assert_eq!(ok(&swept)["reconsolidated"], json!([]));
+}

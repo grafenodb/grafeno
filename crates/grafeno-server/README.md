@@ -499,7 +499,8 @@ requests accept either that or an ISO 8601 string (`2024-05-01`,
 | `GET`    | `/v1/{ns}/engrams`                    | `?node=`                                                | the node's engrams (groups of memories used together), strongest first: `[{id, members, strength, effective, activations, last_activation, origin, reason}]` |
 | `POST`   | `/v1/{ns}/engrams`                    | `{members: [id], reason?, strength?}`                   | 201 `{engram, created: true}`; the same members again activate it: 200 `{engram, created: false}` (`create`) |
 | `POST`   | `/v1/{ns}/engrams/complete`           | `{nodes: [id], min_strength?, limit?}`                  | `[{node, score, engrams}]`: the other members of the engrams `nodes` share, by how many of them each holds times its strength (`read`) |
-| `GET`    | `/v1/{ns}/engrams/weak`               | `?threshold=&limit=`                                    | `{weak, overlapping}`: engrams that faded or kept fewer than two live members, and pairs sharing 80 % of their members; changes nothing |
+| `GET`    | `/v1/{ns}/engrams/weak`               | `?threshold=&limit=`                                    | `{weak, overlapping, stale}`: engrams that faded or kept fewer than two live members, pairs sharing 80 % of their members, and members replaced, archived or found wrong by a change that did not reconsolidate; changes nothing |
+| `POST`   | `/v1/{ns}/engrams/reconsolidate`      | `?limit=`                                               | `{reconsolidated: [{engram, node, change, dissolved}]}`: the stale members' engrams updated (a replaced member gives its place to the newer memory, an archived one leaves, a wrong one leaves and halves the engram's strength); `feedback` and `supersedes` facts do it as they go (`update`) |
 | `DELETE` | `/v1/{ns}/engrams/{id}`               |                                                         | 204; 404 for what is not an engram |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |
 | `POST`   | `/v1/{ns}/archive`                    | `{ids}`                                                 | `{archived}`                  |
@@ -803,6 +804,7 @@ another group's file. See [docs/cluster-runbooks.md](../../docs/cluster-runbooks
 | `engram_create` | States that some memories belong together; the same members again strengthen the engram. |
 | `engrams` | A memory's engrams (`id`), or the rest of the engrams some memories share (`nodes`). |
 | `engram_dissolve` | Deletes engrams by id; their memories stay. |
+| `engram_reconsolidate` | Updates the engrams whose members were replaced, archived or found wrong by a change that did not do it as it went. |
 | `feedback` | `useful` raises a memory's importance; `verified` records a check, with the `source` that supports it, and keeps what it was before; `obsolete` archives a memory or ends a fact; `wrong` archives a memory or retracts a fact. The verdict stays on the memory. |
 | `palace_create` / `palace_create_room` | Makes a palace, or a room in one with its loci (places inside it); returns the one there is when it exists. |
 | `palace_anchor` | Puts an existing memory at a locus of a room, without copying or changing it; with `remove`, takes the anchor away. |

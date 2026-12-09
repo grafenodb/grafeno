@@ -508,7 +508,8 @@ Los ids son UUID. Los tiempos en las respuestas son microsegundos desde la
 | `GET`    | `/v1/{ns}/engrams`                    | `?node=`                                                | los engramas del nodo (grupos de recuerdos usados juntos), del más fuerte al más débil: `[{id, members, strength, effective, activations, last_activation, origin, reason}]` |
 | `POST`   | `/v1/{ns}/engrams`                    | `{members: [id], reason?, strength?}`                   | 201 `{engram, created: true}`; los mismos miembros otra vez lo activan: 200 `{engram, created: false}` (`create`) |
 | `POST`   | `/v1/{ns}/engrams/complete`           | `{nodes: [id], min_strength?, limit?}`                  | `[{node, score, engrams}]`: los otros miembros de los engramas que comparten `nodes`, según cuántos de ellos tiene cada uno por su fuerza (`read`) |
-| `GET`    | `/v1/{ns}/engrams/weak`               | `?threshold=&limit=`                                    | `{weak, overlapping}`: engramas que se debilitaron o se quedaron con menos de dos miembros vivos, y pares que comparten el 80 % de sus miembros; no cambia nada |
+| `GET`    | `/v1/{ns}/engrams/weak`               | `?threshold=&limit=`                                    | `{weak, overlapping, stale}`: engramas que se debilitaron o se quedaron con menos de dos miembros vivos, pares que comparten el 80 % de sus miembros, y miembros reemplazados, archivados o marcados como erróneos por un cambio que no reconsolidó; no cambia nada |
+| `POST`   | `/v1/{ns}/engrams/reconsolidate`      | `?limit=`                                               | `{reconsolidated: [{engram, node, change, dissolved}]}`: actualiza los engramas de esos miembros (uno reemplazado cede su lugar al recuerdo más nuevo, uno archivado sale, uno erróneo sale y reduce a la mitad la fuerza del engrama); `feedback` y los hechos `supersedes` lo hacen al momento (`update`) |
 | `DELETE` | `/v1/{ns}/engrams/{id}`               |                                                         | 204; 404 para lo que no es un engrama |
 | `GET`    | `/v1/{ns}/weak`                       | `?half_life_days=&threshold=&label=&limit=`             | `[{node, strength, memory}]`  |
 | `POST`   | `/v1/{ns}/archive`                    | `{ids}`                                                 | `{archived}`                  |
@@ -820,6 +821,7 @@ herramientas:
 | `engram_create` | Declara que unos recuerdos van juntos; los mismos miembros otra vez refuerzan el engrama. |
 | `engrams` | Los engramas de un recuerdo (`id`), o el resto de los engramas que comparten unos recuerdos (`nodes`). |
 | `engram_dissolve` | Borra engramas por id; sus recuerdos se quedan. |
+| `engram_reconsolidate` | Actualiza los engramas cuyos miembros se reemplazaron, archivaron o marcaron como erróneos con un cambio que no lo hizo al momento. |
 | `feedback` | `useful` sube la importancia de un recuerdo; `verified` registra una comprobación, con la `source` que la respalda, y guarda lo que era antes; `obsolete` archiva un recuerdo o termina un hecho; `wrong` archiva un recuerdo o retracta un hecho. El veredicto queda en el recuerdo. |
 | `palace_create` / `palace_create_room` | Crea un palacio, o una sala en uno con sus loci (lugares dentro de ella); devuelve el que ya hay cuando existe. |
 | `palace_anchor` | Pone un recuerdo que ya existe en un locus de una sala, sin copiarlo ni cambiarlo; con `remove`, quita el ancla. |

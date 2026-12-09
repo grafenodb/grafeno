@@ -135,6 +135,7 @@ pub const ADMIN: &[&str] = &[
     "forget_group",
     "palace_review",
     "engram_dissolve",
+    "engram_reconsolidate",
 ];
 
 /// The collaboration tools of the `worker` profile.
@@ -307,6 +308,7 @@ const WRITING_TOOLS: &[&str] = &[
     "used_together",
     "engram_create",
     "engram_dissolve",
+    "engram_reconsolidate",
 ];
 
 /// Serves MCP on stdin and stdout until stdin closes.
@@ -746,6 +748,7 @@ impl McpServer {
             "engram_create" => self.engram_create(arguments),
             "engrams" => self.engrams(arguments),
             "engram_dissolve" => self.engram_dissolve(arguments),
+            "engram_reconsolidate" => self.engram_reconsolidate(arguments),
             "batch" => self.batch(arguments),
             name if collab_tools::TOOLS.contains(&name) => self.collab_tool(name, arguments),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
@@ -1029,6 +1032,7 @@ impl McpServer {
                         .map(TimeInput::resolve)
                         .transpose()?;
                     edge.valid_to = link.valid_to.as_ref().map(TimeInput::resolve).transpose()?;
+                    grafeno_memory::engram::after_fact(tx, ns, &edge, grafeno::Timestamp::now())?;
                     edges.push(tx.create_edge(ns, edge)?);
                 }
                 Ok((id, edges, reused))
@@ -1454,6 +1458,7 @@ impl McpServer {
                 )? {
                     return Ok((existing, Vec::new(), true));
                 }
+                grafeno_memory::engram::after_fact(tx, ns, &edge, grafeno::Timestamp::now())?;
                 let id = tx.create_edge(ns, edge)?;
                 Ok((id, tx.take_constraint_events(), false))
             })
@@ -2974,6 +2979,13 @@ impl McpServer {
             (true, _, "obsolete") => {
                 self.write(|tx| {
                     grafeno_memory::archive(tx, ns, &[id])?;
+                    grafeno_memory::engram::reconsolidate(
+                        tx,
+                        ns,
+                        id,
+                        grafeno_memory::engram::Change::Obsolete,
+                        now,
+                    )?;
                     mark(tx, "obsolete")
                 })
                 .map_err(describe)?;
@@ -2983,6 +2995,13 @@ impl McpServer {
                 self.write(|tx| {
                     grafeno_memory::archive(tx, ns, &[id])?;
                     tx.set_importance(ns, id, 0.0)?;
+                    grafeno_memory::engram::reconsolidate(
+                        tx,
+                        ns,
+                        id,
+                        grafeno_memory::engram::Change::Wrong,
+                        now,
+                    )?;
                     mark(tx, "wrong")
                 })
                 .map_err(describe)?;
@@ -4681,6 +4700,18 @@ fn tools() -> Value {
                     "namespace": namespace
                 },
                 "required": ["ids"]
+            }
+        },
+        {
+            "name": "engram_reconsolidate",
+            "title": "Reconsolidate engrams",
+            "description": "Update the engrams whose members changed outside the tools that do it as they go (`feedback`, `relate` with supersedes): a replaced member gives its place to the newer memory, an archived one leaves, a wrong one leaves and halves the engram's strength. `maintain` lists them as stale.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "description": "Stale members handled at most. Default: 1000." },
+                    "namespace": namespace
+                }
             }
         },
         {

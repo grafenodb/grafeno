@@ -102,6 +102,7 @@ fn handshake_and_tool_list() {
             "engram_create",
             "engrams",
             "engram_dissolve",
+            "engram_reconsolidate",
             "palace_create",
             "palace_create_room",
             "palace_anchor",

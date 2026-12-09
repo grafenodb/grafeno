@@ -210,6 +210,27 @@ impl McpServer {
         Ok(ToolOutput::Json(json!({ "dissolved": dissolved })))
     }
 
+    pub(super) fn engram_reconsolidate(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            #[serde(default)]
+            limit: Option<usize>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let limit = args.limit.unwrap_or(1_000).min(10_000);
+        let read = self.db.begin_read().map_err(describe)?;
+        let stale = engram::stale_engrams(&read, &ns, Timestamp::now(), limit).map_err(describe)?;
+        drop(read);
+        let changed = self
+            .write(|tx| engram::reconsolidate_stale(tx, &ns, &stale, Timestamp::now()))
+            .map_err(describe)?;
+        Ok(ToolOutput::Json(json!({ "reconsolidated": changed })))
+    }
+
     /// The engram section of `maintain`: weak and overlapping engrams.
     pub(super) fn engram_health(
         &self,
@@ -249,6 +270,7 @@ impl McpServer {
                     })
                 })
                 .collect();
-        Ok(json!({ "weak": weak, "overlapping": overlapping }))
+        let stale = engram::stale_engrams(read, ns, now, limit).map_err(describe)?;
+        Ok(json!({ "weak": weak, "overlapping": overlapping, "stale": stale }))
     }
 }

@@ -25,6 +25,11 @@ use serde_json::Value;
 
 use crate::recall::{ARCHIVED, Recalled, Signal};
 
+mod reconsolidate;
+pub use reconsolidate::{
+    Change, Reconsolidated, Stale, after_fact, reconsolidate, reconsolidate_stale, stale_engrams,
+};
+
 /// The hyperedge label of an engram.
 pub const ENGRAM: &str = "Engram";
 /// The role of an engram's members.
@@ -44,6 +49,8 @@ pub enum Origin {
     Stated,
     /// Offered from a consolidation group.
     Consolidation,
+    /// The memories used in a task that finished and was checked.
+    Experience,
 }
 
 impl Origin {
@@ -52,6 +59,7 @@ impl Origin {
             Origin::Coactivation => "coactivation",
             Origin::Stated => "stated",
             Origin::Consolidation => "consolidation",
+            Origin::Experience => "experience",
         }
     }
 
@@ -60,6 +68,7 @@ impl Origin {
             "coactivation" => Some(Origin::Coactivation),
             "stated" => Some(Origin::Stated),
             "consolidation" => Some(Origin::Consolidation),
+            "experience" => Some(Origin::Experience),
             _ => None,
         }
     }
@@ -938,7 +947,11 @@ pub fn release(tx: &mut WriteTx, ns: &str, node: NodeId) -> Result<usize> {
             .filter(|p| p.node != node)
             .cloned()
             .collect();
-        let distinct: BTreeSet<NodeId> = rest.iter().map(|p| p.node).collect();
+        let distinct: BTreeSet<NodeId> = rest
+            .iter()
+            .filter(|p| p.role.as_deref() == Some(MEMBER))
+            .map(|p| p.node)
+            .collect();
         if distinct.len() < 2 {
             tx.delete_hyperedge(ns, id)?;
         } else {

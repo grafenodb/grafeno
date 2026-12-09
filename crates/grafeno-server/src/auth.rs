@@ -890,7 +890,12 @@ fn namespace_actions(method: &str, rest: &[&str]) -> &'static [Act] {
         ("PATCH" | "PUT", _) => &[Act::Update],
         (
             "POST",
-            ["touch"] | ["archive"] | ["summaries"] | ["communities", "refresh"] | ["review", _],
+            ["touch"]
+            | ["archive"]
+            | ["summaries"]
+            | ["communities", "refresh"]
+            | ["review", _]
+            | ["engrams", "reconsolidate"],
         ) => &[Act::Update],
         _ => WRITE,
     }

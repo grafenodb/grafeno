@@ -839,6 +839,7 @@ pub fn router_with(state: AppState, options: &Options) -> Router {
         .route("/{ns}/engrams", get(list_engrams).post(create_engram))
         .route("/{ns}/engrams/complete", post(complete_engrams))
         .route("/{ns}/engrams/weak", get(weak_engrams))
+        .route("/{ns}/engrams/reconsolidate", post(reconsolidate_engrams))
         .route("/{ns}/engrams/{id}", axum::routing::delete(dissolve_engram))
         .route(
             "/{ns}/hyperedges/{id}",
@@ -2172,7 +2173,11 @@ async fn create_edge(
     Body(input): Body<EdgeInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let new = input.into_new(&HashMap::new())?;
-    let id = write(&state, move |tx| tx.create_edge(&ns, new.clone())).await?;
+    let id = write(&state, move |tx| {
+        grafeno_memory::engram::after_fact(tx, &ns, &new, Timestamp::now())?;
+        tx.create_edge(&ns, new.clone())
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
@@ -3230,7 +3235,9 @@ fn apply_op(
             for end in [&edge.from, &edge.to] {
                 resolve_node_ref(end, refs)?;
             }
-            let id = tx.create_edge(ns, edge.into_new(&refs.nodes)?)?;
+            let edge = edge.into_new(&refs.nodes)?;
+            grafeno_memory::engram::after_fact(tx, ns, &edge, Timestamp::now())?;
+            let id = tx.create_edge(ns, edge)?;
             json!({ "id": id })
         }
         BatchOp::DeleteEdge { id } => {
@@ -6169,7 +6176,7 @@ async fn weak_engrams(
     let dynamics = state.engrams.learning.dynamics;
     let limit = params.limit.unwrap_or(100).min(1_000);
     let threshold = params.threshold.unwrap_or(0.05);
-    let (weak, overlapping) = blocking(&state, move |db| {
+    let (weak, overlapping, stale) = blocking(&state, move |db| {
         let read = db.begin_read()?;
         let now = Timestamp::now();
         let weak = grafeno_memory::engram::weak_engrams(
@@ -6184,10 +6191,42 @@ async fn weak_engrams(
         )?;
         let overlapping =
             grafeno_memory::engram::overlapping_engrams(&read, &ns, now, &dynamics, 0.8, limit)?;
-        Ok((weak, overlapping))
+        let stale = grafeno_memory::engram::stale_engrams(&read, &ns, now, limit)?;
+        Ok((weak, overlapping, stale))
     })
     .await?;
-    Ok(Json(json!({ "weak": weak, "overlapping": overlapping })))
+    Ok(Json(
+        json!({ "weak": weak, "overlapping": overlapping, "stale": stale }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconsolidateInput {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Updates the engrams whose members were replaced, archived or found
+/// wrong by a change no tool reconsolidated
+/// (`POST /v1/{ns}/engrams/reconsolidate`).
+async fn reconsolidate_engrams(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Params(params): Params<ReconsolidateInput>,
+) -> ApiResult<Json<Value>> {
+    let limit = params.limit.unwrap_or(1_000).min(10_000);
+    let read_ns = ns.clone();
+    let stale = blocking(&state, move |db| {
+        let read = db.begin_read()?;
+        grafeno_memory::engram::stale_engrams(&read, &read_ns, Timestamp::now(), limit)
+    })
+    .await?;
+    let changed = write(&state, move |tx| {
+        grafeno_memory::engram::reconsolidate_stale(tx, &ns, &stale, Timestamp::now())
+    })
+    .await?;
+    Ok(Json(json!({ "reconsolidated": changed })))
 }
 
 /// Deletes an engram (`DELETE /v1/{ns}/engrams/{id}`); a hyperedge that is
