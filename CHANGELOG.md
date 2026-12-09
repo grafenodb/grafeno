@@ -13,6 +13,65 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
+## 0.10.0 (2026-12-09)
+
+Engrams and an associative palace: memories that were used together come
+back together, and the palace shows which rooms are used together. The
+HTTP API is still 1, the file layout and the settings of 0.9.0 are
+unchanged (engrams are hyperedges), and clients of 0.9 keep working:
+everything new is off until asked for.
+
+Engrams. An engram is a group of memories used together (an incident,
+its runbook and the person who knew), which may share no words and no
+fact. Agents state them (`POST /v1/{ns}/engrams`, MCP `engram_create`)
+or, with `[engrams] learn = true`, the engine learns them from the
+memories an agent reports it used together (`POST /v1/{ns}/touch` with
+`together: true`, MCP `used_together`): a pair used `form_after` times
+(4) becomes an engram. They grow stronger with use and their strength
+halves every 90 days unused, computed when read. `engrams: true` on
+`recall` and `context` brings an engram's other members right after the
+match that found them, each with an `engram` signal. Members recall
+brought back only through an engram do not strengthen it until marked
+useful, so a wrong engram cannot reinforce itself. A task checked with
+a validated checkpoint (or `POST /v1/{ns}/experiences`) leaves an
+engram of origin `experience` with the memories used in it. Engrams
+follow what is known: a replaced member gives its place to the newer
+memory (also after `knowledge_supersede` and `knowledge_resolve`), an
+obsolete one leaves, a wrong one leaves and halves the engram's
+strength; `GET /v1/{ns}/engrams/weak`, `.../reconsolidate`,
+`.../complete` and `DELETE /v1/{ns}/engrams/{id}` read and clean them.
+`GET /v1/about` lists the capability `engrams`. No model runs in the
+engine for any of it. Measured in `engram_quality`: with engrams,
+recall brought back whole chains that recall alone never did
+([benchmarks](docs/benchmarks.md)).
+
+The associative palace. `palace_associate` lists the rooms a room's
+memories were used with and the memories that bridge them;
+`palace_walk` with `engrams: true` also steps through engrams;
+`palace_review` proposes a door between rooms whose memories share
+strong engrams (it proposes, it does not apply); and `palace_enter`
+packs, in the same budget, the decisions around the room, the
+experiences that hold its memories and the memories from elsewhere used
+with them. Engrams never change the palace's structure.
+
+Collaborative memory, from three agents working at once on one server
+while one froze and one crashed:
+
+- `events_sync` takes `wait_seconds` (up to 60): with nothing new it
+  waits and answers as soon as something arrives, instead of the agent
+  asking again and again. Each look ends leases that ran out.
+- `task_claim` without an id that finds nothing ready says why:
+  `waiting` lists the open tasks with their `owner` and `expires_at`, or
+  the tasks they are `blocked_by`, plus `next_expiry` and a hint.
+- An agent that stops sending heartbeats without disconnecting shows as
+  `agent.absent` on the change log, once.
+- New memories show as `memory.recorded` events naming the agent;
+  `knowledge_supersede`, `knowledge_contradict` and `knowledge_resolve`
+  record the bound agent rather than the key; `events_sync` without a
+  cursor says which one to hand back (`ack`).
+- `remember` takes `on_existing: "replace"` to replace a memory's text
+  instead of adding to it; `engrams` with an engram's own id returns it.
+
 ## 0.9.0 (2026-12-06)
 
 Retrieval for RAG: one embeddings model per namespace, hybrid search
