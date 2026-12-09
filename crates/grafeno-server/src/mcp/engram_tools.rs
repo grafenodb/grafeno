@@ -237,6 +237,45 @@ impl McpServer {
         Ok(ToolOutput::Json(json!({ "reconsolidated": changed })))
     }
 
+    pub(super) fn palace_associate(&self, arguments: Value) -> ToolResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            room: String,
+            #[serde(default)]
+            palace: Option<String>,
+            #[serde(default)]
+            limit: Option<usize>,
+            #[serde(default)]
+            namespace: Option<String>,
+        }
+        let args: Args = parse_args(arguments)?;
+        let ns = self.ns(&args.namespace).to_owned();
+        let read = self.db.begin_read().map_err(describe)?;
+        let room = self.room_ref(&read, &ns, args.palace.as_deref(), &args.room, None)?;
+        let engrams = grafeno_memory::EngramRecall {
+            min_strength: self.engrams.min_strength,
+            dynamics: self.engrams.learning.dynamics,
+            ..grafeno_memory::EngramRecall::default()
+        };
+        let found = grafeno_memory::associations(
+            &read,
+            &ns,
+            room,
+            &engrams,
+            args.limit.unwrap_or(10).clamp(1, 100),
+            5,
+        )
+        .map_err(describe)?;
+        let mut out = serde_json::to_value(&found).unwrap_or_default();
+        if found.rooms.is_empty() && found.unplaced.is_empty() {
+            out["hint"] = json!(
+                "No engram leads out of this room yet: they come from used_together (with learning on), engram_create and validated checkpoints."
+            );
+        }
+        Ok(ToolOutput::Json(out))
+    }
+
     /// The engram section of `maintain`: weak and overlapping engrams.
     pub(super) fn engram_health(
         &self,

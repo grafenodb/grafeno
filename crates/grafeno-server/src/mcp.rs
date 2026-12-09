@@ -740,6 +740,7 @@ impl McpServer {
             "palace_anchor" => self.palace_anchor(arguments),
             "palace_map" => self.palace_map(arguments),
             "palace_walk" => self.palace_walk(arguments),
+            "palace_associate" => self.palace_associate(arguments),
             "palace_route" => self.palace_route(arguments),
             "palace_enter" => self.palace_enter(arguments),
             "palace_review" => self.palace_review(arguments),
@@ -3346,10 +3347,16 @@ impl McpServer {
             #[serde(default)]
             skip: usize,
             #[serde(default)]
+            engrams: Option<crate::api::EngramsSetting>,
+            #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
+        let engrams = match &args.engrams {
+            Some(setting) => setting.resolve(&self.engrams).map_err(describe)?,
+            None => None,
+        };
         let order = match args.order.as_deref() {
             None | Some("distance") => grafeno_memory::WalkOrder::Distance,
             Some("relevance") => grafeno_memory::WalkOrder::Relevance,
@@ -3385,6 +3392,7 @@ impl McpServer {
                 .transpose()
                 .map_err(describe)?,
             skip: args.skip,
+            engrams,
         };
         let walk = grafeno_memory::walk(&read, ns, &query).map_err(describe)?;
         let mut output = json!({ "places": walk.places, "memories": walk.memories });
@@ -3419,6 +3427,8 @@ impl McpServer {
         let read = self.db.begin_read().map_err(describe)?;
         let palace = self.palace_ref(&read, ns, &args.palace)?;
         let mut options = grafeno_memory::ReviewOptions::default();
+        options.engrams.min_strength = self.engrams.min_strength;
+        options.engrams.dynamics = self.engrams.learning.dynamics;
         if let Some(crowded) = args.crowded {
             options.crowded = crowded.max(1);
         }
@@ -3439,6 +3449,7 @@ impl McpServer {
                     Proposal::RedundantFacts { .. } => "forget each duplicate (mode \"retract\": it repeats the kept fact)",
                     Proposal::LooseMemory { .. } => "relate it to the memory of the room it belongs with, or palace_anchor it where it does (and remove: true here)",
                     Proposal::UnconnectedRoom { .. } => "relate the memories that belong together, or split the room with palace_create_room",
+                    Proposal::AssociatedRooms { .. } => "relate the two rooms with leads_to (a door), if the way between them should be known",
                 });
                 value
             })
@@ -4848,6 +4859,7 @@ fn tools() -> Value {
                     "relations": { "type": "array", "items": { "type": "string" }, "description": "Follow only relations with these labels, such as [\"depends_on\"]. Default: all." },
                     "valid_at": date,
                     "skip": { "type": "integer", "minimum": 0, "description": "Leave out the first this many memories: the next part of a walk." },
+                    "engrams": { "description": "Also follow engrams (memories used together) as one step each: true, or {min_strength, max_members}. Default: off.", "anyOf": [{ "type": "boolean" }, { "type": "object", "properties": { "min_strength": { "type": "number", "minimum": 0, "maximum": 1 }, "max_members": { "type": "integer", "minimum": 0 }, "seeds": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }] },
                     "budget": { "type": "integer", "minimum": 50, "description": "Also return the memories reached and the facts joining them as text within this many tokens, ready for a prompt." },
                     "namespace": namespace
                 }
@@ -4909,6 +4921,21 @@ fn tools() -> Value {
                     "namespace": namespace
                 },
                 "required": ["from", "steps"]
+            }
+        },
+        {
+            "name": "palace_associate",
+            "title": "Rooms used together",
+            "description": "From a room, the other rooms its memories were used with (engrams), strongest first, with the memories that bridge them and whether a door already joins them; and the members anchored nowhere. Go on with palace_enter in the room you choose. Writes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "room": { "type": "string", "description": "The room: its name or its id." },
+                    "palace": { "type": "string", "description": "The palace, when the room's name is not unique." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Rooms at most. Default: 10." },
+                    "namespace": namespace
+                },
+                "required": ["room"]
             }
         },
         {

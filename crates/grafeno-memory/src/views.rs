@@ -176,7 +176,8 @@ impl Search<'_> {
             };
             self.path.push(neighbor.node);
             self.hops.push(Hop {
-                edge: neighbor.edge.id,
+                edge: Some(neighbor.edge.id),
+                engram: None,
                 label: neighbor.edge.label.clone(),
                 forward: !step.backward,
                 node: neighbor.node,

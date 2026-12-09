@@ -302,3 +302,52 @@ fn a_validated_checkpoint_turns_what_its_task_used_into_an_experience() {
     );
     assert!(ok(&plain).get("experience").is_none());
 }
+
+#[test]
+fn palace_associate_leads_from_a_room_to_the_rooms_used_with_it() {
+    let (server, ids) = setup(Settings::default());
+    call(&server, "palace_create", json!({ "name": "Work" }));
+    for room in ["Operations", "Team"] {
+        let made = call(
+            &server,
+            "palace_create_room",
+            json!({ "palace": "Work", "name": room }),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+    }
+    for (memory, room) in [(ids[0], "Operations"), (ids[2], "Team")] {
+        let anchored = call(
+            &server,
+            "palace_anchor",
+            json!({ "memory": memory, "palace": "Work", "room": room }),
+        );
+        assert_eq!(anchored["isError"], false, "{anchored}");
+    }
+    let stated = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[2]] }),
+    );
+    assert_eq!(stated["isError"], false);
+    let found = call(
+        &server,
+        "palace_associate",
+        json!({ "room": "Operations", "palace": "Work" }),
+    );
+    let rooms = ok(&found)["rooms"].as_array().unwrap();
+    assert_eq!(rooms.len(), 1, "{found}");
+    assert_eq!(rooms[0]["name"], "Team");
+    assert_eq!(rooms[0]["bridges"][0]["there"], ids[2].to_string());
+    let walked = call(
+        &server,
+        "palace_walk",
+        json!({ "from": ids[0], "hops": 1, "engrams": true }),
+    );
+    let memories = ok(&walked)["memories"].as_array().unwrap();
+    assert!(
+        memories
+            .iter()
+            .any(|m| m["id"] == ids[2].to_string() && m["via"][0]["label"] == "engram"),
+        "{walked}"
+    );
+}

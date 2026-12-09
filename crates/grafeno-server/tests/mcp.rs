@@ -110,6 +110,7 @@ fn handshake_and_tool_list() {
             "palace_walk",
             "palace_enter",
             "palace_route",
+            "palace_associate",
             "palace_review",
             "palace_reflect"
         ]
@@ -1409,6 +1410,7 @@ fn a_read_only_server_reads_palaces_and_writes_none() {
             "palace_walk",
             "palace_enter",
             "palace_route",
+            "palace_associate",
             "palace_review",
             "palace_reflect"
         ]

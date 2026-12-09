@@ -92,8 +92,8 @@ An engram left with fewer than two members goes. Each update stamps
   room's memories share engrams with, strongest first, each with its
   bridges (memory here, memory there, engram, strength), and the members
   anchored nowhere.
-- MCP `palace_associate {room}` and `GET
-  /v1/{ns}/palaces/rooms/{room}/associations`.
+- MCP `palace_associate {room}` (over HTTP, `POST
+  /v1/{ns}/tools/palace_associate`, as every palace tool).
 - `palace_walk` with `engrams: true` follows engram members as well as
   relations (one hop each).
 - `palace_review` proposes `AssociatedRooms`: two rooms with no door

@@ -22,6 +22,9 @@ use crate::checkpoint::{Checkpoint, ResumeQuery, resume};
 use crate::context::{Context, ContextOptions, context_of, readable_name};
 use crate::recall::{ARCHIVED, RecallQuery, recall};
 
+mod associate;
+pub use associate::{Association, Associations, Bridge, associations};
+
 /// The label of palaces.
 pub const PALACE: &str = "Palace";
 /// The label of rooms.
@@ -935,6 +938,9 @@ pub struct WalkQuery {
     pub valid_at: Option<Timestamp>,
     /// Leave out the first this many memories: the next part of a walk.
     pub skip: usize,
+    /// Also follow engrams (memories used together) as one step each, of
+    /// this strength or more.
+    pub engrams: Option<crate::EngramRecall>,
 }
 
 /// How a walk orders the memories it reached.
@@ -962,6 +968,7 @@ impl Default for WalkQuery {
             relations: Vec::new(),
             valid_at: None,
             skip: 0,
+            engrams: None,
         }
     }
 }
@@ -1041,7 +1048,12 @@ pub struct WalkPlace {
 /// One relation followed by a walk.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Hop {
-    pub edge: EdgeId,
+    /// The relation followed; absent when an engram was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeId>,
+    /// The engram followed (`label` "engram").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engram: Option<grafeno::HyperEdgeId>,
     pub label: String,
     /// Whether the edge points at the node reached (or comes from it).
     pub forward: bool,
@@ -1247,7 +1259,8 @@ pub fn walk(read: &ReadTx, ns: &str, query: &WalkQuery) -> Result<Walk> {
                 place.through = Some(room);
                 walk.places.push(place);
                 let door = Hop {
-                    edge,
+                    edge: Some(edge),
+                    engram: None,
                     label: DOOR.to_owned(),
                     forward: true,
                     node: other.id,
@@ -1364,7 +1377,8 @@ pub fn walk(read: &ReadTx, ns: &str, query: &WalkQuery) -> Result<Walk> {
                 }
                 let mut via = via.clone();
                 via.push(Hop {
-                    edge: neighbor.edge.id,
+                    edge: Some(neighbor.edge.id),
+                    engram: None,
                     label: neighbor.edge.label.clone(),
                     forward: neighbor.edge.to == node.id,
                     node: node.id,
@@ -1376,6 +1390,47 @@ pub fn walk(read: &ReadTx, ns: &str, query: &WalkQuery) -> Result<Walk> {
                 );
                 reached.insert(node.id, (distance + 1, origin, via));
                 next.push(node.id);
+            }
+            // Engrams, when asked: the memories used with this one.
+            let Some(engrams) = &query.engrams else {
+                continue;
+            };
+            let (_, origin, via) = reached[id].clone();
+            for engram in crate::engram::engrams_of(read, ns, *id, now, &engrams.dynamics)? {
+                if engram.effective < engrams.min_strength {
+                    continue;
+                }
+                for member in engram
+                    .members
+                    .iter()
+                    .copied()
+                    .take(engrams.max_members.max(1) + 1)
+                {
+                    if member == *id || hidden.contains(&member) || reached.contains_key(&member) {
+                        continue;
+                    }
+                    let Some(node) = read.node(ns, member)? else {
+                        continue;
+                    };
+                    if node.has_label(ARCHIVED) {
+                        continue;
+                    }
+                    let mut via = via.clone();
+                    via.push(Hop {
+                        edge: None,
+                        engram: Some(engram.id),
+                        label: "engram".to_owned(),
+                        forward: true,
+                        node: node.id,
+                        name: title(read, ns, &node)?,
+                    });
+                    found_by.insert(
+                        node.id,
+                        format!("used together with a memory {} step(s) away", distance),
+                    );
+                    reached.insert(node.id, (distance + 1, origin, via));
+                    next.push(node.id);
+                }
             }
         }
         if next.is_empty() {
@@ -1741,6 +1796,16 @@ pub enum Proposal {
         name: String,
         memories: usize,
     },
+    /// Two rooms with no door between them whose memories keep being used
+    /// together (engrams): a door, `leads_to`, would make the way known.
+    AssociatedRooms {
+        rooms: [NodeId; 2],
+        names: [String; 2],
+        /// The strengths of the engrams joining them, added up.
+        strength: f32,
+        /// Memories that bridge them: (here, there).
+        bridges: Vec<(NodeId, NodeId)>,
+    },
 }
 
 /// What a review looks at.
@@ -1761,6 +1826,11 @@ pub struct ReviewOptions {
     /// Rooms of at least this many memories are checked for memories with
     /// no relation to the others.
     pub loose_min: usize,
+    /// Rooms whose memories share engrams of at least this strength,
+    /// added up, with no door between them, are proposed a door.
+    pub associated: f32,
+    /// Which engrams count, and how they fade.
+    pub engrams: crate::EngramRecall,
 }
 
 impl Default for ReviewOptions {
@@ -1772,6 +1842,8 @@ impl Default for ReviewOptions {
             new_room_min: 4,
             new_rooms: 5,
             loose_min: 3,
+            associated: 1.0,
+            engrams: crate::EngramRecall::default(),
         }
     }
 }
@@ -1938,6 +2010,32 @@ pub fn review(read: &ReadTx, ns: &str, palace: NodeId, options: &ReviewOptions) 
                     overlap: (overlap * 100.0).round() / 100.0,
                 });
             }
+        }
+    }
+    // Rooms used together with no door between them.
+    let in_palace: HashSet<NodeId> = rooms.iter().map(|(room, _)| room.id).collect();
+    let mut told: HashSet<(NodeId, NodeId)> = HashSet::new();
+    for (room, _) in &rooms {
+        let found = associations(read, ns, room.id, &options.engrams, 50, 5)?;
+        for association in found.rooms {
+            let pair = (room.id.min(association.room), room.id.max(association.room));
+            if association.door
+                || association.strength < options.associated
+                || !in_palace.contains(&association.room)
+                || !told.insert(pair)
+            {
+                continue;
+            }
+            proposals.push(Proposal::AssociatedRooms {
+                rooms: [room.id, association.room],
+                names: [name_of(room), association.name.clone()],
+                strength: (association.strength * 100.0).round() / 100.0,
+                bridges: association
+                    .bridges
+                    .iter()
+                    .map(|bridge| (bridge.here, bridge.there))
+                    .collect(),
+            });
         }
     }
     // Facts recorded twice, and memories related to nothing else of their
