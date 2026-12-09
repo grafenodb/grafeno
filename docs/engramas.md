@@ -54,8 +54,18 @@ comprobada, guarda su checkpoint con `validated: true` (o llama a
 recuerdos usados, los más usados primero y hasta 12, forman un engrama de
 origen `experience`, fuerza 0,7 (más que uno declarado) y la tarea como
 motivo; el checkpoint queda a su lado con el rol `task`, no como miembro.
-Hacerlo otra vez con los mismos recuerdos refuerza el engrama. Una tarea
-nunca validada no forma nada.
+Hacerlo otra vez con los mismos recuerdos refuerza el engrama. Cuando
+los mismos recuerdos ya forman otro engrama (declarado, aprendido o la
+experiencia de otra tarea), ese engrama pasa a ser la experiencia de esta
+tarea: su origen cambia a `experience`, la tarea pasa a ser su motivo (un
+motivo declarado se guarda en `former_reason`), su fuerza sube a 0,7 si
+era menor y `tasks` lista cada tarea comprobada con él. Una tarea nunca
+validada no forma nada.
+
+Un recuerdo que otro más nuevo reemplazó (un hecho `supersedes` vigente)
+cuenta como el más nuevo allí donde se aprenden o forman engramas: usar el
+runbook viejo refuerza el engrama del nuevo, y ningún engrama vuelve a
+crecer alrededor de lo que ya no está vigente.
 
 ## Recall que los sigue
 

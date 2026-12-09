@@ -28,8 +28,8 @@ use crate::recall::{ARCHIVED, Recalled, Signal};
 mod experience;
 mod plasticity;
 pub use experience::{
-    EXPERIENCE_MEMBERS, EXPERIENCE_STRENGTH, TASK_ROLE, TASK_USES, consolidate_experience,
-    forget_task, task_uses, use_in_task,
+    EXPERIENCE_MEMBERS, EXPERIENCE_STRENGTH, FORMER_REASON, TASK_ROLE, TASK_USES, TASKS,
+    consolidate_experience, forget_task, task_uses, use_in_task,
 };
 mod reconsolidate;
 pub use plasticity::{MEMBER_LAST, member_last};
@@ -323,6 +323,37 @@ pub fn activate(
         last_activation: at,
         ..engram
     })
+}
+
+/// The memory that stands for `id` at `at`: the one that replaces it (a
+/// `supersedes` fact that holds then, followed while the replacing memory
+/// is itself replaced), or `id` itself. Archived and palace nodes do not
+/// replace anything here.
+pub fn current_of(tx: &WriteTx, ns: &str, id: NodeId, at: Timestamp) -> Result<NodeId> {
+    let replaces = grafeno::EdgeFilter::any()
+        .label(crate::knowledge::SUPERSEDES)
+        .valid_at(at);
+    let mut now = id;
+    let mut seen: HashSet<NodeId> = HashSet::from([id]);
+    for _ in 0..8 {
+        let mut next: Option<NodeId> = None;
+        for (_, newer) in tx.neighbor_ids(ns, now, grafeno::Direction::In, &replaces)? {
+            if seen.contains(&newer) || next.is_some_and(|found| found <= newer) {
+                continue;
+            }
+            if tx.node(ns, newer)?.is_some_and(|node| {
+                !node.has_label(ARCHIVED) && !crate::palace::is_structure(&node)
+            }) {
+                next = Some(newer);
+            }
+        }
+        let Some(newer) = next else {
+            break;
+        };
+        seen.insert(newer);
+        now = newer;
+    }
+    Ok(now)
 }
 
 /// The engram `id`, if it is one and the reader sees it.
@@ -676,6 +707,9 @@ pub fn learn(
 ) -> Result<Learned> {
     let mut set: BTreeSet<NodeId> = BTreeSet::new();
     for &id in used {
+        // A memory a newer one replaced counts as the newer one: an engram
+        // is not to grow back around what is no longer current.
+        let id = current_of(tx, ns, id, at)?;
         if tx
             .node(ns, id)?
             .is_some_and(|node| !node.has_label(ARCHIVED) && !crate::palace::is_structure(&node))

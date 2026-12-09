@@ -8,6 +8,7 @@ use grafeno::{NodeId, Result, Timestamp, WriteTx};
 
 use super::{Dynamics, NewEngram, Origin, Written, create_engram};
 use crate::recall::ARCHIVED;
+use serde_json::Value;
 
 /// State kind of what was used in a task: key `"{task}\u{1f}{memory}"`
 /// (the task as [`crate::checkpoint::task_key`] writes it), value the
@@ -23,6 +24,13 @@ pub const EXPERIENCE_STRENGTH: f32 = 0.7;
 
 /// Memories an experience holds at most, the most used first.
 pub const EXPERIENCE_MEMBERS: usize = 12;
+
+/// Prop of an experience engram: every task checked with its members.
+pub const TASKS: &str = "tasks";
+
+/// Prop of an engram that became an experience: the reason it was stated
+/// with before.
+pub const FORMER_REASON: &str = "former_reason";
 
 const SEP: char = '\u{1f}';
 
@@ -118,6 +126,7 @@ pub fn consolidate_experience(
         .chain(task_uses(tx, ns, task)?.into_iter().map(|(node, _)| node))
         .collect();
     for node in candidates {
+        let node = super::current_of(tx, ns, node, at)?;
         if members.len() >= EXPERIENCE_MEMBERS || members.contains(&node) {
             continue;
         }
@@ -137,9 +146,53 @@ pub fn consolidate_experience(
         members,
         strength: EXPERIENCE_STRENGTH,
         origin: Origin::Experience,
-        reason: Some(reason),
+        reason: Some(reason.clone()),
     };
-    let written = create_engram(tx, ns, new, at, dynamics)?;
+    let mut written = create_engram(tx, ns, new, at, dynamics)?;
+    // The same memories already made an engram (stated, learned, or the
+    // experience of another task): it becomes this task's experience too,
+    // so a checked task is never lost in one that was there.
+    if !written.created {
+        let edge = tx
+            .hyperedge(ns, written.engram.id)?
+            .ok_or(grafeno::Error::HyperEdgeNotFound(written.engram.id))?;
+        let mut tasks: Vec<Value> = match edge.props.get(TASKS) {
+            Some(Value::Array(tasks)) => tasks.clone(),
+            _ => written
+                .engram
+                .reason
+                .iter()
+                .filter(|_| written.engram.origin == Origin::Experience)
+                .map(|task| Value::from(task.clone()))
+                .collect(),
+        };
+        if !tasks
+            .iter()
+            .any(|known| known.as_str() == Some(reason.as_str()))
+        {
+            tasks.push(Value::from(reason.clone()));
+        }
+        let mut props = grafeno::Props::new();
+        if written.engram.origin != Origin::Experience {
+            props.insert("origin".into(), Value::from(Origin::Experience.as_str()));
+            if let Some(former) = &written.engram.reason {
+                props.insert(FORMER_REASON.into(), Value::from(former.clone()));
+            }
+        }
+        props.insert("reason".into(), Value::from(reason.clone()));
+        props.insert(TASKS.into(), Value::Array(tasks));
+        if written.engram.strength < EXPERIENCE_STRENGTH {
+            props.insert(
+                "strength".into(),
+                Value::from(f64::from(EXPERIENCE_STRENGTH)),
+            );
+            written.engram.strength = EXPERIENCE_STRENGTH;
+            written.engram.effective = written.engram.effective.max(EXPERIENCE_STRENGTH);
+        }
+        tx.set_hyperedge_props(ns, written.engram.id, props)?;
+        written.engram.origin = Origin::Experience;
+        written.engram.reason = Some(reason.clone());
+    }
     if let Some(checkpoint) = checkpoint
         && tx.node(ns, checkpoint)?.is_some()
     {

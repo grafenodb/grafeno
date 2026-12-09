@@ -118,3 +118,49 @@ fn a_task_with_fewer_than_two_memories_forms_nothing_and_members_can_be_given() 
         .expect("members given");
     assert_eq!(given.engram.members, vec![ids[1], ids[2]]);
 }
+
+#[test]
+fn a_checked_task_with_the_members_of_a_stated_engram_makes_it_an_experience() {
+    use grafeno_memory::engram::{FORMER_REASON, NewEngram, TASKS, create_engram};
+    let (db, ids) = setup(3);
+    let now = Timestamp::now();
+    let stated = db
+        .write(|tx| {
+            create_engram(
+                tx,
+                NS,
+                NewEngram::stated(vec![ids[0], ids[1]]).reason("they go together"),
+                now,
+                &Dynamics::default(),
+            )
+        })
+        .unwrap()
+        .engram
+        .id;
+    db.write(|tx| use_in_task(tx, NS, "add replay guard", &[ids[0], ids[1]], now))
+        .unwrap();
+    let written = db
+        .write(|tx| {
+            consolidate_experience(
+                tx,
+                NS,
+                "add replay guard",
+                &[],
+                None,
+                now,
+                &Dynamics::default(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert!(!written.created);
+    assert_eq!(written.engram.id, stated);
+    assert_eq!(written.engram.origin, Origin::Experience);
+    let read = db.begin_read().unwrap();
+    let edge = read.hyperedge(NS, stated).unwrap().unwrap();
+    assert_eq!(edge.props["origin"], "experience");
+    assert_eq!(edge.props["reason"], "add replay guard");
+    assert_eq!(edge.props[FORMER_REASON], "they go together");
+    assert_eq!(edge.props[TASKS], serde_json::json!(["add replay guard"]));
+    assert!(edge.props["strength"].as_f64().unwrap() >= f64::from(EXPERIENCE_STRENGTH) - 1e-6);
+}

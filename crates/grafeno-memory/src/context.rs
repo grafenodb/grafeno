@@ -558,6 +558,15 @@ fn add_facts(
                 continue;
             }
             let both = names.contains_key(&neighbor.node);
+            // A fact about a memory archived (obsolete, wrong or summarized)
+            // and not packed says what is no longer held: left out.
+            if !both
+                && read
+                    .node(ns, neighbor.node)?
+                    .is_some_and(|other| other.has_label(crate::recall::ARCHIVED))
+            {
+                continue;
+            }
             let score = item.score + scores.get(&neighbor.node).copied().unwrap_or(0.0);
             candidates.push((both, score, neighbor.edge));
         }

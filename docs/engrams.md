@@ -53,7 +53,17 @@ memories used in it, the most used first and up to 12, form an engram
 with origin `experience`, strength 0.7 (above a stated one) and the task
 as its reason; the checkpoint stands beside it in the role `task`, not as
 a member. Doing it again with the same memories strengthens the engram.
-A task never validated forms nothing.
+When the same memories already make another engram (stated, learned, or
+another task's experience), that engram becomes this task's experience:
+its origin turns `experience`, the task becomes its reason (a stated
+reason is kept as `former_reason`), its strength rises to 0.7 if lower,
+and `tasks` lists every task checked with it. A task never validated
+forms nothing.
+
+A memory a newer one replaced (a current `supersedes` fact) counts as the
+newer one wherever engrams are learned or formed: using the old runbook
+strengthens the engram of the new one, and no engram grows back around
+what is no longer current.
 
 ## Recall that follows them
 
