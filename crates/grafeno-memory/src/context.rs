@@ -215,6 +215,10 @@ pub struct Context {
     /// (the sum of its pieces).
     pub tokens: usize,
     pub rendered: String,
+    /// Packed items recall brought back only through an engram, with it
+    /// ([`crate::engram::brought`]).
+    #[serde(skip)]
+    pub brought: Vec<(NodeId, grafeno::HyperEdgeId)>,
     /// Items left out as nearly the same as one packed: (left out, kept).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redundant: Vec<(NodeId, NodeId)>,
@@ -306,11 +310,17 @@ pub fn context_for(
     {
         add_overview(read, ns, text, options, item_budget, &mut context)?;
     }
-    let nodes = recall(read, ns, query)?
+    let recalled = recall(read, ns, query)?;
+    let brought = crate::engram::brought(&recalled);
+    let nodes = recalled
         .into_iter()
         .map(|recalled| (recalled.node, recalled.score))
         .collect();
     add_items(read, ns, nodes, options, item_budget, &mut context)?;
+    context.brought = brought
+        .into_iter()
+        .filter(|(node, _)| context.items.iter().any(|item| item.node == *node))
+        .collect();
     add_facts(read, ns, options, &mut context)?;
     Ok(context)
 }

@@ -1056,6 +1056,7 @@ impl McpServer {
             .map(|result| (result.node.id, result.node.display_name()))
             .collect();
         let ids: Vec<NodeId> = results.iter().map(|result| result.node.id).collect();
+        let brought = grafeno_memory::engram::brought(&results);
         let mut out = Vec::new();
         for result in results {
             let text = read
@@ -1118,6 +1119,7 @@ impl McpServer {
         }
         drop(read);
         self.touch(ns, &ids)?;
+        self.mark_brought(ns, &brought)?;
         Ok(ToolOutput::Json(json!({ "results": out })))
     }
 
@@ -1130,6 +1132,23 @@ impl McpServer {
             Some(setting) => setting.resolve(&self.engrams).map_err(describe),
             None => Ok(None),
         }
+    }
+
+    /// With learning on, records which memories recall brought back only
+    /// through an engram, so that using them does not strengthen it
+    /// unless they are marked useful.
+    fn mark_brought(
+        &self,
+        ns: &str,
+        brought: &[(NodeId, grafeno::HyperEdgeId)],
+    ) -> Result<(), String> {
+        if brought.is_empty() || !self.engrams.learn || self.access.read_only {
+            return Ok(());
+        }
+        self.write(|tx| {
+            grafeno_memory::engram::mark_brought(tx, ns, brought, grafeno::Timestamp::now())
+        })
+        .map_err(describe)
     }
 
     /// Records an access to recalled nodes, which slows their decay.
@@ -1164,6 +1183,7 @@ impl McpServer {
         drop(read);
         let ids: Vec<NodeId> = context.items.iter().map(|item| item.node).collect();
         self.touch(ns, &ids)?;
+        self.mark_brought(ns, &context.brought)?;
         if diff.active() {
             return Ok(ToolOutput::Compact(Differential::answer(
                 &context,
@@ -2945,6 +2965,7 @@ impl McpServer {
                 self.write(|tx| {
                     tx.set_importance(ns, id, raised)?;
                     tx.touch(ns, &[id], now)?;
+                    grafeno_memory::engram::confirm(tx, ns, id)?;
                     mark(tx, "useful")
                 })
                 .map_err(describe)?;
@@ -4610,7 +4631,7 @@ fn tools() -> Value {
         {
             "name": "used_together",
             "title": "Used together",
-            "description": "Say which memories helped together in one task (two to eight, the ones you actually used, not everything recall returned). Each gets an access; when the server learns engrams, memories used together often enough become an engram, and recall with `engrams` brings the rest back from one of them.",
+            "description": "Say which memories helped together in one task (two to eight, the ones you actually used, not everything recall returned). Each gets an access; when the server learns engrams, memories used together often enough become an engram, and recall with `engrams` brings the rest back from one of them. A memory recall brought back only through an engram strengthens it once you mark it useful with `feedback`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

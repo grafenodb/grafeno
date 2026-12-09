@@ -171,3 +171,44 @@ fn forgetting_a_member_is_never_blocked_by_its_engrams() {
     assert_eq!(engrams[0]["id"], engram);
     assert_eq!(engrams[0]["members"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn a_member_an_engram_brought_back_counts_once_it_is_marked_useful() {
+    let settings = Settings {
+        learn: true,
+        ..Settings::default()
+    };
+    let (server, ids) = setup(settings);
+    let stated = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[1]] }),
+    );
+    let engram = ok(&stated)["engram"]["id"].as_str().unwrap().to_owned();
+    let recalled = call(
+        &server,
+        "recall",
+        json!({ "query": "orion", "engrams": true }),
+    );
+    let results = ok(&recalled)["results"].as_array().unwrap();
+    assert_eq!(results[1]["id"], ids[1].to_string(), "{recalled}");
+
+    // The runbook came back only through the engram: using it with the
+    // incident does not strengthen the engram.
+    let used = call(&server, "used_together", json!({ "ids": [ids[0], ids[1]] }));
+    assert!(
+        ok(&used)["activated"].as_array().unwrap().is_empty(),
+        "{used}"
+    );
+    assert_eq!(ok(&used)["held_back"], json!([ids[1].to_string()]));
+
+    // Said to be useful, it does.
+    let useful = call(
+        &server,
+        "feedback",
+        json!({ "id": ids[1], "verdict": "useful" }),
+    );
+    assert_eq!(useful["isError"], false, "{useful}");
+    let used = call(&server, "used_together", json!({ "ids": [ids[0], ids[1]] }));
+    assert_eq!(ok(&used)["activated"], json!([engram]), "{used}");
+}

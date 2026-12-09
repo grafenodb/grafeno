@@ -294,7 +294,11 @@ any learning.
   as intended, but a wrong engram would feed itself the same way. To
   break the loop, a member that came back only through an engram counts
   as co-activated only when the agent marks it as helpful, not when it
-  is merely touched with the rest.
+  is merely touched with the rest. Done after phase 5: with learning on,
+  recall and context mark such members (state kind `engram-brought`,
+  one entry per member and engram, held a day); `learn` holds them back
+  from that engram and its pairs, and `feedback` `useful` clears the
+  marks. Rooms and loci are refused as members.
 - **Write volume.** Only touches `together` write pairs, in their own
   write.
   The pair table grows by at most `window × (window − 1) / 2` pairs per

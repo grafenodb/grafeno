@@ -33,6 +33,15 @@ the wrong groups, because results that only matched as well get counted
 too ([benchmarks](benchmarks.md#engrams-phase-0-cratesgrafeno-memoryexamplesengram_qualityrs)).
 Report the memories you actually used, two to eight at a time.
 
+A memory that recall brought back only through an engram is not evidence
+that the engram is right: if it came with the rest, a wrong engram would
+strengthen itself each time it is followed. So, with learning on, recall
+marks such members for a day; used together within that day, they do not
+strengthen that engram or count as used with its members (the answer of
+`used_together` lists them as `held_back`) until the agent marks them
+useful (MCP `feedback` with `useful`). Their uses with other memories
+count as usual.
+
 ## Recall that follows them
 
 `engrams` on `recall` and `context` (HTTP and MCP) is off by default:

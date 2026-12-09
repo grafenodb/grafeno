@@ -2882,11 +2882,40 @@ async fn recall_handler(
         recall(&read, &read_ns, &query)
     })
     .await?;
-    if touch {
-        let ids: Vec<NodeId> = results.iter().map(|r| r.node.id).collect();
-        write(&state, move |tx| tx.touch(&ns, &ids, Timestamp::now())).await?;
-    }
+    let brought = grafeno_memory::engram::brought(&results);
+    let ids: Vec<NodeId> = results.iter().map(|r| r.node.id).collect();
+    record_use(&state, ns, touch, ids, brought).await?;
     Ok(Json(results))
+}
+
+/// After a recall: its accesses, when asked (`touch`), and, with engrams
+/// learned, what came back only through an engram
+/// ([`grafeno_memory::engram::mark_brought`]), for callers who may write.
+async fn record_use(
+    state: &AppState,
+    ns: String,
+    touch: bool,
+    ids: Vec<NodeId>,
+    brought: Vec<(NodeId, grafeno::HyperEdgeId)>,
+) -> ApiResult<()> {
+    let mark = !brought.is_empty()
+        && state.engrams.learn
+        && require_all(&ns, &[grafeno::Act::Update]).is_ok();
+    if !touch && !mark {
+        return Ok(());
+    }
+    write(state, move |tx| {
+        let now = Timestamp::now();
+        if touch {
+            tx.touch(&ns, &ids, now)?;
+        }
+        if mark {
+            grafeno_memory::engram::mark_brought(tx, &ns, &brought, now)?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 async fn context_handler(
@@ -2923,10 +2952,8 @@ async fn context_handler(
         context_for(&read, &read_ns, &query, &options)
     })
     .await?;
-    if touch {
-        let ids: Vec<NodeId> = context.items.iter().map(|item| item.node).collect();
-        write(&state, move |tx| tx.touch(&ns, &ids, Timestamp::now())).await?;
-    }
+    let ids: Vec<NodeId> = context.items.iter().map(|item| item.node).collect();
+    record_use(&state, ns, touch, ids, context.brought.clone()).await?;
     Ok(Json(context))
 }
 

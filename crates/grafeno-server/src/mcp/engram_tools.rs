@@ -84,6 +84,7 @@ impl McpServer {
                 "formed": learned.formed,
                 "joined": learned.joined,
                 "counted": !learned.skipped,
+                "held_back": learned.held_back,
             }),
             None => json!({ "touched": used.len(), "learning": false }),
         }))

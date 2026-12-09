@@ -582,3 +582,90 @@ fn engrams_that_hold_mostly_the_same_members_are_reported() {
     let loose = overlapping_engrams(&read, NS, at(0), &dynamics, 0.5, 10).unwrap();
     assert!(loose.iter().any(|o| o.a.id == apart || o.b.id == apart));
 }
+
+fn strength_of(db: &Grafeno, node: NodeId, day: i64) -> f32 {
+    let read = db.begin_read().unwrap();
+    engrams_of(&read, NS, node, at(day), &monthly()).unwrap()[0].strength
+}
+
+#[test]
+fn a_member_an_engram_alone_brought_back_does_not_strengthen_it() {
+    use grafeno_memory::engram::{confirm, mark_brought};
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 3);
+    let (seed, member, other) = (ids[0], ids[1], ids[2]);
+    let engram = db
+        .write(|tx| {
+            create_engram(
+                tx,
+                NS,
+                NewEngram::stated(vec![seed, member]),
+                at(0),
+                &monthly(),
+            )
+        })
+        .unwrap()
+        .engram
+        .id;
+    let before = strength_of(&db, seed, 0);
+    // Recall found the seed and brought the member through the engram.
+    db.write(|tx| mark_brought(tx, NS, &[(member, engram)], at(0)))
+        .unwrap();
+    let options = learning();
+    let learned = learn_at(&db, &[seed, member, other], 0, &options);
+    assert_eq!(learned.held_back, vec![member]);
+    assert!(learned.activated.is_empty());
+    assert_eq!(strength_of(&db, seed, 0), before);
+    // Its pairs with the engram's other members did not count; with the
+    // rest they did.
+    let read = db.begin_read().unwrap();
+    let key = |a: NodeId, b: NodeId| format!("{}:{}", a.min(b), a.max(b));
+    assert!(read.state(NS, PAIRS, &key(seed, member)).unwrap().is_none());
+    assert!(
+        read.state(NS, PAIRS, &key(member, other))
+            .unwrap()
+            .is_some()
+    );
+    drop(read);
+
+    // Marked useful, it counts again.
+    assert_eq!(db.write(|tx| confirm(tx, NS, member)).unwrap(), 1);
+    let learned = learn_at(&db, &[seed, member], 0, &options);
+    assert!(learned.held_back.is_empty());
+    assert_eq!(learned.activated, vec![engram]);
+    assert!(strength_of(&db, seed, 0) > before);
+
+    // A mark holds for the task that follows the recall, not longer.
+    db.write(|tx| mark_brought(tx, NS, &[(member, engram)], at(1)))
+        .unwrap();
+    let later = learn_at(&db, &[seed, member], 3, &options);
+    assert!(later.held_back.is_empty());
+    assert_eq!(later.activated, vec![engram]);
+}
+
+#[test]
+fn rooms_and_loci_are_not_members_of_an_engram() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 2);
+    let room = db
+        .write(|tx| tx.create_node(NS, NewNode::new(grafeno_memory::palace::ROOM).text("Ops")))
+        .unwrap();
+    let refused = db.write(|tx| {
+        create_engram(
+            tx,
+            NS,
+            NewEngram::stated(vec![ids[0], room]),
+            at(0),
+            &monthly(),
+        )
+    });
+    assert!(refused.is_err());
+    // Used together with memories, a room is left out of the count.
+    let options = LearnOptions {
+        form_after: 1,
+        ..learning()
+    };
+    let learned = learn_at(&db, &[ids[0], ids[1], room], 0, &options);
+    assert_eq!(learned.pairs, 1);
+    assert_eq!(learned.formed.len(), 1);
+}

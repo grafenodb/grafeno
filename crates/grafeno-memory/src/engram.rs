@@ -14,7 +14,7 @@
 //! [`crate::EngramRecall`]. No model runs here: counting, decay and index
 //! reads only.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use grafeno::{
     Error, HyperEdge, HyperEdgeFilter, HyperEdgeId, NewHyperEdge, NodeId, Props, ReadTx, Result,
@@ -23,7 +23,7 @@ use grafeno::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::recall::ARCHIVED;
+use crate::recall::{ARCHIVED, Recalled, Signal};
 
 /// The hyperedge label of an engram.
 pub const ENGRAM: &str = "Engram";
@@ -230,6 +230,18 @@ pub fn create_engram(
     }
     if !(0.0..=1.0).contains(&new.strength) || new.strength.is_nan() {
         return Err(Error::Invalid("strength goes from 0 to 1".into()));
+    }
+    for &member in &members {
+        match tx.node(ns, member)? {
+            None => return Err(Error::NodeNotFound(member)),
+            Some(node) if crate::palace::is_structure(&node) => {
+                return Err(Error::Invalid(
+                    "a palace's rooms and loci arrange memories and are not members of an engram"
+                        .into(),
+                ));
+            }
+            Some(_) => {}
+        }
     }
     let first = *members.iter().next().unwrap();
     for id in tx.hyperedge_ids_of(ns, first, Some(ENGRAM))? {
@@ -555,6 +567,11 @@ pub struct Learned {
     /// The set was larger than the window (or smaller than two) and was
     /// not counted.
     pub skipped: bool,
+    /// Memories recall brought back only through an engram, not marked
+    /// useful since: they did not strengthen that engram, nor count as used
+    /// with its members ([`mark_brought`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held_back: Vec<NodeId>,
 }
 
 /// A pair's count and when it was last used together.
@@ -632,7 +649,7 @@ pub fn learn(
     for &id in used {
         if tx
             .node(ns, id)?
-            .is_some_and(|node| !node.has_label(ARCHIVED))
+            .is_some_and(|node| !node.has_label(ARCHIVED) && !crate::palace::is_structure(&node))
         {
             set.insert(id);
         }
@@ -645,6 +662,27 @@ pub fn learn(
     let set: Vec<NodeId> = set.into_iter().collect();
     let half_life = options.dynamics.half_life_secs;
 
+    // 0. Memories recall brought back only through an engram, and not
+    // marked useful since, count for nothing toward that engram: otherwise
+    // a wrong engram would strengthen itself each time it is followed.
+    let mut unconfirmed: HashMap<NodeId, HashSet<HyperEdgeId>> = HashMap::new();
+    let mut blocked: HashSet<(NodeId, NodeId)> = HashSet::new();
+    for &member in &set {
+        for engram_id in brought_through(tx, ns, member, at)? {
+            let Some(edge) = tx.hyperedge(ns, engram_id)? else {
+                continue;
+            };
+            for other in members_of(&edge) {
+                if other != member && set.contains(&other) {
+                    blocked.insert((member.min(other), member.max(other)));
+                }
+            }
+            unconfirmed.entry(member).or_default().insert(engram_id);
+        }
+    }
+    learned.held_back = unconfirmed.keys().copied().collect();
+    learned.held_back.sort();
+
     // 1. Engrams that hold two or more of the memories.
     let mut seen: BTreeSet<HyperEdgeId> = BTreeSet::new();
     for &id in &set {
@@ -654,7 +692,16 @@ pub fn learn(
             }
             if let Some(edge) = tx.hyperedge(ns, engram_id)?
                 && edge.expired_at.is_none()
-                && members_of(&edge).iter().filter(|m| set.contains(m)).count() >= 2
+                && members_of(&edge)
+                    .iter()
+                    .filter(|m| {
+                        set.contains(m)
+                            && !unconfirmed
+                                .get(m)
+                                .is_some_and(|engrams| engrams.contains(&engram_id))
+                    })
+                    .count()
+                    >= 2
             {
                 activate(tx, ns, engram_id, at, &options.dynamics)?;
                 learned.activated.push(engram_id);
@@ -666,6 +713,9 @@ pub fn learn(
     let mut counts: Vec<((NodeId, NodeId), u32)> = Vec::new();
     for (i, &a) in set.iter().enumerate() {
         for &b in &set[i + 1..] {
+            if blocked.contains(&(a.min(b), a.max(b))) {
+                continue;
+            }
             let count = pair_count(tx, ns, a, b, at, half_life)?.saturating_add(1);
             tx.put_state(
                 ns,
@@ -897,4 +947,98 @@ pub fn release(tx: &mut WriteTx, ns: &str, node: NodeId) -> Result<usize> {
         changed += 1;
     }
     Ok(changed)
+}
+
+/// State kind of the marks recall leaves when it brings a memory back only
+/// through an engram: key `"{memory}:{engram}"`, value the time (micros,
+/// little-endian).
+pub const BROUGHT: &str = "engram-brought";
+
+/// How long a mark holds a memory back: the task that follows the recall.
+pub const BROUGHT_FOR_SECS: i64 = 86_400;
+
+/// Results that came back only through an engram (every signal is an
+/// engram's), with that engram: what [`mark_brought`] records.
+pub fn brought(results: &[Recalled]) -> Vec<(NodeId, HyperEdgeId)> {
+    results
+        .iter()
+        .filter_map(|r| {
+            let mut engram = None;
+            for signal in &r.signals {
+                match signal {
+                    Signal::Engram { engram: id, .. } => engram = engram.or(Some(*id)),
+                    _ => return None,
+                }
+            }
+            engram.map(|id| (r.node.id, id))
+        })
+        .collect()
+}
+
+/// Records that recall brought these memories back through these engrams.
+/// Until the mark is a day old, or the memory is marked useful
+/// ([`confirm`]), [`learn`] does not let the memory strengthen that engram
+/// or count as used with its members: an engram is reinforced by use, and
+/// a member it alone brought back is not evidence of use.
+pub fn mark_brought(
+    tx: &mut WriteTx,
+    ns: &str,
+    brought: &[(NodeId, HyperEdgeId)],
+    at: Timestamp,
+) -> Result<()> {
+    for (node, engram) in brought {
+        tx.put_state(
+            ns,
+            BROUGHT,
+            &format!("{node}:{engram}"),
+            &at.as_micros().to_le_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// A memory was marked useful: what recall brought back through engrams
+/// counts as used again. Returns how many marks it cleared.
+pub fn confirm(tx: &mut WriteTx, ns: &str, node: NodeId) -> Result<usize> {
+    let marks = tx.state_entries(ns, BROUGHT, &format!("{node}:"), usize::MAX)?;
+    let mut cleared = 0;
+    for (key, _) in marks {
+        if tx.delete_state(ns, BROUGHT, &key)? {
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
+}
+
+/// The engrams that alone brought `node` back less than a day before `at`;
+/// older marks are deleted.
+fn brought_through(
+    tx: &mut WriteTx,
+    ns: &str,
+    node: NodeId,
+    at: Timestamp,
+) -> Result<Vec<HyperEdgeId>> {
+    let marks = tx.state_entries(ns, BROUGHT, &format!("{node}:"), usize::MAX)?;
+    let mut out = Vec::new();
+    for (key, value) in marks {
+        let when = value
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .map(i64::from_le_bytes);
+        let engram = key
+            .split_once(':')
+            .and_then(|(_, id)| id.parse::<uuid::Uuid>().ok())
+            .map(HyperEdgeId::from);
+        match (when, engram) {
+            (Some(when), Some(engram))
+                if (at.as_micros() - when) <= BROUGHT_FOR_SECS * 1_000_000 =>
+            {
+                out.push(engram);
+            }
+            _ => {
+                tx.delete_state(ns, BROUGHT, &key)?;
+            }
+        }
+    }
+    Ok(out)
 }

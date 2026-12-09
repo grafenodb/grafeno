@@ -254,3 +254,46 @@ async fn recall_and_context_follow_engrams_when_asked() {
         "{context}"
     );
 }
+
+#[tokio::test]
+async fn recall_marks_what_an_engram_alone_brought_back_only_when_learning() {
+    for learn in [false, true] {
+        let db = Arc::new(Grafeno::in_memory().unwrap());
+        let (incident, runbook) = db
+            .write(|tx| {
+                Ok((
+                    tx.create_node(NS, NewNode::new("Experience").text("Orion outage"))?,
+                    tx.create_node(NS, NewNode::new("Document").text("Runbook basalt"))?,
+                ))
+            })
+            .unwrap();
+        let state = AppState::new(db.clone(), None).with_engrams(Settings {
+            learn,
+            ..Settings::default()
+        });
+        let app = router(state);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/v1/{NS}/engrams"),
+            Some(json!({ "members": [incident, runbook] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, results) = call(
+            &app,
+            "POST",
+            &format!("/v1/{NS}/recall"),
+            Some(json!({ "text": "orion", "engrams": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(results[1]["node"]["id"], runbook.to_string());
+        let marks = db
+            .begin_read()
+            .unwrap()
+            .state_entries(NS, grafeno_memory::engram::BROUGHT, "", 10)
+            .unwrap();
+        assert_eq!(marks.len(), usize::from(learn), "learn {learn}");
+    }
+}

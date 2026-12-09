@@ -35,6 +35,15 @@ igual de bien
 ([mediciones](benchmarks.md#engrams-phase-0-cratesgrafeno-memoryexamplesengram_qualityrs)).
 Informa de los recuerdos que de verdad usaste, de dos a ocho cada vez.
 
+Un recuerdo que recall trajo solo a través de un engrama no demuestra
+que el engrama sea correcto: si contara junto con los demás, un engrama
+equivocado se reforzaría cada vez que se sigue. Por eso, con el
+aprendizaje activo, recall marca esos miembros durante un día; usados
+juntos dentro de ese día, no refuerzan ese engrama ni cuentan como usados
+con sus miembros (la respuesta de `used_together` los lista en
+`held_back`) hasta que el agente los marca como útiles (`feedback` con
+`useful` en MCP). Sus usos con otros recuerdos cuentan como siempre.
+
 ## Recall que los sigue
 
 `engrams` en `recall` y `context` (HTTP y MCP) está desactivado por
