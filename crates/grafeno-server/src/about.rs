@@ -138,6 +138,9 @@ pub const CAPABILITIES: &[&str] = &[
     // they walk them, stored nowhere; `X-Grafeno-Quiet: 1` keeps a
     // request out of it.
     "live.traversal",
+    // Engrams: `/engrams` routes, `/experiences`, `together` and `task` on
+    // `/touch`, and `engrams` on recall and context.
+    "engrams",
 ];
 
 /// `GET /v1/about` (public).

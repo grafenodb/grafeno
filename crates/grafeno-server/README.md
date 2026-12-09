@@ -711,6 +711,7 @@ engine lacks instead of failing. The capabilities:
 | `cluster`, `cluster.groups`, `query.split` | clusters (phase 13) |
 | `cluster.tools` | the tools on a cluster: any member takes the call, the leader runs it |
 | `live.traversal` | `GET /v1/{ns}/live`: the nodes and edges reads walk (queries, tools, traversal routes), streamed as they walk them and stored nowhere; `X-Grafeno-Quiet: 1` keeps a request out; hyperedges read and what writes make are streamed too; on a cluster, each member streams its own reads |
+| `engrams` | Groups of memories used together: `/engrams` (list, state, complete, weak, reconsolidate, dissolve), `/experiences`, `together` and `task` on `/touch`, and `engrams` on recall and context ([docs/engrams.md](../../docs/engrams.md)) |
 
 ### Cluster
 
