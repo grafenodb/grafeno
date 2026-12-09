@@ -13,7 +13,7 @@ version (18, 19 for a file that holds hyperedges, and 20 to 22 once it
 holds the storage formats of 0.6.0) is upgraded in place, with a copy
 kept first.
 
-## Unreleased
+## 0.10.1 (2026-12-09)
 
 - Goals for collaborative memory: `goal_join`, `goal_get` and `goal_end`
   (and `goal` on `task_create`). Agents given the same request share one
