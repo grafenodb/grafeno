@@ -60,6 +60,23 @@ outside the labels or palace asked for, and memories the caller cannot
 read are left out. `{"min_strength": 0.3, "max_members": 2, "seeds": 3}`
 changes the defaults for one request.
 
+## How engrams change
+
+- **With use.** Each use strengthens an engram; without use it fades.
+  The engram also remembers when each member was last used with the
+  group: a member unused with it for a half-life leaves it the next time
+  the group is used (an engram keeps at least the two used last).
+- **With what is known.** When a member is replaced by a newer memory (a
+  current `supersedes` fact), the newer memory takes its place; when it is
+  archived as obsolete, it leaves; when it is found wrong, it leaves and
+  the engram's strength halves. MCP `feedback`, `relate` and `remember`
+  links, and HTTP edge creation do this as they go; changes made another
+  way show up as `stale` in `maintain` and `GET /v1/{ns}/engrams/weak`,
+  and `engram_reconsolidate` (`POST /v1/{ns}/engrams/reconsolidate`)
+  applies them.
+- **Within bounds.** A memory holds at most `max_per_memory` engrams
+  (12): learning one more deletes its weakest.
+
 ## Reading and cleaning up
 
 | What | HTTP | MCP |
@@ -86,6 +103,7 @@ form_after = 4         # uses together that form an engram
 rate = 0.2             # strength an activation adds, toward 1
 half_life_days = 90    # strength halves this often without a use
 min_strength = 0.3     # weaker engrams are not followed by recall
+max_per_memory = 12    # engrams a memory holds at most (0: no bound)
 ```
 
 Each is set by command and read when the server starts:

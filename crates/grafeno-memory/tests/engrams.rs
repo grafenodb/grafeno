@@ -669,3 +669,54 @@ fn rooms_and_loci_are_not_members_of_an_engram() {
     assert_eq!(learned.pairs, 1);
     assert_eq!(learned.formed.len(), 1);
 }
+
+#[test]
+fn members_unused_with_their_engram_for_a_half_life_leave_it() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 4);
+    let engram = db
+        .write(|tx| create_engram(tx, NS, NewEngram::stated(ids.clone()), at(0), &monthly()))
+        .unwrap()
+        .engram
+        .id;
+    let options = learning();
+    // Within a half-life, all stay.
+    let learned = learn_at(&db, &[ids[0], ids[1]], 20, &options);
+    assert!(learned.pruned.is_empty());
+    // Past it, the two never used again leave; the two used stay.
+    let learned = learn_at(&db, &[ids[0], ids[1]], 40, &options);
+    let mut pruned: Vec<NodeId> = learned.pruned.iter().map(|(_, n)| *n).collect();
+    pruned.sort();
+    let mut expected = vec![ids[2], ids[3]];
+    expected.sort();
+    assert_eq!(pruned, expected);
+    let read = db.begin_read().unwrap();
+    let left = engrams_of(&read, NS, ids[0], at(40), &monthly()).unwrap();
+    assert_eq!(left[0].id, engram);
+    assert_eq!(left[0].members.len(), 2);
+}
+
+#[test]
+fn a_memory_holds_a_bounded_number_of_engrams() {
+    let db = Grafeno::in_memory().unwrap();
+    let ids = nodes(&db, 5);
+    let hub = ids[0];
+    let options = LearnOptions {
+        form_after: 1,
+        max_per_memory: 2,
+        ..learning()
+    };
+    let mut formed = Vec::new();
+    for (day, &other) in ids[1..].iter().enumerate() {
+        let learned = learn_at(&db, &[hub, other], day as i64, &options);
+        formed.extend(learned.formed.clone());
+        if day >= 2 {
+            assert_eq!(learned.displaced.len(), 1, "day {day}");
+        }
+    }
+    let read = db.begin_read().unwrap();
+    let held = engrams_of(&read, NS, hub, at(4), &monthly()).unwrap();
+    assert_eq!(held.len(), 2);
+    // The newest stay: the oldest had faded most.
+    assert!(held.iter().all(|e| formed[2..].contains(&e.id)));
+}

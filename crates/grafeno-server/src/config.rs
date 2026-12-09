@@ -110,6 +110,7 @@
 //! form_after = 4         # uses together that form one
 //! rate = 0.2             # strength an activation adds, toward 1
 //! half_life_days = 90    # strength halves this often unused
+//! max_per_memory = 12    # engrams a memory holds at most
 //! min_strength = 0.3     # weaker ones are not followed by recall
 //!
 //! [embeddings]           # vectors from an embeddings endpoint

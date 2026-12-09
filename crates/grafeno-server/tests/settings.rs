@@ -310,6 +310,7 @@ fn engram_settings_are_set_by_command() {
         ("rate", json!(0.3)),
         ("half_life_days", json!(14)),
         ("min_strength", json!(0.5)),
+        ("max_per_memory", json!(4)),
     ] {
         settings::set(&path, &format!("engrams.{key}"), &value).unwrap();
     }
@@ -321,6 +322,7 @@ fn engram_settings_are_set_by_command() {
     assert_eq!(engrams.learning.window, 6);
     assert_eq!(engrams.learning.form_after, 3);
     assert_eq!(engrams.min_strength, 0.5);
+    assert_eq!(engrams.learning.max_per_memory, 4);
     // A key the section does not have is refused.
     assert!(settings::set(&path, "engrams.learns", &json!(true)).is_err());
 }

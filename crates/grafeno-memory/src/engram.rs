@@ -25,7 +25,9 @@ use serde_json::Value;
 
 use crate::recall::{ARCHIVED, Recalled, Signal};
 
+mod plasticity;
 mod reconsolidate;
+pub use plasticity::{MEMBER_LAST, member_last};
 pub use reconsolidate::{
     Change, Reconsolidated, Stale, after_fact, reconsolidate, reconsolidate_stale, stale_engrams,
 };
@@ -272,6 +274,9 @@ pub fn create_engram(
     if let Some(reason) = new.reason {
         edge = edge.prop("reason", reason);
     }
+    let last: std::collections::BTreeMap<NodeId, Timestamp> =
+        members.iter().map(|&member| (member, at)).collect();
+    edge = edge.prop(MEMBER_LAST, plasticity::encode(&last));
     for member in members {
         edge = edge.member(member, MEMBER);
     }
@@ -550,6 +555,9 @@ pub struct LearnOptions {
     /// last, to form an engram.
     pub form_after: u32,
     pub dynamics: Dynamics,
+    /// Engrams a memory holds at most: learning one more deletes its
+    /// weakest (0 for no bound).
+    pub max_per_memory: usize,
 }
 
 impl Default for LearnOptions {
@@ -558,6 +566,7 @@ impl Default for LearnOptions {
             window: 8,
             form_after: 4,
             dynamics: Dynamics::default(),
+            max_per_memory: 12,
         }
     }
 }
@@ -581,6 +590,12 @@ pub struct Learned {
     /// with its members ([`mark_brought`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub held_back: Vec<NodeId>,
+    /// Members that left an engram, unused with it for a half-life.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pruned: Vec<(HyperEdgeId, NodeId)>,
+    /// Engrams deleted because a memory held more than `max_per_memory`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub displaced: Vec<HyperEdgeId>,
 }
 
 /// A pair's count and when it was last used together.
@@ -699,21 +714,27 @@ pub fn learn(
             if !seen.insert(engram_id) {
                 continue;
             }
-            if let Some(edge) = tx.hyperedge(ns, engram_id)?
-                && edge.expired_at.is_none()
-                && members_of(&edge)
-                    .iter()
-                    .filter(|m| {
-                        set.contains(m)
-                            && !unconfirmed
-                                .get(m)
-                                .is_some_and(|engrams| engrams.contains(&engram_id))
-                    })
-                    .count()
-                    >= 2
-            {
+            let Some(edge) = tx.hyperedge(ns, engram_id)? else {
+                continue;
+            };
+            if edge.expired_at.is_some() {
+                continue;
+            }
+            let counting: Vec<NodeId> = members_of(&edge)
+                .into_iter()
+                .filter(|m| {
+                    set.contains(m)
+                        && !unconfirmed
+                            .get(m)
+                            .is_some_and(|engrams| engrams.contains(&engram_id))
+                })
+                .collect();
+            if counting.len() >= 2 {
                 activate(tx, ns, engram_id, at, &options.dynamics)?;
                 learned.activated.push(engram_id);
+                for gone in plasticity::use_members(tx, ns, engram_id, &counting, at, half_life)? {
+                    learned.pruned.push((engram_id, gone));
+                }
             }
         }
     }
@@ -780,7 +801,17 @@ pub fn learn(
                 participants.sort_by_key(|p| p.node);
                 tx.set_hyperedge_participants(ns, id, participants)?;
                 activate(tx, ns, id, at, &options.dynamics)?;
+                plasticity::use_members(tx, ns, id, &[a, b], at, half_life)?;
                 learned.joined.push(id);
+                learned.displaced.extend(plasticity::bound(
+                    tx,
+                    ns,
+                    newcomer,
+                    id,
+                    options.max_per_memory,
+                    at,
+                    &options.dynamics,
+                )?);
             }
             None => {
                 let strength = 1.0 - (1.0 - options.dynamics.rate).powi(count as i32);
@@ -801,6 +832,17 @@ pub fn learn(
                     props.insert("activations".into(), Value::from(count));
                     tx.set_hyperedge_props(ns, written.engram.id, props)?;
                     learned.formed.push(written.engram.id);
+                    for node in [a, b] {
+                        learned.displaced.extend(plasticity::bound(
+                            tx,
+                            ns,
+                            node,
+                            written.engram.id,
+                            options.max_per_memory,
+                            at,
+                            &options.dynamics,
+                        )?);
+                    }
                 }
             }
         }

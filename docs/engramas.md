@@ -64,6 +64,25 @@ los que quedan fuera de las etiquetas o el palacio pedidos y los que quien
 pregunta no puede leer. `{"min_strength": 0.3, "max_members": 2,
 "seeds": 3}` cambia los valores por defecto en una petición.
 
+## Cómo cambian los engramas
+
+- **Con el uso.** Cada uso refuerza un engrama; sin uso se debilita. El
+  engrama recuerda además cuándo se usó cada miembro con el grupo: un
+  miembro que no se usó con él en una vida media sale la próxima vez que
+  se usa el grupo (un engrama conserva al menos los dos usados más
+  recientemente).
+- **Con lo que se sabe.** Cuando un miembro es reemplazado por un recuerdo
+  más nuevo (un hecho `supersedes` vigente), el nuevo ocupa su lugar;
+  cuando se archiva por obsoleto, sale; cuando resulta erróneo, sale y la
+  fuerza del engrama se reduce a la mitad. `feedback`, `relate` y los
+  vínculos de `remember` en MCP, y la creación de aristas por HTTP, lo
+  hacen al momento; los cambios hechos de otra forma aparecen como
+  `stale` en `maintain` y en `GET /v1/{ns}/engrams/weak`, y
+  `engram_reconsolidate` (`POST /v1/{ns}/engrams/reconsolidate`) los
+  aplica.
+- **Con límites.** Un recuerdo tiene como mucho `max_per_memory` engramas
+  (12): aprender uno más borra el más débil.
+
 ## Leer y limpiar
 
 | Qué | HTTP | MCP |
@@ -91,6 +110,7 @@ form_after = 4         # usos juntos que forman un engrama
 rate = 0.2             # fuerza que suma una activación, hacia 1
 half_life_days = 90    # la fuerza se reduce a la mitad sin uso
 min_strength = 0.3     # recall no sigue engramas más débiles
+max_per_memory = 12    # engramas por recuerdo como mucho (0: sin límite)
 ```
 
 Cada uno se cambia por comando y el servidor lo lee al arrancar:

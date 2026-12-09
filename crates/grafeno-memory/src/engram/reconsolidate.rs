@@ -87,6 +87,12 @@ pub fn reconsolidate(
             tx.set_hyperedge_participants(ns, id, participants)?;
             let mut props = Props::new();
             props.insert("reconsolidated".into(), Value::from(at.iso()));
+            let mut last = super::member_last(&edge);
+            last.remove(&node);
+            if let Change::Replaced { by } = change {
+                last.entry(by).or_insert(at);
+            }
+            props.insert(super::MEMBER_LAST.into(), super::plasticity::encode(&last));
             let count = edge
                 .props
                 .get("reconsolidations")

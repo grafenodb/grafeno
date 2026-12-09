@@ -33,6 +33,10 @@ pub struct EngramsConfig {
     /// Engrams weaker than this are not followed by recall (0.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_strength: Option<f32>,
+    /// Engrams a memory holds at most; learning one more deletes its
+    /// weakest (12; 0 for no bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_memory: Option<usize>,
 }
 
 impl EngramsConfig {
@@ -67,6 +71,7 @@ impl EngramsConfig {
                     .filter(|n| *n >= 1)
                     .unwrap_or(base.learning.form_after),
                 dynamics,
+                max_per_memory: self.max_per_memory.unwrap_or(base.learning.max_per_memory),
             },
             min_strength: self
                 .min_strength
@@ -104,6 +109,7 @@ impl Settings {
             "rate": self.learning.dynamics.rate,
             "half_life_days": self.learning.dynamics.half_life_secs / DAY_SECS,
             "min_strength": self.min_strength,
+            "max_per_memory": self.learning.max_per_memory,
         })
     }
 }
