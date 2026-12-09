@@ -1,7 +1,7 @@
 # The associative palace: engrams inside the mental palace
 
-Status: phases 1 to 5 done; phase 6: engine docs done, SDKs, Studio and
-grafeno-docs next.
+Status: phases 1 to 6 done (engine docs, both SDKs, Studio; the
+grafeno-docs guide waits for the 0.10.0 tag).
 Builds on [ENGRAMS.md](ENGRAMS.md) (phases 0 to 5 done)
 and the mental palace ([mental-palace.md](../mental-palace.md)).
 
