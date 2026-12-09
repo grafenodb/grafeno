@@ -90,6 +90,27 @@ changes the defaults for one request.
 - **Within bounds.** A memory holds at most `max_per_memory` engrams
   (12): learning one more deletes its weakest.
 
+## In the palace
+
+The palace stays the structure the agent chooses; engrams never change
+it. They show it the way between rooms:
+
+- `palace_associate {room}`: the rooms the room's memories were used
+  with, strongest first, with the memories that bridge them, whether a
+  door already joins them, and the members anchored nowhere.
+- `palace_walk` with `engrams: true` follows engram members as well as
+  relations, one step each (a step through an engram has the label
+  `engram`).
+- `palace_review` proposes a door (`leads_to`) between two rooms with
+  none whose memories share engrams of total strength 1 or more; it
+  proposes, it does not apply.
+- `palace_enter` packs, after the room's memories and in the same
+  budget, the decisions around the room, the experiences that hold its
+  memories and the memories from elsewhere used with them (`decisions`,
+  `experiences`, `associated`: 5 of each by default, 0 to leave one out).
+
+Rooms, loci and palaces are never members of an engram.
+
 ## Reading and cleaning up
 
 | What | HTTP | MCP |

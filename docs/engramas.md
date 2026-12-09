@@ -96,6 +96,29 @@ pregunta no puede leer. `{"min_strength": 0.3, "max_members": 2,
 - **Con límites.** Un recuerdo tiene como mucho `max_per_memory` engramas
   (12): aprender uno más borra el más débil.
 
+## En el palacio
+
+El palacio sigue siendo la estructura que elige el agente; los engramas
+nunca la cambian. Le muestran el camino entre salas:
+
+- `palace_associate {room}`: las salas con cuyos recuerdos se usaron los
+  de la sala, de la más fuerte a la más débil, con los recuerdos que hacen
+  de puente, si ya hay una puerta entre ellas y los miembros que no están
+  anclados en ningún sitio.
+- `palace_walk` con `engrams: true` sigue a los miembros de los engramas
+  además de las relaciones, un paso cada uno (un paso por un engrama
+  lleva la etiqueta `engram`).
+- `palace_review` propone una puerta (`leads_to`) entre dos salas sin
+  ella cuyos recuerdos comparten engramas de fuerza total 1 o más;
+  propone, no aplica.
+- `palace_enter` empaqueta, tras los recuerdos de la sala y en el mismo
+  presupuesto, las decisiones alrededor de la sala, las experiencias que
+  contienen sus recuerdos y los recuerdos de otros sitios usados con ellos
+  (`decisions`, `experiences`, `associated`: 5 de cada uno por defecto, 0
+  para dejar uno fuera).
+
+Las salas, los loci y los palacios nunca son miembros de un engrama.
+
 ## Leer y limpiar
 
 | Qué | HTTP | MCP |

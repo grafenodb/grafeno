@@ -107,7 +107,7 @@ that already used `Palace`, `Room`, `Locus`, `has_room`, `has_locus` or
 
 ## Tools
 
-The MCP server (`grafeno mcp`) has eight tools for palaces. Each takes the
+The MCP server (`grafeno mcp`) has nine tools for palaces. Each takes the
 optional `namespace` every tool takes. Where a palace or a room is asked
 for, its name or its id will do.
 
@@ -117,13 +117,14 @@ for, its name or its id will do.
 | `palace_create_room` | yes | Makes a room in a palace, with its entrance and the loci asked for; or returns the one of that name. |
 | `palace_anchor` | yes | Puts an existing memory at a locus of a room (the entrance by default), with an optional note; makes the locus when it is missing. With `remove`, takes the anchor away. Returns every place the memory is at. |
 | `palace_map` | no | With no arguments, every palace with its rooms, loci and counts. With `palace`, that palace. With `room`, that room and the memories at each locus. |
-| `palace_walk` | no | From a `topic` or a node (`from`): the rooms and loci that match, the memories anchored there, the anchored memories that match, the rooms their doors lead to, and what the graph's relations lead to from those, up to `hops` (2 by default, 3 at most). `order`: `distance` (default) or `relevance`; `relations` and `valid_at` narrow what is followed; `skip` gives the next part; `budget`: also the memories reached and the facts joining them as text within that many tokens. Each memory says how it was found (`found_by`) and what supports it (`justification`). |
-| `palace_enter` | no | A room's context for the start of a session: its loci, its memories (strongest first; those a newer memory `supersedes` after the rest, their heading saying `superseded by …`) and the facts that connect them as text within a token `budget`, and the latest checkpoint about the room. |
+| `palace_walk` | no | From a `topic` or a node (`from`): the rooms and loci that match, the memories anchored there, the anchored memories that match, the rooms their doors lead to, and what the graph's relations lead to from those, up to `hops` (2 by default, 3 at most). `order`: `distance` (default) or `relevance`; `relations` and `valid_at` narrow what is followed; `skip` gives the next part; `budget`: also the memories reached and the facts joining them as text within that many tokens; `engrams: true`: also the memories used together with them ([engrams](engrams.md)), one step each. Each memory says how it was found (`found_by`) and what supports it (`justification`). |
+| `palace_enter` | no | A room's context for the start of a session: its loci, its memories (strongest first; those a newer memory `supersedes` after the rest, their heading saying `superseded by …`) and the facts that connect them as text within a token `budget`, and the latest checkpoint about the room; in the same budget, the decisions around the room, the experiences holding its memories and the memories from elsewhere used with them (`decisions`, `experiences`, `associated`, 5 of each by default). |
 | `palace_route` | no | From a node, the given relations followed in order (each forwards or `backward`, once or as far as it goes with `repeat`), towards a goal (`to`) if given: every route found, with its nodes and the facts taken (see [below](#the-palace-as-a-view)). |
+| `palace_associate` | no | From a room, the rooms its memories were used with ([engrams](engrams.md#in-the-palace)), strongest first, with the memories that bridge them and whether a door joins them, and the members anchored nowhere. |
 | `palace_review` | no | Proposals to arrange a palace better, each with its reason and the call that carries it out; nothing applied (see [below](#review-removal-and-undoing)). |
 | `palace_reflect` | no | What is known about a topic, a room or a node, and what is not: known, uncertain, conflicts, stale, gaps, what to check next (see [below](#reflection)). |
 
-A read-only server (`--read-only`) offers only the five that read.
+A read-only server (`--read-only`) offers only the six that read.
 An agent fenced to some namespaces (`--allow`) reaches palaces in those
 only.
 
