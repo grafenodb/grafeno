@@ -1122,3 +1122,93 @@ fn a_differential_context_sends_only_what_changed() {
     .unwrap();
     assert_eq!(blind["known"], 0);
 }
+
+#[test]
+fn events_show_recorded_memories_and_name_agents_one_way() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let ana = server(&db, &collab, "ana");
+    let bo = server(&db, &collab, "bo");
+    call(&ana, "agent_register", json!({ "agent_id": "ana-bot" })).unwrap();
+    call(&bo, "agent_register", json!({ "agent_id": "bo-bot" })).unwrap();
+    let first = answer(
+        &ana,
+        "remember",
+        json!({ "name": "sync plan", "text": "Merge per field" }),
+    )
+    .unwrap();
+    let second = answer(
+        &ana,
+        "remember",
+        json!({ "name": "sync risk", "text": "Clocks drift" }),
+    )
+    .unwrap();
+    call(
+        &bo,
+        "knowledge_contradict",
+        json!({ "id": second["id"], "with": first["id"], "reason": "drift breaks it" }),
+    )
+    .unwrap();
+    let seen = call(&bo, "events_sync", json!({ "name": "bo-bot" })).unwrap();
+    let changes = seen["changes"].as_array().unwrap();
+    let recorded: Vec<&Value> = changes
+        .iter()
+        .filter(|c| c["type"] == "memory.recorded")
+        .collect();
+    assert_eq!(recorded.len(), 2, "{seen}");
+    assert_eq!(recorded[0]["agent"], "ana-bot");
+    assert_eq!(recorded[0]["key"], "sync plan");
+    let knowledge = changes
+        .iter()
+        .find(|c| c["type"].as_str().unwrap().starts_with("knowledge."))
+        .expect("a knowledge event");
+    assert_eq!(knowledge["agent"], "bo-bot", "{seen}");
+    // Not handed back: the same events again, and the answer says so.
+    assert!(seen["ack"].as_str().unwrap().contains("pass cursor"));
+    let again = call(&bo, "events_sync", json!({ "name": "bo-bot" })).unwrap();
+    assert_eq!(again["changes"], seen["changes"]);
+    // Handed back: nothing after it.
+    let past = call(
+        &bo,
+        "events_sync",
+        json!({ "name": "bo-bot", "cursor": seen["cursor"] }),
+    )
+    .unwrap();
+    assert!(past["changes"].as_array().unwrap().is_empty(), "{past}");
+    assert!(past.get("ack").is_none());
+}
+
+#[test]
+fn remember_can_replace_the_text_of_an_existing_memory() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let ana = server(&db, &collab, "ana");
+    let first = answer(
+        &ana,
+        "remember",
+        json!({ "name": "review", "text": "First take" }),
+    )
+    .unwrap();
+    answer(
+        &ana,
+        "remember",
+        json!({ "name": "review", "text": "Second take", "on_existing": "update" }),
+    )
+    .unwrap();
+    let id: grafeno::NodeId = first["id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap()
+        .into();
+    let text = |db: &Grafeno| db.begin_read().unwrap().text(NS, id).unwrap().unwrap();
+    assert_eq!(text(&db), "review: First take\n\nreview: Second take");
+    let replaced = answer(
+        &ana,
+        "remember",
+        json!({ "name": "review", "text": "Final take", "on_existing": "replace" }),
+    )
+    .unwrap();
+    assert_eq!(replaced["reused"], true);
+    assert_eq!(text(&db), "review: Final take");
+}

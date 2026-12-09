@@ -189,18 +189,26 @@ An agent whose replacement was refused records a contradiction
 To store a shared fact once, give it a stable `name` and call
 `remember` with `on_existing: "reuse"`: every agent gets the same memory
 back (`reused: true`). Without a name, the same text twice makes two
-memories, which `maintain` finds later.
+memories, which `maintain` finds later. On a name that exists,
+`on_existing: "update"` (the default) adds the new text to the memory's
+text and `"replace"` puts the new text in its place.
 
 ## Catching up: events
 
 Every task, knowledge and agent change is marked on the change log with
 what happened (`task.claimed`, `task.expired`, `knowledge.superseded`,
-`knowledge.contradicted`, `agent.connected`, …).
+`knowledge.contradicted`, `agent.connected`, …). A memory an agent
+records over MCP with `remember` is marked `memory.recorded`, with its
+name as `key`, so the others see what it wrote. Every event names the
+agent the way it registered (`agent_register`) when its key or account
+has exactly one agent.
 
 `events_sync {name}` returns what happened after the reader's cursor,
 oldest first: `{cursor, changes: [{seq, type, id, v, key, agent}], more}`.
 Pass the `cursor` back once handled; the server keeps it by `name` for
 the caller, so an agent that reconnects gets exactly what it missed.
+Until it is handed back, the same events come again, and the answer
+carries `ack` saying which cursor to pass.
 Filters: `types` (types or families such as `task`), `task`, `entity`,
 `room` (records anchored in a room or palace). A reader the log left
 behind gets `gap` and `snapshot`, the open tasks now.

@@ -351,3 +351,18 @@ fn palace_associate_leads_from_a_room_to_the_rooms_used_with_it() {
         "{walked}"
     );
 }
+
+#[test]
+fn engrams_by_an_engram_id_give_that_engram() {
+    let (server, ids) = setup(Settings::default());
+    let created = call(
+        &server,
+        "engram_create",
+        json!({ "members": [ids[0], ids[1]], "reason": "together" }),
+    );
+    let engram = ok(&created)["engram"]["id"].as_str().unwrap().to_owned();
+    let found = call(&server, "engrams", json!({ "id": engram }));
+    let list = ok(&found)["engrams"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{found}");
+    assert_eq!(list[0]["id"], engram);
+}

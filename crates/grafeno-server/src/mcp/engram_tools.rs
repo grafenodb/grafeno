@@ -150,6 +150,14 @@ impl McpServer {
         match (&args.id, args.nodes.is_empty()) {
             (Some(id), true) => {
                 let id = parse_id(id).map_err(describe)?;
+                // The id of an engram itself: that engram.
+                let as_engram = grafeno::HyperEdgeId::from_u128(id.as_u128());
+                if let Some(found) =
+                    engram::engram(&read, &ns, as_engram, now, &dynamics).map_err(describe)?
+                {
+                    let one = self.engram_json(&ns, &read, &found);
+                    return Ok(ToolOutput::Json(json!({ "engrams": [one] })));
+                }
                 let found: Vec<Value> = engram::engrams_of(&read, &ns, id, now, &dynamics)
                     .map_err(describe)?
                     .iter()

@@ -215,7 +215,7 @@ fn a_new_version_or_a_settled_contradiction_reconsolidates_engrams() {
             supersede(
                 tx,
                 NS,
-                "codex",
+                "designer",
                 ids[0],
                 None,
                 Version::Supersession,
@@ -242,8 +242,8 @@ fn a_new_version_or_a_settled_contradiction_reconsolidates_engrams() {
     assert!(!members(&db).contains(&ids[0]));
     // ids[4] contradicts ids[1] and wins: ids[1] is archived and leaves.
     db.write(|tx| {
-        let (fact, _) = contradict(tx, NS, "grok", ids[4], ids[1], Some("wrong"), &[], now)?;
-        resolve(tx, NS, "claude", fact, Outcome::First, None, &[], now)
+        let (fact, _) = contradict(tx, NS, "reviewer", ids[4], ids[1], Some("wrong"), &[], now)?;
+        resolve(tx, NS, "lead", fact, Outcome::First, None, &[], now)
     })
     .unwrap();
     assert!(!members(&db).contains(&ids[1]));

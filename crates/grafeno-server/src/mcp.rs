@@ -923,9 +923,9 @@ impl McpServer {
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
         let on_existing = args.on_existing.as_deref().unwrap_or("update");
-        if !matches!(on_existing, "update" | "reuse" | "fail") {
+        if !matches!(on_existing, "update" | "replace" | "reuse" | "fail") {
             return Err(format!(
-                "unknown on_existing {on_existing:?}: update, reuse or fail"
+                "unknown on_existing {on_existing:?}: update, replace, reuse or fail"
             ));
         }
         let mut known = grafeno_memory::knowledge::stated(args.origin.as_deref(), args.certainty)
@@ -955,6 +955,10 @@ impl McpServer {
             new.props.insert("name".into(), Value::String(name));
         }
         let explicit_labels = new.labels != ["Memory"];
+        let agent = {
+            let (principal, _) = self.principal();
+            self.acting_as(ns, &principal)
+        };
         let (id, edges, reused) = self
             .write(|tx| {
                 // A named entity that already exists is updated instead of
@@ -992,7 +996,11 @@ impl McpServer {
                         let id = node.id;
                         let text = new.text.take().unwrap_or_default();
                         let old = tx.text(ns, id)?.unwrap_or_default();
-                        if !old.to_lowercase().contains(&text.to_lowercase()) {
+                        if on_existing == "replace" {
+                            if !text.is_empty() && text != old {
+                                tx.set_text(ns, id, &text)?;
+                            }
+                        } else if !old.to_lowercase().contains(&text.to_lowercase()) {
                             let joined = if old.is_empty() {
                                 text
                             } else {
@@ -1017,7 +1025,18 @@ impl McpServer {
                         }
                         (id, true)
                     }
-                    None => (tx.create_node(ns, new)?, false),
+                    None => {
+                        let name = new.props.get("name").and_then(Value::as_str).map(str::to_owned);
+                        let id = tx.create_node(ns, new)?;
+                        // Others following events_sync see what was recorded.
+                        let mut event = grafeno::ChangeEvent::new("memory.recorded")
+                            .agent(Some(agent.as_str()));
+                        if let Some(name) = name {
+                            event = event.key(name);
+                        }
+                        tx.annotate_node(ns, id, event)?;
+                        (id, false)
+                    }
                 };
                 if let Some(importance) = args.importance
                     && !(reused && on_existing == "reuse")
@@ -4114,7 +4133,7 @@ fn tools() -> Value {
                     "certainty": certainty.clone(),
                     "origin": origin.clone(),
                     "method": { "type": "string", "description": "How it was obtained: agent (your own reading), rule, stated, imported, or a word of your own." },
-                    "on_existing": { "type": "string", "enum": ["update", "reuse", "fail"], "description": "When a node of that `name` exists: update it (default), reuse it as it is (its id back, nothing of it changed, `links` still made), or fail." },
+                    "on_existing": { "type": "string", "enum": ["update", "replace", "reuse", "fail"], "description": "When a node of that `name` exists: update it (default: this text is added to its text, props merged), replace its text with this one (props merged), reuse it as it is (its id back, nothing of it changed, `links` still made), or fail." },
                     "links": {
                         "type": "array",
                         "description": "Facts from the new node to existing nodes.",
@@ -4758,7 +4777,7 @@ fn tools() -> Value {
         {
             "name": "engrams",
             "title": "Engrams",
-            "description": "The engrams (groups of memories used together) of a memory, strongest first, with `id`; or, with `nodes`, the other memories of the engrams those nodes share, ranked: what goes with them.",
+            "description": "The engrams (groups of memories used together) of a memory, strongest first, with `id` (an engram's own id gives that engram); or, with `nodes`, the other memories of the engrams those nodes share, ranked: what goes with them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

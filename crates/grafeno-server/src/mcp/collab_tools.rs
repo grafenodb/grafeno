@@ -165,7 +165,7 @@ impl McpServer {
     /// authenticated (`account:ana`), the name the local process was
     /// started `--as` (`as:ana`), or the server's token (`token`); and the
     /// credential, when known.
-    fn principal(&self) -> (String, Option<String>) {
+    pub(super) fn principal(&self) -> (String, Option<String>) {
         let caller = crate::auth::current();
         let via = match &caller {
             crate::auth::Caller::Account { via, .. } => Some(match via {
@@ -180,6 +180,26 @@ impl McpServer {
             _ => caller.principal(),
         };
         (principal, via)
+    }
+
+    /// The name the caller acts under in events: the agent registered
+    /// for its principal when there is exactly one, else the principal, so
+    /// knowledge events name an agent the way task events do.
+    pub(super) fn acting_as(&self, ns: &str, principal: &str) -> String {
+        let bound: Vec<String> = self
+            .db
+            .begin_read()
+            .ok()
+            .and_then(|read| collab::agents(&read, ns, 1_000).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|agent| agent.account == principal)
+            .map(|agent| agent.agent_id)
+            .collect();
+        match bound.as_slice() {
+            [only] => only.clone(),
+            _ => principal.to_owned(),
+        }
     }
 
     /// An administrator: a superuser account, or the server's token used
@@ -1194,6 +1214,7 @@ impl McpServer {
         let id = crate::api::parse_id(&args.id).map_err(describe)?;
         let evidence = super::parse_ids(&args.evidence)?;
         let (principal, _) = self.principal();
+        let by = self.acting_as(&ns, &principal);
         let replacement = knowledge::Replacement {
             text: args.text,
             name: args.name,
@@ -1206,7 +1227,7 @@ impl McpServer {
                 knowledge::supersede(
                     tx,
                     &ns,
-                    &principal,
+                    &by,
                     id,
                     args.expected_version,
                     args.change,
@@ -1252,12 +1273,13 @@ impl McpServer {
         let b = crate::api::parse_id(&args.with).map_err(describe)?;
         let evidence = super::parse_ids(&args.evidence)?;
         let (principal, _) = self.principal();
+        let by = self.acting_as(&ns, &principal);
         let (fact, created) = self
             .write(|tx| {
                 knowledge::contradict(
                     tx,
                     &ns,
-                    &principal,
+                    &by,
                     a,
                     b,
                     args.reason.as_deref(),
@@ -1292,12 +1314,13 @@ impl McpServer {
         let fact = edge_id(&args.conflict)?;
         let evidence = super::parse_ids(&args.evidence)?;
         let (principal, _) = self.principal();
+        let by = self.acting_as(&ns, &principal);
         let (resolution, created) = self
             .write(|tx| {
                 knowledge::resolve(
                     tx,
                     &ns,
-                    &principal,
+                    &by,
                     fact,
                     args.outcome,
                     args.reason.as_deref(),
@@ -1396,7 +1419,16 @@ impl McpServer {
                 value
             })
             .collect();
+        let unacknowledged = args.cursor.is_none() && !items.is_empty();
         let mut out = json!({ "cursor": synced.cursor, "changes": items });
+        if unacknowledged {
+            // The kept cursor moves only when handed back: without it the
+            // same events come again next time.
+            out["ack"] = json!(format!(
+                "pass cursor {} back once handled, or these come again",
+                synced.cursor
+            ));
+        }
         if synced.more {
             out["more"] = json!(true);
         }
@@ -1931,7 +1963,8 @@ pub(super) fn definitions() -> Value {
         {
             "name": "events_sync",
             "description": "What happened since your cursor, oldest first: {cursor, changes:[{seq, type, id, v, key, agent, other}], more}. \
-                Pass back the cursor you got once you handled it: it is kept for you (by name), and you get exactly what came after. \
+                Pass back the cursor you got once you handled it: it is kept for you (by name), and you get exactly what came after; until you do, the same events come again. \
+                By default: tasks, knowledge (versions, contradictions), agents and the memories others record (memory.recorded). \
                 gap: the log no longer holds it; snapshot is the open tasks now.",
             "inputSchema": {
                 "type": "object",
