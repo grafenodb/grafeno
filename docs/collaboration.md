@@ -93,7 +93,10 @@ task_end {id, lease, fence, how: "complete"}  (or release, fail, block, handoff)
   or `--as` name that registered it; nobody else can open its sessions.
 - **Presence** is in memory: `agent_heartbeat` writes nothing, and an
   agent is present for `presence_secs` after its last one. `agent_list`
-  shows who is present (or, with `all`, every registered agent).
+  shows who is present (or, with `all`, every registered agent). An
+  agent that stops sending heartbeats without `agent_disconnect` (it
+  crashed, hung, or lost the network) is marked `agent.absent` on the
+  change log, once, the next time someone reads the events.
 
 ## Tasks
 
@@ -125,6 +128,13 @@ Refusals are answers, not errors (`{ok: false, error, owner?, …}`):
 | `stale` | the lease presented is older than the task's current one |
 | `expired` | the lease's time is over |
 | `not_holder` | the lease is not the agent's |
+| `none` | (without `id`) nothing is ready for the agent |
+
+With `none`, the answer says why: `waiting` lists the open tasks, each
+with its `owner` and `expires_at` when someone holds it and `blocked_by`
+when it waits on tasks not completed, plus `next_expiry` (the first
+lease to run out) and a `hint`. To wait for a task to come free, call
+`events_sync` with `wait_seconds` rather than claiming again and again.
 
 **Leases expire by the server's clock.** `task_renew` extends one before
 `expires_at` (`start: true` marks the task in progress); past it, the
@@ -208,7 +218,13 @@ oldest first: `{cursor, changes: [{seq, type, id, v, key, agent}], more}`.
 Pass the `cursor` back once handled; the server keeps it by `name` for
 the caller, so an agent that reconnects gets exactly what it missed.
 Until it is handed back, the same events come again, and the answer
-carries `ack` saying which cursor to pass.
+carries `ack` saying which cursor to pass. When nothing new is there,
+`wait_seconds` (up to 60) makes the call wait for it and answer as soon
+as something arrives (a task freed, a lease run out, a teammate's
+memory), so an agent waiting for work does not spend its turns asking.
+Reading the events also settles what time decided on its own: leases
+that ran out end (`task.expired`) and quiet agents show as
+`agent.absent`.
 Filters: `types` (types or families such as `task`), `task`, `entity`,
 `room` (records anchored in a room or palace). A reader the log left
 behind gets `gap` and `snapshot`, the open tasks now.

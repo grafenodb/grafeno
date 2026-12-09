@@ -355,6 +355,37 @@ pub fn register(
 }
 
 /// The agent `agent_id`, if registered.
+/// Marks on the change log that these sessions went quiet: an
+/// `agent.absent` event on each one's agent (key: the agent, other: the
+/// session), unless the session was closed since. Returns how many.
+pub fn note_absent(tx: &mut WriteTx, ns: &str, lapsed: &[super::Lapsed]) -> Result<usize> {
+    let mut noted = 0;
+    for gone in lapsed {
+        let open = load::<Session>(tx, ns, kinds::SESSION, &gone.session)?
+            .is_some_and(|session| session.is_open());
+        if !open {
+            continue;
+        }
+        let Some(agent) = load::<Agent>(tx, ns, kinds::AGENT, &gone.agent_id)? else {
+            continue;
+        };
+        if tx.node(ns, agent.node)?.is_none() {
+            continue;
+        }
+        tx.annotate_node(
+            ns,
+            agent.node,
+            grafeno::ChangeEvent::new("agent.absent")
+                .v(agent.version)
+                .key(agent.agent_id.clone())
+                .agent(Some(&agent.agent_id))
+                .other(gone.session.clone()),
+        )?;
+        noted += 1;
+    }
+    Ok(noted)
+}
+
 pub fn agent(read: &ReadTx, ns: &str, agent_id: &str) -> Result<Option<Agent>> {
     load(read, ns, kinds::AGENT, agent_id)
 }

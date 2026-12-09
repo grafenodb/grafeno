@@ -65,13 +65,28 @@ pub struct Live {
 pub struct Presence {
     options: PresenceOptions,
     namespaces: Mutex<HashMap<String, HashMap<String, Entry>>>,
+    /// Sessions whose presence ran out (no heartbeat within the time to
+    /// live), per namespace, not yet taken by [`Presence::take_lapsed`].
+    lapsed: Mutex<HashMap<String, Vec<Lapsed>>>,
 }
+
+/// A session that stopped sending heartbeats without disconnecting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lapsed {
+    pub session: String,
+    pub agent_id: String,
+    pub account: String,
+}
+
+/// Lapsed sessions kept per namespace until taken, at most.
+const MAX_LAPSED: usize = 1_000;
 
 impl Presence {
     pub fn new(options: PresenceOptions) -> Self {
         Self {
             options,
             namespaces: Mutex::default(),
+            lapsed: Mutex::default(),
         }
     }
 
@@ -79,9 +94,46 @@ impl Presence {
         self.options
     }
 
-    fn prune(&self, entries: &mut HashMap<String, Entry>, now: Instant) {
+    fn prune(&self, ns: &str, entries: &mut HashMap<String, Entry>, now: Instant) {
         let ttl = self.options.ttl;
-        entries.retain(|_, entry| now.duration_since(entry.last) < ttl);
+        let mut gone = Vec::new();
+        entries.retain(|session, entry| {
+            let present = now.duration_since(entry.last) < ttl;
+            if !present {
+                gone.push(Lapsed {
+                    session: session.clone(),
+                    agent_id: entry.agent_id.clone(),
+                    account: entry.account.clone(),
+                });
+            }
+            present
+        });
+        if !gone.is_empty() {
+            let mut lapsed = self.lapsed.lock().unwrap_or_else(|e| e.into_inner());
+            let list = lapsed.entry(ns.to_owned()).or_default();
+            list.extend(gone);
+            if list.len() > MAX_LAPSED {
+                let extra = list.len() - MAX_LAPSED;
+                list.drain(..extra);
+            }
+        }
+    }
+
+    /// The sessions of `ns` whose presence ran out since the last call
+    /// (they stopped sending heartbeats without disconnecting), each once.
+    pub fn take_lapsed(&self, ns: &str) -> Vec<Lapsed> {
+        let now = Instant::now();
+        {
+            let mut namespaces = self.namespaces.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = namespaces.get_mut(ns) {
+                self.prune(ns, entries, now);
+                if entries.is_empty() {
+                    namespaces.remove(ns);
+                }
+            }
+        }
+        let mut lapsed = self.lapsed.lock().unwrap_or_else(|e| e.into_inner());
+        lapsed.remove(ns).unwrap_or_default()
     }
 
     /// Whether `session` is present now and belongs to `account`: a
@@ -160,7 +212,7 @@ impl Presence {
             }
             None => {
                 if entries.len() >= self.options.max_per_namespace {
-                    self.prune(entries, now);
+                    self.prune(ns, entries, now);
                     if entries.len() >= self.options.max_per_namespace {
                         return Err(Error::Busy(format!(
                             "{} sessions are present in {ns:?}, the most allowed",
@@ -205,7 +257,7 @@ impl Presence {
         let Some(entries) = namespaces.get_mut(ns) else {
             return Vec::new();
         };
-        self.prune(entries, now);
+        self.prune(ns, entries, now);
         let mut live: Vec<Live> = entries
             .iter()
             .filter(|(_, entry)| agent_id.is_none_or(|id| entry.agent_id == id))
@@ -246,6 +298,25 @@ mod tests {
             ttl: Duration::from_millis(ttl_ms),
             max_per_namespace: max,
         })
+    }
+
+    #[test]
+    fn a_session_that_goes_quiet_is_reported_once_and_a_goodbye_is_not() {
+        let presence = presence(50, 10);
+        presence
+            .beat("t", "s1", "backend", "ana", None, None)
+            .unwrap();
+        presence
+            .beat("t", "s2", "frontend", "bob", None, None)
+            .unwrap();
+        assert!(presence.leave("t", "s2"));
+        assert!(presence.take_lapsed("t").is_empty());
+        std::thread::sleep(Duration::from_millis(80));
+        let lapsed = presence.take_lapsed("t");
+        assert_eq!(lapsed.len(), 1);
+        assert_eq!(lapsed[0].session, "s1");
+        assert_eq!(lapsed[0].agent_id, "backend");
+        assert!(presence.take_lapsed("t").is_empty());
     }
 
     #[test]

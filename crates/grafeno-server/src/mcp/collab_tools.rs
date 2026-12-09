@@ -782,7 +782,16 @@ impl McpServer {
                 .map_err(describe)?;
             return Ok(ToolOutput::Compact(match &next.done {
                 Some(done) => granted(done),
-                None => json!({ "ok": false, "error": "none", "examined": next.examined }),
+                None => {
+                    let mut out =
+                        json!({ "ok": false, "error": "none", "examined": next.examined });
+                    let read = self.db.begin_read().map_err(describe)?;
+                    let why = waiting(&read, &ns, Timestamp::now()).map_err(describe)?;
+                    for (key, value) in why {
+                        out[key] = value;
+                    }
+                    out
+                }
             }));
         };
         let outcome = self
@@ -1363,12 +1372,17 @@ impl McpServer {
             changes: bool,
             #[serde(default)]
             limit: Option<usize>,
+            /// Wait up to this long for something new when nothing is.
+            #[serde(default)]
+            wait_seconds: Option<u64>,
             #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace).to_owned();
         let name = args.name.unwrap_or_else(|| "main".into());
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(args.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECS));
         collab::check_key("cursor name", &name).map_err(describe)?;
         let filter = events::Filter {
             types: args.types,
@@ -1389,27 +1403,31 @@ impl McpServer {
             changes: args.changes,
         };
         let (principal, _) = self.principal();
-        let now = Timestamp::now();
-        if !self.access.read_only {
-            let due = tasks::next_expiry(&self.db.begin_read().map_err(describe)?, &ns)
-                .map_err(describe)?
-                .is_some_and(|at| at <= now);
-            if due {
-                self.write(|tx| tasks::expire_due(tx, &ns, now, 256))
-                    .map_err(describe)?;
-            }
-            if let Some(cursor) = args.cursor {
-                self.write(|tx| events::set_cursor(tx, &ns, &principal, &name, cursor, now))
-                    .map_err(describe)?;
-            }
+        if !self.access.read_only
+            && let Some(cursor) = args.cursor
+        {
+            let now = Timestamp::now();
+            self.write(|tx| events::set_cursor(tx, &ns, &principal, &name, cursor, now))
+                .map_err(describe)?;
         }
-        let read = self.db.begin_read().map_err(describe)?;
-        let since = match args.cursor {
-            Some(cursor) => cursor,
-            None => events::cursor(&read, &ns, &principal, &name).map_err(describe)?,
-        };
         let limit = args.limit.unwrap_or(100);
-        let synced = events::sync(&read, &ns, since, &filter, limit, now).map_err(describe)?;
+        let synced = loop {
+            let now = Timestamp::now();
+            if !self.access.read_only {
+                self.settle_due(&ns, now)?;
+            }
+            let read = self.db.begin_read().map_err(describe)?;
+            let since = match args.cursor {
+                Some(cursor) => cursor,
+                None => events::cursor(&read, &ns, &principal, &name).map_err(describe)?,
+            };
+            let synced = events::sync(&read, &ns, since, &filter, limit, now).map_err(describe)?;
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if !synced.items.is_empty() || synced.gap || left.is_zero() {
+                break synced;
+            }
+            std::thread::sleep(left.min(WAIT_STEP));
+        };
         let items: Vec<Value> = synced
             .items
             .iter()
@@ -1440,7 +1458,87 @@ impl McpServer {
     }
 }
 
+/// The longest an `events_sync` waits for something new.
+const MAX_WAIT_SECS: u64 = 60;
+/// How often a waiting `events_sync` looks again.
+const WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Why no task could be claimed: the open tasks, each with who holds it
+/// (until when) or what it waits on, and a hint.
+fn waiting(
+    read: &grafeno::ReadTx,
+    ns: &str,
+    now: Timestamp,
+) -> grafeno::Result<Vec<(&'static str, Value)>> {
+    use tasks::Status;
+    let open = [
+        Status::Pending,
+        Status::Reserved,
+        Status::InProgress,
+        Status::Blocked,
+    ];
+    let found = tasks::list(read, ns, &open, None, 51, now)?;
+    let mut list = Vec::new();
+    let mut soonest: Option<Timestamp> = None;
+    for task in found.iter().take(50) {
+        let mut item = json!({ "id": task.key, "status": task.status_at(now) });
+        if let Some(lease) = task.live_lease(now) {
+            item["owner"] = json!(lease.agent);
+            item["expires_at"] = json!(lease.expires_at.iso());
+            soonest = Some(soonest.map_or(lease.expires_at, |at| at.min(lease.expires_at)));
+        }
+        let mut blocked_by = Vec::new();
+        for dependency in task.depends_on.iter().filter(|d| !d.optional) {
+            let done = tasks::get(read, ns, &dependency.task)?
+                .is_some_and(|other| other.status_at(now) == Status::Completed);
+            if !done {
+                blocked_by.push(dependency.task.clone());
+            }
+        }
+        if !blocked_by.is_empty() {
+            item["blocked_by"] = json!(blocked_by);
+        }
+        list.push(item);
+    }
+    let mut out = vec![];
+    if list.is_empty() {
+        out.push(("hint", json!("no open task: nothing to claim")));
+        return Ok(out);
+    }
+    out.push(("waiting", Value::Array(list)));
+    if found.len() > 50 {
+        out.push(("more", json!(true)));
+    }
+    if let Some(at) = soonest {
+        out.push(("next_expiry", json!(at.iso())));
+    }
+    out.push((
+        "hint",
+        json!("nothing ready for you: open tasks are held by others or wait on other tasks (or need what you lack); events_sync with wait_seconds waits for a change"),
+    ));
+    Ok(out)
+}
+
 impl McpServer {
+    /// What time settles on its own, written down: leases that ran out
+    /// end (task.expired) and sessions that went quiet are marked
+    /// (agent.absent), so readers see both as events.
+    fn settle_due(&self, ns: &str, now: Timestamp) -> Result<(), String> {
+        let due = tasks::next_expiry(&self.db.begin_read().map_err(describe)?, ns)
+            .map_err(describe)?
+            .is_some_and(|at| at <= now);
+        if due {
+            self.write(|tx| tasks::expire_due(tx, ns, now, 256))
+                .map_err(describe)?;
+        }
+        let lapsed = self.collab.presence.take_lapsed(ns);
+        if !lapsed.is_empty() {
+            self.write(|tx| collab::note_absent(tx, ns, &lapsed))
+                .map_err(describe)?;
+        }
+        Ok(())
+    }
+
     /// Saves where the work stands, by the lease's holder.
     fn task_checkpoint(&self, arguments: Value) -> ToolResult {
         #[derive(Deserialize)]
@@ -1965,7 +2063,8 @@ pub(super) fn definitions() -> Value {
             "description": "What happened since your cursor, oldest first: {cursor, changes:[{seq, type, id, v, key, agent, other}], more}. \
                 Pass back the cursor you got once you handled it: it is kept for you (by name), and you get exactly what came after; until you do, the same events come again. \
                 By default: tasks, knowledge (versions, contradictions), agents and the memories others record (memory.recorded). \
-                gap: the log no longer holds it; snapshot is the open tasks now.",
+                gap: the log no longer holds it; snapshot is the open tasks now. \
+                Leases that ran out show as task.expired and agents that stopped sending heartbeats as agent.absent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1976,6 +2075,7 @@ pub(super) fn definitions() -> Value {
                     "entity": { "type": "string", "description": "Only events of or naming this id." },
                     "room": { "type": "string", "description": "Only records anchored in this room or palace (id)." },
                     "changes": { "type": "boolean", "description": "Also ordinary changes (type change)." },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 60, "description": "When nothing new is there yet, wait up to this long for it (a task freed, a lease run out, a teammate's memory) instead of calling again and again. Default 0." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
                     "namespace": namespace
                 }

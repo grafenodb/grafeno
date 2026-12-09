@@ -31,9 +31,9 @@ pub mod tasks;
 
 pub use identity::{
     AGENT, Agent, AgentSpec, MARK, Registered, Session, agent, agents, check_session, end_session,
-    register, session,
+    note_absent, register, session,
 };
-pub use presence::{Live, Presence, PresenceOptions};
+pub use presence::{Lapsed, Live, Presence, PresenceOptions};
 pub use resources::{Conflict, Hold, Mode, Need, Resource};
 pub use tasks::{
     ClaimRequest, DEPENDS_ON, Dependency, Done, End, Holder, Lease, LeasePolicy, NewTask, Next,

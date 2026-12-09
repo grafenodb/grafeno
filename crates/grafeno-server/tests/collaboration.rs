@@ -1212,3 +1212,133 @@ fn remember_can_replace_the_text_of_an_existing_memory() {
     assert_eq!(replaced["reused"], true);
     assert_eq!(text(&db), "review: Final take");
 }
+
+#[test]
+fn events_sync_waits_for_something_new() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let ana = server(&db, &collab, "ana");
+    let bo = server(&db, &collab, "bo");
+    call(&bo, "agent_register", json!({ "agent_id": "bo-bot" })).unwrap();
+    let past = call(&bo, "events_sync", json!({ "name": "bo-bot" })).unwrap();
+    let cursor = past["cursor"].clone();
+    // Nothing new: it waits the time asked, then answers empty.
+    let started = std::time::Instant::now();
+    let quiet = call(
+        &bo,
+        "events_sync",
+        json!({ "name": "bo-bot", "cursor": cursor, "wait_seconds": 1 }),
+    )
+    .unwrap();
+    assert!(quiet["changes"].as_array().unwrap().is_empty(), "{quiet}");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+    // Something new while it waits: it answers then, not at the end.
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        answer(
+            &ana,
+            "remember",
+            json!({ "name": "plan", "text": "Ship on Friday" }),
+        )
+        .unwrap();
+    });
+    let started = std::time::Instant::now();
+    let woke = call(
+        &bo,
+        "events_sync",
+        json!({ "name": "bo-bot", "cursor": cursor, "wait_seconds": 30 }),
+    )
+    .unwrap();
+    writer.join().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "it waited it all"
+    );
+    let kinds: Vec<&str> = woke["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"memory.recorded"), "{woke}");
+}
+
+#[test]
+fn a_claim_with_nothing_ready_says_what_the_tasks_wait_on() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let collab = Arc::new(Collaboration::default());
+    let ana = server(&db, &collab, "ana");
+    let bo = server(&db, &collab, "bo");
+    let a = call(&ana, "agent_register", json!({ "agent_id": "ana-bot" })).unwrap();
+    let b = call(&bo, "agent_register", json!({ "agent_id": "bo-bot" })).unwrap();
+    call(
+        &ana,
+        "task_create",
+        json!({ "id": "model", "title": "Model" }),
+    )
+    .unwrap();
+    call(
+        &ana,
+        "task_create",
+        json!({ "id": "cli", "title": "CLI", "depends_on": ["model"] }),
+    )
+    .unwrap();
+    let held = call(
+        &ana,
+        "task_claim",
+        json!({ "id": "model", "session": a["session"], "lease_seconds": 120 }),
+    )
+    .unwrap();
+    assert!(held.get("lease").is_some(), "{held}");
+    let none = call(&bo, "task_claim", json!({ "session": b["session"] })).unwrap();
+    assert_eq!(none["error"], "none", "{none}");
+    let waiting = none["waiting"].as_array().unwrap();
+    let model = waiting.iter().find(|t| t["id"] == "model").unwrap();
+    assert_eq!(model["owner"], "ana-bot");
+    assert!(model["expires_at"].is_string());
+    let cli = waiting.iter().find(|t| t["id"] == "cli").unwrap();
+    assert_eq!(cli["blocked_by"], json!(["model"]));
+    assert!(none["next_expiry"].is_string());
+    assert!(none["hint"].as_str().unwrap().contains("wait_seconds"));
+}
+
+#[test]
+fn an_agent_that_stops_its_heartbeats_shows_as_absent() {
+    let db = Arc::new(Grafeno::in_memory().unwrap());
+    let mut settings = CollaborationSettings::default();
+    settings.presence.ttl = std::time::Duration::from_millis(200);
+    let collab = Arc::new(Collaboration::new(settings));
+    let ana = server(&db, &collab, "ana");
+    let bo = server(&db, &collab, "bo");
+    call(&ana, "agent_register", json!({ "agent_id": "ana-bot" })).unwrap();
+    call(&bo, "agent_register", json!({ "agent_id": "bo-bot" })).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let seen = call(
+        &bo,
+        "events_sync",
+        json!({ "name": "bo-bot", "types": ["agent"] }),
+    )
+    .unwrap();
+    let absent: Vec<&Value> = seen["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "agent.absent")
+        .collect();
+    assert!(absent.iter().any(|c| c["agent"] == "ana-bot"), "{seen}");
+    // Marked once.
+    let again = call(
+        &bo,
+        "events_sync",
+        json!({ "name": "bo-bot", "types": ["agent"], "cursor": seen["cursor"] }),
+    )
+    .unwrap();
+    assert!(
+        !again["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "agent.absent"),
+        "{again}"
+    );
+}
