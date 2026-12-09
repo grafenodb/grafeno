@@ -883,7 +883,13 @@ fn namespace_actions(method: &str, rest: &[&str]) -> &'static [Act] {
         ) => &[Act::Retract],
         (
             "POST",
-            ["nodes"] | ["edges"] | ["hyperedges"] | ["engrams"] | ["ingest"] | ["extract"]
+            ["nodes"]
+            | ["edges"]
+            | ["hyperedges"]
+            | ["engrams"]
+            | ["experiences"]
+            | ["ingest"]
+            | ["extract"]
             | ["nodes", _, "mentions"],
         ) => &[Act::Create],
         ("DELETE", _) => &[Act::Delete],

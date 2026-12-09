@@ -55,11 +55,14 @@ impl McpServer {
         struct Args {
             ids: Vec<String>,
             #[serde(default)]
+            task: Option<String>,
+            #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace).to_owned();
         let used = ids(&args.ids)?;
+        let task = args.task.clone();
         if used.len() < 2 {
             return Err("name at least two memories used together".into());
         }
@@ -68,6 +71,9 @@ impl McpServer {
             .write(|tx| {
                 let now = Timestamp::now();
                 tx.touch(&ns, &used, now)?;
+                if let Some(task) = &task {
+                    engram::use_in_task(tx, &ns, task, &used, now)?;
+                }
                 match &learn {
                     Some(options) => {
                         crate::http::learn_from(tx, &ns, &used, now, options).map(Some)

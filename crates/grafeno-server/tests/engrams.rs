@@ -297,3 +297,32 @@ async fn recall_marks_what_an_engram_alone_brought_back_only_when_learning() {
         assert_eq!(marks.len(), usize::from(learn), "learn {learn}");
     }
 }
+
+#[tokio::test]
+async fn experiences_are_consolidated_over_http() {
+    let (app, _db, ids) = setup(Settings::default());
+    let status = touch(
+        &app,
+        json!({ "ids": [ids[0], ids[1], ids[2]], "task": "release 0.10" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, written) = call(
+        &app,
+        "POST",
+        &format!("/v1/{NS}/experiences"),
+        Some(json!({ "task": "release 0.10" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{written}");
+    assert_eq!(written["engram"]["origin"], "experience");
+    assert_eq!(written["engram"]["members"].as_array().unwrap().len(), 3);
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/v1/{NS}/experiences"),
+        Some(json!({ "task": "release 0.10" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

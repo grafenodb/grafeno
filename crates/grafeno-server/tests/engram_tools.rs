@@ -267,3 +267,38 @@ fn feedback_and_supersedes_reconsolidate_engrams_as_they_go() {
     let swept = call(&server, "engram_reconsolidate", json!({}));
     assert_eq!(ok(&swept)["reconsolidated"], json!([]));
 }
+
+#[test]
+fn a_validated_checkpoint_turns_what_its_task_used_into_an_experience() {
+    let (server, ids) = setup(Settings::default());
+    let task = "Fix the orion outage";
+    call(
+        &server,
+        "used_together",
+        json!({ "ids": [ids[0], ids[1]], "task": task }),
+    );
+    call(
+        &server,
+        "used_together",
+        json!({ "ids": [ids[1], ids[2]], "task": task }),
+    );
+    let saved = call(
+        &server,
+        "checkpoint",
+        json!({ "task": task, "summary": "Fixed; tests pass.", "validated": true }),
+    );
+    let experience = &ok(&saved)["experience"];
+    assert_eq!(experience["created"], true, "{saved}");
+    assert_eq!(experience["members"].as_array().unwrap().len(), 3);
+    let found = call(&server, "engrams", json!({ "id": ids[2] }));
+    let engram = &ok(&found)["engrams"][0];
+    assert_eq!(engram["origin"], "experience");
+    assert_eq!(engram["reason"], task);
+    // A checkpoint not validated forms nothing.
+    let plain = call(
+        &server,
+        "checkpoint",
+        json!({ "task": "other", "summary": "Halfway." }),
+    );
+    assert!(ok(&plain).get("experience").is_none());
+}

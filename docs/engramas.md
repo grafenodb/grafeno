@@ -44,6 +44,19 @@ con sus miembros (la respuesta de `used_together` los lista en
 `held_back`) hasta que el agente los marca como útiles (`feedback` con
 `useful` en MCP). Sus usos con otros recuerdos cuentan como siempre.
 
+## Experiencias
+
+Una tarea terminada y comprobada deja un engrama de los recuerdos que se
+usaron en ella. Nombra la tarea al informar del uso (`used_together` con
+`task`, o `POST /v1/{ns}/touch` con `task`); cuando la tarea esté hecha y
+comprobada, guarda su checkpoint con `validated: true` (o llama a
+`POST /v1/{ns}/experiences` `{task, members?, checkpoint?}`). Los
+recuerdos usados, los más usados primero y hasta 12, forman un engrama de
+origen `experience`, fuerza 0,7 (más que uno declarado) y la tarea como
+motivo; el checkpoint queda a su lado con el rol `task`, no como miembro.
+Hacerlo otra vez con los mismos recuerdos refuerza el engrama. Una tarea
+nunca validada no forma nada.
+
 ## Recall que los sigue
 
 `engrams` en `recall` y `context` (HTTP y MCP) está desactivado por

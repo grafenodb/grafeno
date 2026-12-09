@@ -840,6 +840,7 @@ pub fn router_with(state: AppState, options: &Options) -> Router {
         .route("/{ns}/engrams/complete", post(complete_engrams))
         .route("/{ns}/engrams/weak", get(weak_engrams))
         .route("/{ns}/engrams/reconsolidate", post(reconsolidate_engrams))
+        .route("/{ns}/experiences", post(create_experience))
         .route("/{ns}/engrams/{id}", axum::routing::delete(dissolve_engram))
         .route(
             "/{ns}/hyperedges/{id}",
@@ -6019,6 +6020,10 @@ struct TouchInput {
     /// learn`, they count toward engrams.
     #[serde(default)]
     together: bool,
+    /// The task they were used in: what an experience is consolidated
+    /// from (`POST /v1/{ns}/experiences`).
+    #[serde(default)]
+    task: Option<String>,
 }
 
 /// Records an access to each node now (as recall with `touch` does); with
@@ -6034,6 +6039,9 @@ async fn touch(
         tx.touch(&ns, &input.ids, now)?;
         if let Some(options) = &learn {
             learn_from(tx, &ns, &input.ids, now, options)?;
+        }
+        if let Some(task) = &input.task {
+            grafeno_memory::engram::use_in_task(tx, &ns, task, &input.ids, now)?;
         }
         Ok(())
     })
@@ -6124,6 +6132,46 @@ async fn create_engram(
         StatusCode::OK
     };
     Ok((status, Json(written)))
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExperienceInput {
+    task: String,
+    #[serde(default)]
+    members: Vec<NodeId>,
+    #[serde(default)]
+    checkpoint: Option<NodeId>,
+}
+
+/// A task finished and was checked: the memories used in it (touched with
+/// its `task`) and `members` become an experience engram
+/// (`POST /v1/{ns}/experiences`).
+async fn create_experience(
+    State(state): State<AppState>,
+    Path(ns): Path<String>,
+    Body(input): Body<ExperienceInput>,
+) -> ApiResult<(StatusCode, Json<grafeno_memory::engram::Written>)> {
+    let dynamics = state.engrams.learning.dynamics;
+    let written = write(&state, move |tx| {
+        grafeno_memory::engram::consolidate_experience(
+            tx,
+            &ns,
+            &input.task,
+            &input.members,
+            input.checkpoint,
+            Timestamp::now(),
+            &dynamics,
+        )
+    })
+    .await?;
+    match written {
+        Some(written) if written.created => Ok((StatusCode::CREATED, Json(written))),
+        Some(written) => Ok((StatusCode::OK, Json(written))),
+        None => Err(ApiError::bad_request(
+            "fewer than two memories were used in this task (touch them with its `task`, or give `members`)",
+        )),
+    }
 }
 
 #[derive(Deserialize)]

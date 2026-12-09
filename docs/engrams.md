@@ -42,6 +42,19 @@ strengthen that engram or count as used with its members (the answer of
 useful (MCP `feedback` with `useful`). Their uses with other memories
 count as usual.
 
+## Experiences
+
+A task that finished and was checked leaves an engram of the memories
+used in it. Name the task when reporting use (`used_together` with
+`task`, or `POST /v1/{ns}/touch` with `task`); when the task is done and
+checked, save its checkpoint with `validated: true` (or call
+`POST /v1/{ns}/experiences` `{task, members?, checkpoint?}`). The
+memories used in it, the most used first and up to 12, form an engram
+with origin `experience`, strength 0.7 (above a stated one) and the task
+as its reason; the checkpoint stands beside it in the role `task`, not as
+a member. Doing it again with the same memories strengthens the engram.
+A task never validated forms nothing.
+
 ## Recall that follows them
 
 `engrams` on `recall` and `context` (HTTP and MCP) is off by default:

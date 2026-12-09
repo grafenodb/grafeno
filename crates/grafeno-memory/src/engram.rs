@@ -25,7 +25,12 @@ use serde_json::Value;
 
 use crate::recall::{ARCHIVED, Recalled, Signal};
 
+mod experience;
 mod plasticity;
+pub use experience::{
+    EXPERIENCE_MEMBERS, EXPERIENCE_STRENGTH, TASK_ROLE, TASK_USES, consolidate_experience,
+    forget_task, task_uses, use_in_task,
+};
 mod reconsolidate;
 pub use plasticity::{MEMBER_LAST, member_last};
 pub use reconsolidate::{

@@ -2543,11 +2543,17 @@ impl McpServer {
             tests: Vec<String>,
             #[serde(default)]
             blockers: Vec<String>,
+            /// The task finished and was checked: what was used in it
+            /// becomes an experience.
+            #[serde(default)]
+            validated: bool,
             #[serde(default)]
             namespace: Option<String>,
         }
         let args: Args = parse_args(arguments)?;
         let ns = self.ns(&args.namespace);
+        let validated = args.validated;
+        let task = args.task.clone();
         let room = args
             .room
             .as_deref()
@@ -2585,15 +2591,43 @@ impl McpServer {
             blockers: args.blockers,
             ..grafeno_memory::NewCheckpoint::default()
         };
-        let id = self
-            .write(|tx| grafeno_memory::save_checkpoint(tx, ns, new))
+        let dynamics = self.engrams.learning.dynamics;
+        let (id, experience) = self
+            .write(|tx| {
+                let id = grafeno_memory::save_checkpoint(tx, ns, new)?;
+                let experience = if validated {
+                    grafeno_memory::engram::consolidate_experience(
+                        tx,
+                        ns,
+                        &task,
+                        &[],
+                        Some(id),
+                        grafeno::Timestamp::now(),
+                        &dynamics,
+                    )?
+                } else {
+                    None
+                };
+                Ok((id, experience))
+            })
             .map_err(describe)?;
         let read = self.db.begin_read().map_err(describe)?;
         let saved = grafeno_memory::checkpoint::checkpoint(&read, ns, id).map_err(describe)?;
-        Ok(ToolOutput::Json(json!({
+        let mut out = json!({
             "id": id,
             "follows": saved.and_then(|checkpoint| checkpoint.previous),
-        })))
+        });
+        if validated {
+            out["experience"] = match &experience {
+                Some(written) => json!({
+                    "engram": written.engram.id,
+                    "members": written.engram.members,
+                    "created": written.created,
+                }),
+                None => json!(null),
+            };
+        }
+        Ok(ToolOutput::Json(out))
     }
 
     fn resume(&self, arguments: Value) -> ToolResult {
@@ -4544,6 +4578,7 @@ fn tools() -> Value {
                     "commit": { "type": "string", "description": "The commit the work stands at." },
                     "tests": { "type": "array", "items": { "type": "string" }, "description": "How the tests stand." },
                     "blockers": { "type": "array", "items": { "type": "string" }, "description": "What stops the work." },
+                    "validated": { "type": "boolean", "description": "The task is finished and was checked (tests pass, the result was confirmed): the memories used in it (`used_together` with this `task`) become an experience engram, with this checkpoint beside it. Default: false." },
                     "namespace": namespace
                 },
                 "required": ["task", "summary"]
@@ -4655,6 +4690,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "ids": { "type": "array", "items": { "type": "string" }, "minItems": 2, "description": "Ids of the memories used together." },
+                    "task": { "type": "string", "description": "The task they were used in, as named in `checkpoint`: a `checkpoint` with `validated: true` turns what was used in it into an experience." },
                     "namespace": namespace
                 },
                 "required": ["ids"]
