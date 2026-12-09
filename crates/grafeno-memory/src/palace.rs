@@ -1428,7 +1428,13 @@ pub fn walk(read: &ReadTx, ns: &str, query: &WalkQuery) -> Result<Walk> {
                     });
                     found_by.insert(
                         node.id,
-                        format!("used together with a memory {} step(s) away", distance),
+                        if distance == 0 {
+                            "used together with a memory found (an engram)".to_owned()
+                        } else {
+                            format!(
+                                "used together (an engram) with a memory {distance} step(s) from one found"
+                            )
+                        },
                     );
                     reached.insert(node.id, (distance + 1, origin, via));
                     next.push(node.id);
